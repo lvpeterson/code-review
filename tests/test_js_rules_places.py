@@ -486,3 +486,75 @@ def test_next_props_redirect(tmp_path, js_mode, name, body, expected):
     found = _scan(tmp_path, {"pages/a.js": page, "package.json": '{"dependencies": {"next": "15.0.0"}}'},
                   routes_nextjs.discover)
     _expect(found, "JS-REDIR-001", expected, js_mode)
+
+
+# -- writes made elsewhere in the function, and checks kept in a constant -------------------------------------
+
+_HOSTS = "const ALLOWED = ['api.example.com'];\nconst API = 'https://api.example.com';\n"
+_FIXED_URL = "const u = new URL('https://api.example.com/x');\n"
+_GIVEN = "const u = new URL(req.query.u);\n"
+
+
+@pytest.mark.parametrize("body,rule,expected", [
+    # a list or an object filled in a function written inside this one
+    ("const c = [];\nObject.keys(req.query).forEach((k) => { c.push(k + '=' + req.query[k]); });\n"
+     "res.setHeader('Set-Cookie', c);", "JS-INJ-006", "certain"),
+    ("const c = [];\n['x'].forEach(() => c.push('a=' + req.query.a));\nres.setHeader('Set-Cookie', c);",
+     "JS-INJ-006", "certain"),
+    ("const c = [];\n['x'].forEach(() => { ['y'].forEach(function () { c.push('a=' + req.query.a); }); });\n"
+     "res.setHeader('Set-Cookie', c);", "JS-INJ-006", "certain"),
+    ("const h = {};\nObject.keys(req.query).forEach((k) => { h[k] = req.query[k]; });\nres.set(h);",
+     "JS-INJ-006", "review"),
+    ("const c = [];\n['x'].map((k) => c.push(k + '=fixed'));\nres.setHeader('Set-Cookie', c);", "JS-INJ-006", None),
+    ("const c = 'a=1';\n['x'].forEach(() => { const c = []; c.push(req.query.a); });\nres.setHeader('Set-Cookie', c);",
+     "JS-INJ-006", None),  # another list of the same name
+    # a host written in a callback or through a second name
+    (_FIXED_URL + "Object.keys(req.query).forEach((k) => { u.host = req.query[k]; });\nfetch(u);",
+     "JS-SSRF-001", "certain"),
+    # the analysis says that two names may be the same object, which makes these REVIEW
+    (_FIXED_URL + "const v = u;\nv.host = req.query.h;\nfetch(u);", "JS-SSRF-001", "review"),
+    (_FIXED_URL + "const v = u;\nu.host = req.query.h;\nfetch(v);", "JS-SSRF-001", "review"),
+    (_FIXED_URL + "let v;\nv = u;\nv.hostname = req.query.h;\nfetch(u);", "JS-SSRF-001", "review"),
+    (_FIXED_URL + "const go = () => fetch(u);\nu.host = req.query.h;\ngo();", "JS-SSRF-001", "certain"),
+    # written in a way the analysis does not follow, on an object that other request data already reaches
+    (_FIXED_URL + "[1].forEach(() => { const v = u; v.host = req.query.h; });\n"
+     "u.searchParams.set('q', req.query.h);\nfetch(u);", "JS-SSRF-001", "certain"),
+    (_FIXED_URL + "const v = req.query.a ? u : new URL(API);\nv.host = req.query.h;\n"
+     "u.searchParams.set('q', req.query.h);\nfetch(u);", "JS-SSRF-001", "review"),
+    (_FIXED_URL + "Object.assign(u, { host: req.query.h });\nfetch(u);", "JS-SSRF-001", "certain"),
+    (_FIXED_URL + "const o = { u };\no.u.host = req.query.h;\nu.searchParams.set('q', req.query.q);\nfetch(u);",
+     "JS-SSRF-001", "review"),
+    (_FIXED_URL + "[u].forEach((x) => { x.host = req.query.h; });\nu.searchParams.set('q', req.query.q);\n"
+     "fetch(u);", "JS-SSRF-001", "review"),
+    (_FIXED_URL + "const o = { u };\no.u.host = API;\nu.searchParams.set('q', req.query.q);\nfetch(u);",
+     "JS-SSRF-001", None),  # a constant written through the object
+    (_FIXED_URL + "const o = { a: req.query.q };\no.host = req.query.h;\nu.searchParams.set('q', req.query.q);\n"
+     "fetch(u);", "JS-SSRF-001", None),  # the URL object is not handed on
+    (_FIXED_URL + "[1].forEach(() => { const u = new URL(API); u.host = req.query.h; });\n"
+     "u.searchParams.set('q', req.query.q);\nfetch(u);", "JS-SSRF-001", None),
+    (_FIXED_URL + "const v = new URL(API);\nv.host = req.query.h;\nu.searchParams.set('q', req.query.q);\nfetch(u);",
+     "JS-SSRF-001", None),
+    (_FIXED_URL + "const v = u;\nv.search = req.query.q;\nfetch(u);", "JS-SSRF-001", None),
+    (_FIXED_URL + "u.searchParams.set('q', req.query.q);\nconsole.log(u);\nfetch(u);", "JS-SSRF-001", None),
+    # a written `href` is judged like the same address given to `fetch`
+    (_FIXED_URL + "u.href = `https://api.example.com/u/${req.query.id}`;\nfetch(u);", "JS-SSRF-001", "review"),
+    ("const u = new URL(API);\nu.href = 'https://api.example.com/u/' + req.query.id;\nfetch(u);",
+     "JS-SSRF-001", "review"),
+    (_FIXED_URL + "u.href = `https://api.example.com/u/${encodeURIComponent(req.query.id)}`;\nfetch(u);",
+     "JS-SSRF-001", None),
+    (_FIXED_URL + "u.href = `https://api.example.com/u/${req.query.id}`;\nres.redirect(u.href);",
+     "JS-REDIR-001", None),
+    (_FIXED_URL + "u.href = `https://${req.query.h}/x`;\nfetch(u);", "JS-SSRF-001", "certain"),
+    (_FIXED_URL + "u.href += req.query.q;\nfetch(u);", "JS-SSRF-001", "review"),
+    (_FIXED_URL + "u.href = u.href + req.query.q;\nfetch(u);", "JS-SSRF-001", "review"),
+    (_GIVEN + "u.href = `https://api.example.com/u/${req.query.id}`;\nfetch(u);", "JS-SSRF-001", "review"),
+    (_GIVEN + "if (req.query.a) u.href = API;\nfetch(u);", "JS-SSRF-001", "certain"),
+])
+def test_writes_to_an_object(tmp_path, js_mode, body, rule, expected):
+    _expect(_handler(tmp_path, body, _HOSTS), rule, expected, js_mode)
+
+
+def test_a_host_written_by_a_helper_of_the_file(tmp_path, js_mode):
+    head = "function point(x, h) { x.host = h; }\n"
+    body = "const u = new URL('https://api.example.com/x');\npoint(u, req.query.h);\nfetch(u);"
+    _expect(_handler(tmp_path, body, head), "JS-SSRF-001", "review", js_mode)

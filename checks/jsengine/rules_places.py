@@ -11,6 +11,7 @@ disk (REVIEW).
 """
 from __future__ import annotations
 
+import copy
 import posixpath
 import re
 from typing import NamedTuple, Optional
@@ -65,6 +66,50 @@ def _tick(model, n: int = 1) -> None:
 
 
 _WRITE_METHODS = {"push", "unshift", "splice", "fill"}
+_URL_PARTS = ("href", "host", "hostname")
+# calls that only read what they are given
+_READERS = re.compile(r"(fetch|URL|String|axios(\..*)?|console\..*|.*\.redirect)$")
+
+
+class _Write(NamedTuple):
+    prop: str
+    value: Optional[dict]
+    op: str
+    line: int
+    nested: bool = False  # in a function written inside the one that declares the name
+    maybe: bool = False  # the name it goes through only may be the same object
+    local: frozenset = frozenset()  # the names of those inner functions
+
+
+def _sources(e, sure: bool = True, depth: int = 0) -> list:
+    """(name, surely) for the names whose object the value of `e` is or may be."""
+    if not isinstance(e, dict) or depth > 4:
+        return []
+    k = e.get("k")
+    if k == "name":
+        return [(e.get("id"), sure)]
+    if k == "await":
+        return _sources(e.get("e"), sure, depth + 1)
+    if k == "cond":
+        sides = (e.get("then"), e.get("else"))
+    elif k == "bin" and e.get("op") in ("||", "??", "&&"):
+        sides = (e.get("l"), e.get("r"))
+    else:
+        return []
+    return [x for side in sides for x in _sources(side, False, depth + 1)]
+
+
+def _roots(aliases: dict, name: str) -> dict:
+    """name -> surely, for `name` and every name it was set from."""
+    out, todo = {name: True}, [name]
+    while todo:
+        n = todo.pop()
+        for source, sure in aliases.get(n, ()):
+            sure = sure and out[n]
+            if source not in out or sure and not out[source]:
+                out[source] = sure
+                todo.append(source)
+    return out
 
 
 class _Decls:
@@ -77,11 +122,17 @@ class _Decls:
         self.found: dict = {}  # name -> the expressions it is declared with
         self.reassigned: dict = {}  # name -> the assignments to it
         self.filled: set = set()  # names of objects and lists that are written into
-        self.writes: dict = {}  # name -> (property, assignment)
+        self.writes: dict = {}  # name -> the writes to its properties
+        self.aliases: dict = {}  # name -> (name it is set to, surely)
+        self.escaped: set = set()  # names whose object is handed on or stored
+        self.loose: list = []  # writes of a host on what may be any object: (its name or None, value)
+        self.inner: set = set()  # `id` of the assignments made in inner functions
         self.built: dict = {}  # line -> the texts that are put together there
         self.conditions: list = []
         for d in self.nodes:
             self._read(d)
+        self.declared = self.params | set(self.found) | {
+            d.get("id") for p in (fn.params if fn else []) if p.pattern for d in _walk(p.pattern) if d.get("k") == "name"}
 
     def __bool__(self):
         return self.fn is not None
@@ -90,28 +141,58 @@ class _Decls:
         k = d.get("k")
         if k == "var":
             self._declare(d)
+            if d.get("name"):
+                self.aliases.setdefault(d["name"], []).extend(_sources(d.get("init")))
         elif k in ("assign", "assignx"):
             e = d.get("target") or {}
+            value = d.get("value")
             if e.get("k") == "name":
                 self.reassigned.setdefault(e.get("id"), []).append(d)
+                self.aliases.setdefault(e.get("id"), []).extend(_sources(value))
             elif e.get("k") == "member":
-                if (e.get("obj") or {}).get("k") == "name" and e.get("prop"):
-                    self.writes.setdefault(e["obj"].get("id"), []).append((e["prop"], d))
+                self._write(e.get("obj") or {}, e.get("prop") or render(e).rpartition(".")[2], value,
+                            d.get("op") or "=", d.get("line", 0))
                 self._fill(e)
+                self._hand_on(value)
         elif k == "call":
             callee = d.get("callee") or {}
             args = d.get("args") or []
             if render(callee) == "Object.assign":
                 self._fill(args[0] if args else {})
+                for source in args[1:]:
+                    for p in source.get("props") or [] if source.get("k") == "obj" else []:
+                        self._write(args[0], p.get("key"), p.get("value"), "=", d.get("line", 0))
             elif callee.get("k") == "member" and callee.get("prop") in _WRITE_METHODS \
                     and any(a.get("k") not in ("str", "num", "bool", "null") for a in args):
                 self._fill(callee.get("obj") or {})
+            if not _READERS.match(render(callee)):
+                for a in args:
+                    self._hand_on(a)
+        elif k == "new" and not _READERS.match(render(d.get("callee"))):
+            for a in d.get("args") or []:
+                self._hand_on(a)
+        elif k in ("obj", "arr"):
+            for x in [p.get("value") for p in d.get("props") or []] + (d.get("items") or []):
+                self._hand_on(x)
         elif k in ("tpl", "bin"):
             self.built.setdefault(d.get("line"), []).append(d)
         if k in ("if", "cond", "switch"):
             test = d.get("cond") or d.get("test") or d.get("e")
             if test:
                 self.conditions.append(test)
+
+    def _write(self, obj: dict, prop, value, op: str, line: int) -> None:
+        name = obj.get("id") if obj.get("k") == "name" else None
+        if name and prop:
+            self.writes.setdefault(name, []).append(_Write(prop, value, op, line))
+        if prop in _URL_PARTS:
+            self.loose.append((name, value))
+
+    def _hand_on(self, e) -> None:
+        if isinstance(e, dict) and e.get("k") == "spread":
+            e = e.get("e")
+        if isinstance(e, dict) and e.get("k") == "name":
+            self.escaped.add(e.get("id"))
 
     def _fill(self, e: dict) -> None:
         while e.get("k") == "member":
@@ -146,6 +227,76 @@ class _Decls:
 _NONE = _Decls()
 
 
+def _whole(model, rel: str, fn) -> _Decls:
+    """`_decls(fn)` with the writes of the functions written in `fn` that reach its names."""
+    cache = _cache(model).setdefault("whole", {})
+    if fn.id not in cache:
+        functions = {f.id: f for f in model.ir[rel].functions}
+        children: dict = {}
+        order, seen = [fn], {fn.id}
+        for f in order:  # grows while it is read
+            if f.id in cache:
+                continue
+            for d in _decls(model, f).nodes:
+                ref = d.get("ref")
+                if d.get("k") == "func" and ref in functions and ref not in seen:
+                    seen.add(ref)
+                    order.append(functions[ref])
+                    children.setdefault(f.id, []).append(ref)
+        for f in reversed(order):
+            if f.id not in cache:
+                cache[f.id] = _merged(model, _decls(model, f), [cache[c] for c in children.get(f.id, ())])
+    return cache[fn.id]
+
+
+def _merged(model, own: _Decls, inner: list) -> _Decls:
+    out = copy.copy(own)
+    out.writes = {n: list(w) for n, w in own.writes.items()}
+    out.reassigned = {n: list(a) for n, a in own.reassigned.items()}
+    out.aliases = {n: list(a) for n, a in own.aliases.items()}
+    out.filled, out.escaped, out.inner = set(own.filled), set(own.escaped), set()
+    for child in inner:
+        _tick(model, 1 + len(child.writes) + len(child.filled) + len(child.escaped))
+
+        def outside(name):
+            """The names outside `child` that a use of `name` in it reaches -> surely."""
+            if name not in child.declared:
+                return {name: True}
+            return {n: sure for n, sure in _roots(child.aliases, name).items() if n not in child.declared}
+
+        for name, writes in child.writes.items():
+            for target, sure in outside(name).items():
+                out.writes.setdefault(target, []).extend(
+                    w._replace(nested=True, maybe=w.maybe or not sure, local=w.local | child.declared)
+                    for w in writes)
+        for name, changes in child.reassigned.items():
+            if name not in child.declared:
+                # setting it to a constant in an inner function is not followed
+                kept = [a for a in changes
+                        if (a.get("value") or {}).get("k") not in ("str", "num", "bool", "null")]
+                if kept:
+                    out.reassigned.setdefault(name, []).extend(kept)
+                    out.inner.update(id(a) for a in kept)
+        for name, sources in child.aliases.items():
+            if name not in child.declared:
+                out.aliases.setdefault(name, []).extend(sources)
+        out.filled.update(t for name in child.filled for t in outside(name))
+        out.escaped.update(t for name in child.escaped for t in outside(name))
+    # what is written through a second name is written to the object
+    for name in list(out.writes):
+        for root, sure in _roots(out.aliases, name).items():
+            if root != name:
+                out.writes.setdefault(root, []).extend(
+                    w._replace(maybe=w.maybe or not sure) for w in list(out.writes[name]))
+    for name, writes in out.writes.items():
+        # one write may arrive by two names
+        _tick(model, len(writes) // 8)
+        out.writes[name] = list({(id(w.value), w.prop, w.line, w.maybe): w for w in writes}.values())
+    for names in (out.filled, out.escaped):
+        names.update([root for name in names for root in _roots(out.aliases, name)])
+    return out
+
+
 def _decls(model, fn) -> _Decls:
     cache = _cache(model).setdefault("decls", {})
     if fn.id not in cache:
@@ -177,6 +328,7 @@ class Scope:
                 return None, _NONE
             found = decls.found.get(name)
             if found:
+                decls = _whole(self.model, self.rel, fn)
                 init = found[0] if len(found) == 1 else None
                 if isinstance(init, dict) and init.get("k") in ("obj", "arr") and name in decls.filled:
                     init = None  # what it holds by now is not what it is written with
@@ -381,6 +533,8 @@ def parts(scope: Scope, e, depth: int = 0) -> list:
             return [e]
         start = parts(scope, init, depth + 1)
         changes = _reassigned(nodes, e.get("id"))
+        if any(id(c) in nodes.inner for c in changes):
+            return [{"k": "unknown", "text": "reassigned"}, e]
         if not changes:
             return start if len(start) > 1 or start and isinstance(start[0], str) else [e]
         if start and isinstance(start[0], str) and all(c.get("op") == "+=" for c in changes):
@@ -463,7 +617,7 @@ def _own_url(scope: Scope, e, depth: int = 0) -> bool:
         return len(args) == 1 and _own_url(scope, args[0], depth + 1)
     if e.get("k") == "name":
         init, nodes = scope.binding(e.get("id"))
-        moved = any(prop in _HOST_PARTS for prop, _ in nodes.writes.get(e.get("id"), []))
+        moved = any(w.prop in _HOST_PARTS for w in nodes.writes.get(e.get("id"), []))
         return not moved and not _reassigned(nodes, e.get("id")) and _own_url(scope, init, depth + 1)
     return False
 
@@ -487,7 +641,6 @@ _CONFIG_SINKS = re.compile(r"npm:axios#(default|request|create)$|npm:(got|reques
                            r"node:https?#(request|get)$|npm:undici#(request|Client|Pool)$")
 
 
-_URL_PARTS = ("href", "host", "hostname")
 _HOST_BEARING = ("host", "hostname", "origin", "href")
 
 
@@ -517,22 +670,74 @@ def _inner(e: dict) -> Optional[dict]:
 
 
 def _written(scope: Scope, e, depth: int = 0) -> list:
-    """The values, not constants, written to the host of the URL object that `e` is, after it is made."""
+    """The writes of values, not constants, to the host of the URL object that `e` is, after it is made."""
     if not isinstance(e, dict) or depth > 4:
         return []
-    if e.get("k") == "name":
-        init, decls = scope.binding(e.get("id"))
-        if _is_url(init):
-            return [w.get("value") for prop, w in decls.writes.get(e.get("id"), [])
-                    if prop in _URL_PARTS and w.get("line", 0) <= scope.line and not free(scope, w.get("value"))]
+    if e.get("k") != "name":
+        return _written(scope, _inner(e), depth + 1)
+    name = e.get("id")
+    init, decls = scope.binding(name)
+    if not _is_url(init):
         return _written(scope, init, depth + 1)
-    return _written(scope, _inner(e), depth + 1)
+    # the order is only clear when the write and the call are both in the function that declares the object
+    here = scope.functions[0] is decls.fn
+    out = [w for w in decls.writes.get(name, [])
+           if w.prop in _URL_PARTS and (w.nested or not here or w.line <= scope.line)
+           and not _constant_for(scope, w.value, w.local)]
+    if not out and name in decls.escaped and _loose_write(scope, decls):
+        out = [_Write("?", None, "=", 0, maybe=True)]
+    return out
 
 
-def _judge_written(scope: Scope, flow, values: list) -> tuple:
-    if any(reads(scope, v, flow) for v in values):
+def _constant_for(scope: Scope, value, local: frozenset) -> bool:
+    """`free`, for a value written where the names in `local` mean something else than at the sink."""
+    return not any(d.get("id") in local for d in iter_exprs([value or {}]) if d["k"] == "name") \
+        and free(scope, value)
+
+
+def _loose_write(scope: Scope, decls: _Decls) -> bool:
+    """Does the file write a host on an object that may be one that was handed on?"""
+    for fn in scope.model.ir[scope.rel].functions:
+        _tick(scope.model)
+        own = _decls(scope.model, fn)
+        for name, value in own.loose:
+            _tick(scope.model)
+            if name in own.declared:
+                made = next(iter(own.found.get(name) or []), None)
+            else:
+                made = scope.binding(name)[0] if name else None
+            if _is_url(made):
+                continue  # a URL object whose own writes are known
+            if not _constant_for(scope, value, frozenset(own.declared)):
+                return True
+    return False
+
+
+_WRITTEN = "a part of the URL is written after it is made; which part holds the request data is not clear"
+
+
+def _judge_written(scope: Scope, flow, writes: list, judge, made) -> Optional[tuple]:
+    """The doubts about a URL object that is written to. `judge` reads a written `href` as an address of its
+    own and `made` the object as it was made; both give None when the request data cannot move the call."""
+    hosts = [w for w in writes if w.prop != "href"]
+    hrefs = [w for w in writes if w.prop == "href"]
+    got = []
+    if any(not w.maybe and reads(scope, w.value, flow) for w in hosts):
         return ()
-    return ("a part of the URL is written after it is made; which part holds the request data is not clear",)
+    if hosts:
+        got.append((_WRITTEN,))
+    for w in hrefs:
+        verdict = judge(w.value) if w.op == "=" else (_WRITTEN,)
+        if verdict == () and (w.maybe or not reads(scope, w.value, flow)):
+            verdict = (_WRITTEN,)
+        got.append(verdict)
+    if hrefs or any(w.prop == "?" for w in hosts):
+        verdict = made()
+        # an `href` written later may have replaced what the object was made from
+        got.append((_WRITTEN,) if verdict == () and hrefs else verdict)
+    if () in got:
+        return ()
+    return next((v for v in got if v is not None), None)
 
 
 def _names_of(scope: Scope, e, depth: int = 0) -> set:
@@ -585,12 +790,20 @@ def _host_tested(scope: Scope, e) -> bool:
 _TESTED = "a test reads the host of this address; whether it limits every way to this call is not proven"
 
 
-def _judge_address(model, scope, flow, e) -> Optional[tuple]:
+def _judge_address(model, scope, flow, e, depth: int = 0) -> Optional[tuple]:
     """The doubts about an address that is one expression, or None when the request data cannot
     change where the call goes."""
     written = _written(scope, e)
     if written:
-        return _judge_written(scope, flow, written)
+        if depth > 1:
+            return (_WRITTEN,)
+        return _judge_written(scope, flow, written, lambda v: _judge_address(model, scope, flow, v, depth + 1),
+                              lambda: _judge_shape(model, scope, flow, e))
+    return _judge_shape(model, scope, flow, e)
+
+
+def _judge_shape(model, scope, flow, e) -> Optional[tuple]:
+    """`_judge_address` without what is written to a URL object after it is made."""
     where, tail = shape(scope, e, flow)
     if where == FIXED:
         if all(_encoded(scope, x) or free(scope, x) for x in tail):
@@ -685,7 +898,7 @@ def _judge_ssrf(model, flow, call) -> Optional[Verdict]:
     return None if got is None else Verdict("JS-SSRF-001", "high" if not got else "medium", got)
 
 
-def _target_of(model, scope, flow, e) -> Optional[tuple]:
+def _target_of(model, scope, flow, e, depth: int = 0) -> Optional[tuple]:
     """The doubts about a redirect target, or None when it cannot leave the site."""
     if _own_url(scope, e) and not re.fullmatch(r"(req|request)\.url", render(scope.follow(e))):
         return None
@@ -694,7 +907,14 @@ def _target_of(model, scope, flow, e) -> Optional[tuple]:
     tested = (_TESTED,) if _host_tested(scope, e) else ()
     written = _written(scope, e)
     if written:
-        return _judge_written(scope, flow, written) + tested
+        got = (_WRITTEN,) if depth > 1 else _judge_written(
+            scope, flow, written, lambda v: _target_of(model, scope, flow, v, depth + 1),
+            lambda: _target_shape(model, scope, flow, e, ()))
+        return None if got is None else got + tested
+    return _target_shape(model, scope, flow, e, tested)
+
+
+def _target_shape(model, scope, flow, e, tested: tuple) -> Optional[tuple]:
     where, _ = shape(scope, e, flow)
     if where == FIXED:
         return None
