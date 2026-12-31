@@ -571,8 +571,9 @@ Access to single records (`checks/jsengine/rules_records.py` and its `_common`, 
   or that no layer elsewhere scopes it, so every finding is `REVIEW`. It is `high` for a write or delete by
   the id alone of a record whose schema was read and names a user, owner, tenant or account; else `medium`.
   Reads are `low`, one for each model. Records that nobody owns are one finding for each file and model.
-  Routes behind an admin or role check (a comparison or a flag such as `isAdmin`) are one `low` finding for
-  the app. Quiet: the filter also holds the user (`where: {id, userId: req.user.id}`), a field of the
+  Routes behind an admin or role check (one in front of the route, or a test of the user's role or flag that
+  turns the request away, on every path to the write) are one `low` finding for the app, or one for each route
+  file past 12 routes; it names every route and its check. Quiet: the filter also holds the user (`where: {id, userId: req.user.id}`), a field of the
   record or of one it belongs to (or the id) is compared with the user and the request is refused, a second query asks for both, or
   the query is on the user's own object. The handler, the functions it calls and the middleware that the
   login engine found in front of it (app, router, mount, hooks, options) are all read. The user is
@@ -584,8 +585,11 @@ Access to single records (`checks/jsengine/rules_records.py` and its `_common`, 
   status, address or token) with the key or with a field that names an owner or an id, on the record that is
   used or one that leads to it, and a failed comparison really stops the write: it returns or throws (or the
   write is inside the branch). `next(err)` without `return` stops nothing in a handler, an `async` helper
-  must be awaited, and a condition joined by `&&` to something other than a role, a permission or the record
-  being there does not count. A comparison used for a label, one that only sends a status, one that refuses
+  must be awaited, and a condition joined by `&&` to something other than a role, a permission, a membership
+  looked up for this record or the record being there does not count. The same holds for an `if` around the
+  check, or around the call of the helper that holds it, when the write is reached without it. A read is quiet
+  only when nothing built from the record goes into a response on the other way out. A filter leads from a
+  checked record to another only by an id, not by a shared field. A comparison used for a label, one that only sends a status, one that refuses
   the owner and lets the others through, a query whose answer is never tested, and a value that may come from
   the request as well as from the user count for nothing. A comparison that may be the check but could not be
   shown to be one is named in the finding. A check of the user's role, against a literal, a constant or a
@@ -596,12 +600,15 @@ Access to single records (`checks/jsengine/rules_records.py` and its `_common`, 
   object (`req.body.user`, `const { data } = await req.json()`), or a loop that copies it field by field
   is written to a record. Certain only where the body reaches the write as it came, on code that was read.
   `REVIEW`: a schema with no field that gives a right or names an owner; a privileged field (`role`,
-  `isAdmin`, ...) that the code sets itself before the write (on the body, a copy or the record), which the
-  text then does not list as the client's; a middleware, validator or pipe that is not understood, on the
+  `isAdmin`, ...) that the code sets itself on every path before the write (on the body, a copy or the
+  record, also with `set` or `Object.assign`), which the text then does not list as the client's; a
+  privileged field written only on some paths or from its own value (a default); a call that is given what is
+  written and whose answer is not used; a middleware, validator or pipe that is not understood, on the
   route or for the whole app (a Nest pipe other than `ValidationPipe` from `@nestjs/common`, an Express
   `use` of a filter); and a record that is only known by being saved (`req.user`). A privileged field taken
-  from the body by name (also through `||`, `??`, `? :`, a spread or `record.role = ..`), by `pick` or by a
-  `zod` object is `REVIEW` when no role check is on the way. Quiet: other named fields, `pick`, a `zod`
+  from the body by name (also through `||`, `??`, `? :`, a spread, `$set` and like operators or
+  `record.role = ..`), by `pick` or by a `zod` object is `REVIEW` when no role check is on the way: one that
+  refuses, or that holds a role written in the code. Quiet: other named fields, `pick`, a `zod`
   object schema (not `passthrough`), `joi` with `stripUnknown`, a Nest DTO behind a global `ValidationPipe`
   with `whitelist`, a body schema with `additionalProperties: false` on that route. Settings are read from
   the code, not from comments or test files.
@@ -613,14 +620,17 @@ Access to single records (`checks/jsengine/rules_records.py` and its `_common`, 
   only when a record of a model that was read goes from the query to the response with nothing in between
   that could take the field out. Quiet: `select`/`omit`/`exclude` (imported lists too), `select: false`, a
   `toJSON` transform or method that takes the field out, `@Exclude` with `ClassSerializerInterceptor`, a
-  Fastify response schema that does not list the field, `delete` or a rest copy of a plain object (`_doc`
-  and `dataValues` are plain), and writing `undefined`, `null`, a fixed text or a flag over the field
-  (also with `set`). A new hash or token written to the field is still sent. On a Mongoose or Sequelize
+  Fastify response schema for the status that is sent that does not list the field, `delete` or a rest copy
+  of a plain object (`_doc` and `dataValues` are plain), and writing `undefined`, `null`, a fixed text or a
+  flag over the field (also with `set`). A `delete` or a write counts only when it is made on every path, on
+  the object itself, before the send. A new hash or token written to the field is still sent. On a Mongoose or Sequelize
   document that is not lean, `delete` and a rest copy of the document itself take nothing out. `REVIEW`:
   an unread transform, a plugin, a list of fields that could not be read, a helper that picks keys as it
   runs, a record handed to project code that is not read, a Nest interceptor other than
   `ClassSerializerInterceptor` or a decorator that was not read, code that rewrites `res.json` or
-  `res.send`, a response schema that could not be read, and a `User` or `Account` whose schema was not
+  `res.send`, a response schema that could not be read or that names the field somewhere else than where the
+  record stands, a removal on some paths only, after the send or from a nested object, any other call that is
+  given the record, another name for the record that is changed, and a `User` or `Account` whose schema was not
   found. One finding for each place; other models sent by the same route are named in it.
 
 Not covered, and silent:
