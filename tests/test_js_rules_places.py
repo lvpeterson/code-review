@@ -595,3 +595,58 @@ def test_a_host_written_by_a_helper_of_the_file(tmp_path, js_mode):
     head = "function point(x, h) { x.host = h; }\n"
     body = "const u = new URL('https://api.example.com/x');\npoint(u, req.query.h);\nfetch(u);"
     _expect(_handler(tmp_path, body, head), "JS-SSRF-001", "review", js_mode)
+
+
+def _awaiting_handler(tmp_path, body, head=""):
+    code = _EXPRESS + head + "app.get('/a', async (req, res) => {\n" + body + "\n});\n"
+    return _scan(tmp_path, {"server.js": code})
+
+
+_BASE_CFG = "const cfg = { baseURL: req.query.base, headers: {} };\n"
+_FILL = "['a', 'b'].forEach((k) => { cfg.headers[k] = req.headers[k]; });\n"
+
+
+@pytest.mark.parametrize("body,rule,expected", [
+    # an options object that is written to elsewhere still says where the call goes
+    (_BASE_CFG + _FILL + "await axios.get('/users', cfg);", "JS-SSRF-001", "certain"),
+    (_BASE_CFG + _FILL + "await axios.post('/users', {}, cfg);", "JS-SSRF-001", "certain"),
+    (_BASE_CFG + "for (const k of ['a']) { cfg.headers[k] = 'x'; }\nawait axios.get('/users', cfg);",
+     "JS-SSRF-001", "certain"),
+    (_BASE_CFG + "await login().then((t) => { cfg.headers.authorization = t; });\nawait axios.get('/users', cfg);",
+     "JS-SSRF-001", "certain"),
+    ("const cfg = { baseURL: req.query.base, params: {} };\n"
+     "Object.entries(req.query).forEach(([k, v]) => { cfg.params[k] = v; });\nawait axios.get('/users', cfg);",
+     "JS-SSRF-001", "certain"),
+    ("const first = { baseURL: req.query.base, headers: {} };\nconst cfg = first;\n" + _FILL
+     + "await axios.get('/users', cfg);", "JS-SSRF-001", "certain"),
+    ("let cfg = { baseURL: req.query.base };\nconst retry = () => { cfg = { ...cfg, retried: true }; };\n"
+     "await axios.get('/users', cfg).catch(retry);", "JS-SSRF-001", "review"),
+    ("let cfg = { baseURL: req.query.base };\nif (req.query.x) cfg = { baseURL: API };\n"
+     "await axios.get('/users', cfg);", "JS-SSRF-001", "review"),
+    ("let cfg = { baseURL: API };\nconst move = () => { cfg = { baseURL: req.query.base }; };\nmove();\n"
+     "await axios.get('/users', cfg);", "JS-SSRF-001", "review"),
+    ("let first = { baseURL: req.query.base };\nlet cfg = first;\nconst retry = () => { cfg = { ...cfg }; };\n"
+     "await axios.get('/users', cfg);", "JS-SSRF-001", "review"),
+    (_BASE_CFG + "['a'].forEach(() => { cfg.baseURL = API; });\nawait axios.get('/users', cfg);",
+     "JS-SSRF-001", "review"),
+    (_BASE_CFG + "['a'].forEach((k) => { cfg[k] = 'x'; });\nawait axios.get('/users', cfg);",
+     "JS-SSRF-001", "review"),
+    (_BASE_CFG + "Object.assign(cfg, req.app.locals.extra);\nawait axios.get('/users', cfg);",
+     "JS-SSRF-001", "review"),
+    ("const u = new URL(req.query.u);\nif (u.hostname !== 'a.example') return res.end();\n"
+     "const cfg = { baseURL: u.href, headers: {} };\n" + _FILL + "await axios.get('/users', cfg);",
+     "JS-SSRF-001", "review"),
+    ("const cfg = { baseURL: API, headers: {} };\n" + _FILL + "await axios.get('/users', cfg);", "JS-SSRF-001", None),
+    ("const cfg = { headers: {} };\n" + _FILL + "await axios.get('/users', cfg);", "JS-SSRF-001", None),
+    # the same for the `root` of a file that is sent
+    ("const o = { root: req.query.dir, headers: {} };\n['x-a'].forEach((k) => { o.headers[k] = '1'; });\n"
+     "res.sendFile('index.html', o);", "JS-PATH-001", "certain"),
+    ("let o = { root: req.query.dir };\nconst again = () => { o = { ...o }; };\nres.sendFile('index.html', o);",
+     "JS-PATH-001", "review"),
+    ("const o = { root: req.query.dir };\n['x'].forEach(() => { o.root = BASE; });\nres.sendFile('index.html', o);",
+     "JS-PATH-001", "review"),
+    ("const o = { root: BASE, headers: {} };\n['x-a'].forEach((k) => { o.headers[k] = req.query.h; });\n"
+     "res.sendFile('index.html', o);", "JS-PATH-001", None),
+])
+def test_options_written_to_elsewhere(tmp_path, js_mode, body, rule, expected):
+    _expect(_awaiting_handler(tmp_path, body, _HOSTS), rule, expected, js_mode)

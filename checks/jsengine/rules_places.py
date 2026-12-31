@@ -160,6 +160,9 @@ class _Decls:
             if render(callee) == "Object.assign":
                 self._fill(args[0] if args else {})
                 for source in args[1:]:
+                    if source.get("k") != "obj" or any(p.get("spread") or p.get("key") is None
+                                                       for p in source.get("props") or []):
+                        self._write(args[0] if args else {}, "*", None, "=", d.get("line", 0))  # any property
                     for p in source.get("props") or [] if source.get("k") == "obj" else []:
                         self._write(args[0], p.get("key"), p.get("value"), "=", d.get("line", 0))
             elif callee.get("k") == "member" and callee.get("prop") in _WRITE_METHODS \
@@ -876,10 +879,43 @@ def _judge_options(model, scope, flow, options: dict) -> Optional[tuple]:
     return None
 
 
+_UNSURE_OPTIONS = "the options are set again or written after they are made; what `{}` holds at this call is not proven"
+
+
+def _objects(scope: Scope, e: dict, key: str, depth: int = 0) -> list:
+    """(object literal, whether its `key` surely holds at the call) for the options `e`: the literal itself, or
+    those that a name is declared or set with when it is written to or set again, so `follow` stops at it."""
+    if e.get("k") == "obj":
+        return [(e, True)]
+    if e.get("k") != "name" or depth > 3:
+        return []
+    name = e.get("id")
+    _, decls = scope.binding(name)
+    if not decls:
+        return []
+    found, changes = decls.found.get(name, []), _reassigned(decls, name)
+    # a write to the key itself, or to a property that is not named
+    sure = len(found) == 1 and not changes and not any(w.prop in (key, "*") for w in decls.writes.get(name, []))
+    out = []
+    for v in [*found, *(a.get("value") for a in changes)]:
+        while isinstance(v, dict) and v.get("k") == "await":
+            v = v.get("e")
+        if isinstance(v, dict) and v.get("k") in ("obj", "name") and v.get("id") != name:
+            out += [(obj, sure and inner) for obj, inner in _objects(scope, v, key, depth + 1)]
+    return out
+
+
 def _judge_base(model, scope, flow, url, options: dict) -> Optional[tuple]:
     """`axios.get('/x', {baseURL})`: the doubts, or None when the options do not move the call."""
-    if options.get("k") != "obj":
-        return None
+    got = []
+    for obj, sure in _objects(scope, options, "baseURL"):
+        verdict = _base_of(model, scope, flow, url, obj)
+        if verdict is not None:
+            got.append(verdict if sure else (*verdict, _UNSURE_OPTIONS.format("baseURL")))
+    return min(got, key=len) if got else None
+
+
+def _base_of(model, scope, flow, url, options: dict) -> Optional[tuple]:
     base = next((p.get("value") for p in options.get("props") or [] if p.get("key") == "baseURL"), None)
     if base is None or free(scope, base) or not reads(scope, base, flow):
         return None
@@ -905,8 +941,7 @@ def _judge_ssrf(model, flow, call) -> Optional[Verdict]:
         return None
     if pos and symbol.startswith("npm:axios#"):
         got = _judge_base(model, scope, flow, args[0], target)
-        return None if got is None else Verdict("JS-SSRF-001", "high" if not got else "medium", got)
-    if target.get("k") == "obj":
+    elif target.get("k") == "obj":
         got = _judge_options(model, scope, flow, target)
     elif re.match(r"node:(net|tls)#", symbol):
         if pos == 0 and len(args) > 1 and free(scope, args[1]):
@@ -923,8 +958,11 @@ def _judge_ssrf(model, flow, call) -> Optional[Verdict]:
                    "is not clear",)
     if got is not None:
         addresses = [e]
-        if target.get("k") == "obj":
-            addresses = [p.get("value") for p in target.get("props") or [] if p.get("key") in _ADDRESS_KEYS]
+        options = [obj for obj, _ in _objects(scope, target, "baseURL")] if pos and symbol.startswith("npm:axios#") \
+            else [target] if target.get("k") == "obj" else []
+        if options:
+            addresses = [p.get("value") for obj in options for p in obj.get("props") or []
+                         if p.get("key") in _ADDRESS_KEYS]
         if any(_host_tested(scope, x) for x in addresses):
             got = (*got, _TESTED)
     return None if got is None else Verdict("JS-SSRF-001", "high" if not got else "medium", got)
@@ -1109,11 +1147,15 @@ def _judge_root(scope: Scope, flow, call) -> Optional[Verdict]:
     if pos >= len(args):
         return None
     target = scope.follow(args[pos])
+    found = []
+    for obj, sure in _objects(scope, target, "root"):
+        root = next((p.get("value") for p in obj.get("props") or [] if p.get("key") == "root"), None)
+        if root is not None and reads(scope, root, flow):
+            found.append(() if sure else (_UNSURE_OPTIONS.format("root"),))
+    if found:
+        return Verdict("JS-PATH-001", "high", min(found, key=len))
     if target.get("k") == "obj":
-        root = next((p.get("value") for p in target.get("props") or [] if p.get("key") == "root"), None)
-        if root is None or not reads(scope, root, flow):
-            return None
-        return Verdict("JS-PATH-001", "high")
+        return None
     if flow.sink.symbol.startswith("npm:fastify#") and _member(flow.sink.symbol) == "sendFile" \
             and target.get("k") != "func":
         return Verdict("JS-PATH-001", "high")  # the second argument is the root itself
