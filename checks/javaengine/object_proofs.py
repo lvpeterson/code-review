@@ -60,18 +60,20 @@ def _status(expr) -> bool:
 
 def _constant(expr) -> bool:
     """A value written in the source: nothing of any object can be in it."""
-    k = expr.get("k")
-    if k in ("lit", "class_lit"):
-        return True
-    if k in ("name", "field"):
-        return (expr.get("id") or expr.get("name") or "").isupper() or _status(expr)
-    if k == "bin":
-        return all(_constant(expr.get(side) or {}) for side in ("l", "r"))
-    if k == "call":
-        return expr.get("name") == "of" and all(_constant(a) for a in expr.get("args") or [])
-    if k == "new":
-        return not expr.get("anon") and all(_constant(a) for a in expr.get("args") or [])
-    return False
+    stack = [expr]          # not recursive: a long string concatenation is a deep tree
+    while stack:
+        e = stack.pop() or {}
+        k = e.get("k")
+        if k == "bin":
+            stack += [e.get("l"), e.get("r")]
+        elif (k == "call" and e.get("name") == "of") or (k == "new" and not e.get("anon")):
+            stack += e.get("args") or []
+        elif k in ("name", "field"):
+            if not ((e.get("id") or e.get("name") or "").isupper() or _status(e)):
+                return False
+        elif k not in ("lit", "class_lit"):
+            return False
+    return True
 
 
 def refusal(expr) -> bool:
