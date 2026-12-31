@@ -461,6 +461,17 @@ def test_the_reply_of_any_other_server_is_for_review(tmp_path, code):
     assert levels(tmp_path, code, "PHP-CONSUME-001") == "R"
 
 
+ONE_OF_TWO = CURL.format(HERE, "") + CURL.format(ASK, "").replace("$c", "$d").replace("$r", "$s")
+EITHER = {"the picked one first": "$x = $a ? $s : $r;\necho $x;\n", "the picked one last": "$x = $a ? $r : $s;\necho $x;\n",
+          "gathered in a loop": "$x = '';\nforeach ($l as $i) { $x .= $r; $x .= $s; }\necho $x;\n"}
+
+
+@pytest.mark.parametrize("use", EITHER.values(), ids=EITHER)
+def test_one_of_two_replies_is_certain_where_one_server_is_picked(tmp_path, use):
+    code = ONE_OF_TWO.replace("echo $r;\n", "").replace("echo $s;\n", "") + use
+    assert levels(tmp_path, code, "PHP-CONSUME-001") == "C"
+
+
 def _found(tmp_path, code):
     (tmp_path / "z.php").write_text("<?php\n" + code, encoding="utf-8")
     return scan(php.build(Path(str(tmp_path))))[0]      # build() keeps a model per object
