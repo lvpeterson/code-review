@@ -117,6 +117,12 @@ class Calls:
         self.models = [(parse_symbol(m.symbol), m) for m in models]
         self.by_last: dict = {}
         self.by_assign: dict = {}  # property -> sinks that are written to, not called
+        self.by_return: dict = {}  # framework -> (property path, sink) for what a route handler returns
+        for s in sinks:
+            if s.symbol.startswith("return:"):
+                name, _, path = s.symbol[len("return:"):].partition("#")
+                self.by_return.setdefault(name, []).append((tuple(path.split(".")) if path else (), s))
+        self.sinks = [x for x in self.sinks if not x[1].symbol.startswith("return:")]
         for wanted, s in [x for x in self.sinks if x[1].symbol.endswith("=")]:
             self.by_assign.setdefault(wanted[1][-1], []).append((wanted, s))
         for wanted, s in [x for x in self.sinks if not x[1].symbol.endswith("=")]:
@@ -763,6 +769,27 @@ class Calls:
             if sink not in seen:
                 seen.add(sink)
                 self.check_args(frame, state, e, sink, doubts, sure, args)
+
+    def check_return(self, frame, value: V.Val, line: int) -> None:
+        """The `return:` sinks: what a route handler returns, or a property inside it."""
+        entry = self.solver.entries.get(frame.fn.id)
+        if entry is None:
+            return
+        if entry.framework == "nextjs":
+            name = f"nextjs.{entry.kind}"
+        elif entry.kind in ("", "http"):  # not a resolver or a message handler
+            name = entry.framework
+        else:
+            return
+        for path, sink in self.by_return.get(name, ()):
+            got = value
+            for prop in path:
+                if got.fields is None or prop not in got.fields and "*" not in got.fields:
+                    break  # no such property is written; a value returned whole is for the sink without a path
+                got = V.member(got, prop)
+            else:
+                key = (frame.rel, line, None, sink.rule, sink.kind, sink, 0)
+                self.handle(frame, key, sink, frame.rel, line, self.sink_value(sink, got), frozenset())
 
     def check_shape(self, frame, e, args, name) -> None:
         """`exec`, or a spawn with a shell, on something that was not traced: by its name and arguments

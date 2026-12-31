@@ -346,7 +346,9 @@ class Solver:
             self.statement_check(frame, state, e, line)
         elif k == "return":
             if s.get("e") is not None:
-                value = V.step(self.eval(frame, state, s["e"]), frame.rel, line, "returned")
+                value = self.eval(frame, state, s["e"])
+                self.calls.check_return(frame, self.poisoned(state, value), line)
+                value = V.step(value, frame.rel, line, "returned")
                 frame.summary.ret = V.join(frame.summary.ret, self.poisoned(state, value))
             state.dead = True
         elif k == "throw":
