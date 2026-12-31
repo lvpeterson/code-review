@@ -539,3 +539,22 @@ def test_fastify_html_in_a_route_hook(tmp_path, js_mode):
             "fastify.get('/a', { preHandler: [asHtml] }, async (request, reply) => {\n"
             "return `<h1>${request.query.n}</h1>`;\n});\n")
     _expect(_scan(tmp_path, {"server.js": code}, routes_fastify.discover), "JS-XSS-001", "review", js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("res.locals.type = 'user';\nres.send('<h1>' + req.query.n);", "certain"),
+    ("req.session.type = 'admin';\nres.locals.page.type = 'text';\nres.send('<h1>' + req.query.n);", "certain"),
+    ("res.type('text');\nres.send('<h1>' + req.query.n);", None),
+])
+def test_a_deeper_type_property_is_not_the_content_type(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body), "JS-XSS-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("ctx.state.type = 'user';\nctx.body = '<h1>' + ctx.query.n;", "certain"),
+    ("ctx.type = 'text';\nctx.body = '<h1>' + ctx.query.n;", None),
+    ("ctx.response.type = 'text';\nctx.body = '<h1>' + ctx.query.n;", None),
+])
+def test_koa_type_property(tmp_path, js_mode, body, expected):
+    code = ("const Koa = require('koa');\nconst app = new Koa();\napp.use(async (ctx) => {\n" + body + "\n});\n")
+    _expect(_scan(tmp_path, {"server.js": code}, routes_koa.discover), "JS-XSS-001", expected, js_mode)

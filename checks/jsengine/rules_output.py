@@ -571,12 +571,20 @@ def _type_in_headers(scope: Scope, e) -> Optional[str]:
     return found
 
 
+def _type_property(target: dict) -> bool:
+    """`res.type` or `ctx.response.type`. A `type` kept deeper (`res.locals.type`) is not the response's."""
+    obj = target.get("obj") or {}
+    if obj.get("k") == "member" and obj.get("prop") == "response":
+        obj = obj.get("obj") or {}
+    return target.get("prop") == "type" and obj.get("k") == "name"
+
+
 def _type_set(scope: Scope, e: dict) -> Optional[str]:
     """The content type that the expression `e` sets on a response."""
     k = e.get("k")
     if k == "assignx":
         target = e.get("target") or {}
-        if target.get("prop") == "type" and _root(target) == "ctx":
+        if _type_property(target) and _root(target) == "ctx":
             return _type_of_value(scope, e.get("value"))
         return None
     if k != "call":
@@ -635,7 +643,7 @@ def _settings(model, file: str, fn, roots: set, depth: int = 0) -> list:
     for s, path, leaves in _blocks(fn.body):
         if s.get("k") == "assign":
             target = s.get("target") or {}
-            if target.get("prop") == "type" and _root(target) in roots:
+            if _type_property(target) and _root(target) in roots:
                 out.append(Setting(_type_of_value(scope, s.get("value")), s.get("line", 0), path, leaves))
         for e in _own(s):
             holder = (e.get("callee") or {}).get("obj") if e.get("k") == "call" else e.get("target")
