@@ -409,3 +409,32 @@ def test_request_patterns_given_to_string_methods(tmp_path, js_mode, body, expec
 def test_a_string_method_in_a_helper(tmp_path, js_mode):
     head = "const has = (s, p) => s.match(p);\n"
     _expect(_handler(tmp_path, "has(store.name, req.query.q);", head), "JS-RES-004", "review", js_mode)
+
+
+# -- prototype pollution: assigning into an object picked by the request -----------------
+
+@pytest.mark.parametrize("body,expected", [
+    ("Object.assign(store[req.params.id], req.body);", "certain"),
+    ("_.assign(store[req.body.a], req.body.v);", "certain"),
+    ("_.extend(store[req.body.a], req.body);", "certain"),
+    ("_.merge(store[req.body.a], { seen: true });", "review"),
+    ("const rec = store[req.params.id];\nObject.assign(rec, req.body);", "certain"),
+    ("const rec = store[req.params.id] || {};\nObject.assign(rec, req.body);", "certain"),
+    ("Object.assign(store[req.body.a] = store[req.body.a] || {}, req.body.v);", "certain"),
+    ("Object.assign(store[req.params.id], { name: req.body.name });", "review"),
+    ("Object.assign(store[req.params.id], store.defaults);", "review"),
+    ("const k = req.body.a;\nif (k === '__proto__') return res.end();\nObject.assign(store[k], req.body);", None),
+    ("const k = req.body.a;\nif (!['a', 'b'].includes(k)) return res.end();\nObject.assign(store[k], req.body);",
+     None),
+    ("const k = req.body.a;\nif (!Object.hasOwn(store, k)) return res.end();\nObject.assign(store[k], req.body);",
+     "review"),
+    ("Object.assign({}, req.body);", None),
+    ("Object.assign(store, req.body);", None),
+    ("const record = store.current;\nObject.assign(record, req.body);", None),
+    ("Object.assign({}, store[req.params.id], req.body);", None),
+    ("Object.assign(store[0], req.body);", None),
+    ("Object.assign(store['user_' + req.params.id], req.body);", None),
+    ("const i = store.list.findIndex((x) => x.id === req.params.id);\nObject.assign(store.list[i], req.body);", None),
+])
+def test_assigning_into_a_picked_object(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body, files=_NEW), "JS-PROTO-001", expected, js_mode)

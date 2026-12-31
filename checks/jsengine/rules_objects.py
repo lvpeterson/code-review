@@ -734,6 +734,44 @@ def _reduce_walk(functions: dict, call) -> Optional[tuple]:
     return callee.get("obj") or {}, args[1], fn, writes
 
 
+def _held(fn) -> dict:
+    """{name: the `x[key]` reads it may hold} of one function."""
+    out: dict = {}
+    for s in _walk(fn.body):
+        if s.get("k") == "var" and s.get("name"):
+            out.setdefault(s["name"], []).extend(_reads_of(s.get("init")))
+        elif s.get("k") in ("assign", "assignx") and (s.get("target") or {}).get("k") == "name":
+            out.setdefault(s["target"].get("id"), []).extend(_reads_of(s.get("value")))
+    return out
+
+
+# functions that write the properties of their later arguments into their first
+_ASSIGNERS = ("assign", "assignIn", "extend", "merge", "mergeWith", "defaults", "defaultsDeep")
+
+
+def _assigns(syms, written: list) -> Optional[int]:
+    """Which argument of a call gets the properties of those after it written into it."""
+    for spec, path in syms:
+        path = tuple(p for p in path if p != "default")
+        package, _, member = spec.partition("/")
+        if spec == "global" and path == ("Object", "assign") \
+                or spec in ("lodash", "lodash-es") and len(path) == 1 and path[0] in _ASSIGNERS \
+                or package in ("lodash", "lodash-es") and member in _ASSIGNERS and not path \
+                or spec.startswith("lodash.") and not path \
+                and spec[7:] in [a.lower() for a in _ASSIGNERS]:
+            return 0
+        if spec == "extend" and not path:
+            return 1 if written and written[0].get("k") == "bool" else 0
+    return None
+
+
+def _chosen_names(v: V.Val) -> bool:
+    """Is `v` an object whose property names the request chooses?"""
+    if v.obj is not None:
+        return True
+    return any(t.src[0] == "s" and t.shape != V.TEXT for t in v.traces.values())
+
+
 def _walked(functions: dict, fn) -> dict:
     """{name: the `reduce` walk whose result it is} of one function."""
     out = {}
@@ -983,6 +1021,17 @@ class _Calls(Calls):
             out = V.step(out, frame.rel, line, _MADE)
         return out
 
+    def assigned_into(self, frame, state, e, fnv, args) -> None:
+        """`Object.assign(store[key], value)` writes to a prototype when `key` is `__proto__`."""
+        written = e.get("args") or []
+        at = _assigns(fnv.syms, written)
+        if at is None or len(written) <= at + 1 or len(args) <= at + 1:
+            return
+        why = () if any(_chosen_names(v) for v in args[at + 1:]) else \
+            ("which names are assigned is not shown to be the request's choice; only those are set on a prototype",)
+        for write in self.solver.picked(frame, written[at], why):
+            self.solver.key_sink(frame, state, write, e.get("line", 0))
+
     def asked_pattern(self, frame, e, fnv, recv, prop, args) -> None:
         """A string method given a string takes it as a pattern."""
         written = e.get("args") or []
@@ -1012,6 +1061,7 @@ class _Calls(Calls):
             path, start, callback, _ = walk
             write = _Write(path, True, None, start, (callback.id,))
             self.solver.key_sink(frame, state, write, e.get("line", 0))
+        self.assigned_into(frame, state, e, fnv, args)
         if prop in _PATTERN_TAKERS:
             self.asked_pattern(frame, e, fnv, recv, prop, args)
         if prop in ("test", "exec") and args:
@@ -1060,6 +1110,7 @@ class _Solver(taint.Solver):
         self.merges = {}
         self.setters = {}
         self.walked: dict = {}  # function id -> _walked
+        self.held: dict = {}  # function id -> _held
         self.by_file: dict = {}  # file -> {function id: function}
         for rel, f in model.ir.items():
             for fn in f.functions:
@@ -1074,6 +1125,37 @@ class _Solver(taint.Solver):
             self.by_file[rel] = {fn.id: fn for fn in self.model.ir[rel].functions}
         return self.by_file[rel]
 
+    def walks(self, frame) -> dict:
+        fid = frame.fn.id
+        if fid not in self.walked:
+            self.walked[fid] = _walked(self.functions(frame.rel), frame.fn)
+        return self.walked[fid]
+
+    def picked(self, frame, target, why: tuple) -> list:
+        """The writes that putting properties into `target` amounts to."""
+        e = _unwrapped(target)
+        found = [e]
+        walk = _reduce_walk(self.functions(frame.rel), e)
+        if e.get("k") == "name":
+            fid = frame.fn.id
+            if fid not in self.held:
+                self.held[fid] = _held(frame.fn)
+            found = self.held[fid].get(e.get("id"), [])
+            walk = self.walks(frame).get(e.get("id"))
+        out = []
+        if walk:
+            path, start, callback, _ = walk
+            out.append(_Write(path, True, None, start, (callback.id,), why))
+        for read in found:
+            e, level = read, 0
+            while e.get("k") == "member":
+                key = _computed(e)
+                if key is not None:
+                    last = None if not level else _last_prop(read)
+                    out.append(_Write(key, level > 0, last, _unwrapped(e.get("obj")), (), why))
+                e, level = _unwrapped(e.get("obj")), level + 1
+        return out
+
     def written(self, frame, state, target, line):
         """A member is changed: which keys on the way to it pick the object that is changed."""
         for write in _nested_keys(target):
@@ -1082,10 +1164,7 @@ class _Solver(taint.Solver):
         while e.get("k") == "member":
             e, level = _unwrapped(e.get("obj")), level + 1
         if e.get("k") == "name":
-            fid = frame.fn.id
-            if fid not in self.walked:
-                self.walked[fid] = _walked(self.functions(frame.rel), frame.fn)
-            walk = self.walked[fid].get(e.get("id"))
+            walk = self.walks(frame).get(e.get("id"))
         else:
             walk = _reduce_walk(self.functions(frame.rel), e)
         if walk:
