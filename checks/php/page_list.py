@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from checks.php.pages import _EXTENSIONS, _FRONT, WEB_ROOTS, Page, pages
+from checks.php.pages import _EXTENSIONS, _FRONT, WEB_ROOTS, Page
 from checks.php.project import _INCLUDES, PhpFile, Project
 from core.models import Route
 
@@ -29,10 +29,10 @@ def every(project: Project) -> list[Page]:
     return [page for rel, file in sorted(project.files.items()) if (page := _page(rel, file))]
 
 
-def listed(project: Project) -> tuple[list[Page], dict]:
+def listed(project: Project, judged_as_pages: list[Page]) -> tuple[list[Page], dict]:
     """(the pages, {a file that was not read: why}). Nothing is known of what such a file does, so it is not left out
     as one that only defines things, and neither is a file that includes it at its top."""
-    found = {page.file: page for page in pages(project)}
+    found = {page.file: page for page in judged_as_pages}
     lost = {rel: f"this file was not read: {file.tree.unread[0].why}"
             for rel, file in project.files.items() if file.tree._from == -1}
     if lost:

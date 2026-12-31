@@ -21,7 +21,7 @@ from checks.php.login_seen import LoginSeen
 from checks.php.nodes import _EXITS, _children, _exits, _named_call, _operator
 from checks.php import page_list
 from checks.php.page_list import listed
-from checks.php.pages import Page, framework_files
+from checks.php.pages import Page, framework_files, pages
 from checks.php.parse import _preorder, node_text
 from checks.php.project import (_CALLS, _CLASSES, _INCLUDES, Budget, Func, PhpFile, Project, _arguments, _bare,
                                 _literal, _value)
@@ -1423,7 +1423,7 @@ _TOO_DEEP = "some code is nested too deeply to follow"
 
 
 def judged(project: Project) -> list[_Judged]:
-    found, lost = listed(project)
+    found, lost = listed(project, pages(project))
     if not found:
         return []
     budget = project.clock(SCAN_SECONDS)
