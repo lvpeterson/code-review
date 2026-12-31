@@ -294,3 +294,22 @@ def test_a_project_subclass_of_object_input_stream_is_review(tmp_path):
 """, imports="import java.io.*;\n")
     found = run(tmp_path, {SRC + "C.java": text, SRC + "Safe.java": safe})
     assert rules(found, "JAVA-DESER-001") == at(text, [("in.readObject", "medium", "REVIEW")])
+
+
+def test_an_escaped_model_attribute_is_not_reported(tmp_path):
+    text = java('''
+  @GetMapping("/a") String a(@RequestParam String q, Model m) {
+    String safe = HtmlUtils.htmlEscape(q);
+    m.addAttribute("a", HtmlUtils.htmlEscape(q));
+    m.addAttribute("b", safe);
+    return "page"; }
+''', imports="import org.springframework.web.util.HtmlUtils;\n").replace("@RestController", "@Controller")
+    found = run(tmp_path, {SRC + "C.java": text, TPL + "page.html": '<p th:utext="${a}"></p>\n<p th:utext="${b}"></p>\n'})
+    assert rules(found, "JAVA-XSS-002") == []
+
+
+def test_jsp_expressions_that_are_switched_off_are_review(tmp_path):
+    webxml = ("<web-app><jsp-config><jsp-property-group><url-pattern>*.jsp</url-pattern>"
+              "<el-ignored>true</el-ignored></jsp-property-group></jsp-config></web-app>")
+    found = run(tmp_path, {"src/main/webapp/a.jsp": "<p>${param.q}</p>\n", "src/main/webapp/WEB-INF/web.xml": webxml})
+    assert [c for _, _, c in rules(found, "JAVA-XSS-002")] == ["REVIEW"]

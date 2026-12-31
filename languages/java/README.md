@@ -339,17 +339,25 @@ high may be right.
 
 | Rule | Reports | REVIEW when | Can be missed |
 |---|---|---|---|
-| `JAVA-REDIR-001` | `sendRedirect`, `redirect:` view names, `RedirectView`, `Location` headers, `ResponseEntity.status(3xx).location`, JAX-RS `seeOther` | a condition in the method tests the value; a configured base comes first; the flow is partly unread | a target that starts with constant text naming a host or a path (`/x...`) is taken as safe, also when the constant sits in a helper's caller |
+| `JAVA-REDIR-001` | `sendRedirect`, `redirect:` view names, `RedirectView`, `Location` headers, `ResponseEntity.status(3xx).location`, JAX-RS `seeOther` | a configured base comes first; the flow is partly unread; see "Certain only when unchecked" below | a target that starts with constant text naming a host or a path (`/x...`, `items/`, `page.jsp?`) is taken as safe, also when the constant sits in a helper's caller |
 | `JAVA-INJ-002` | `JpaSort.unsafe`, PageHelper and MyBatis-Plus order calls, a `Sort`/`Pageable` handed to a native query | the sort object comes from a caller other than the handler | column names passed to other query builders |
 | `JAVA-INJ-004` | SpEL, OGNL, MVEL, JEXL, EL, `ScriptEngine`, Groovy | `SimpleEvaluationContext` is the only context in the method (else in the imports) | expression libraries not listed |
 | `JAVA-INJ-005` | templates built from input (FreeMarker, Velocity, Handlebars, Pebble) and view names from input | `TemplateEngine.process` (name or template); no Thymeleaf in the module; a helper builds the name | a view name returned by a method outside the controller |
-| `JAVA-INJ-006/007` | LDAP base and filter, XPath text, JNDI names | a condition tests the value | a JNDI name after a constant `java:` or host prefix is taken as safe |
-| `JAVA-INJ-008` | request input in a response header (low) | always: containers reject CR and LF | |
+| `JAVA-INJ-006/007` | LDAP base and filter, XPath text, JNDI names | see "Certain only when unchecked" below | a JNDI name after a constant `java:` or host prefix is taken as safe |
+| `JAVA-INJ-008` | request input in a CORS, cookie or content type header, or in a header name that is not constant (low) | always: containers reject CR and LF | other headers, `Content-Disposition` among them |
 | `JAVA-XSS-001` | input written to a response writer or returned as text | the content type is not set to HTML or cannot be read | a writer passed into a helper; the app's own encoder gives REVIEW |
 
-A condition on another variable or in another method than the sink does not lower
-these to REVIEW. `ALLOWED.contains(value)` on a constant collection settles
-redirects, view names, templates and JNDI names.
+**Certain only when unchecked.** These rules, and deserialization, are certain
+only where the request value surely reaches the sink as it was sent. The finding
+is REVIEW when, on the way, the value (or what it was made from) is used in any
+condition (even a null check), is handed to a method of the project or an unknown
+one, or goes through a call that may change or test it. Trimming, joining,
+decoding and building text or a URL do not count. Still missed: a check made by
+a filter, an aspect or an annotation, or on a copy kept in a field. The four
+older rules (SQL, command, path, SSRF) do not use this.
+
+`ALLOWED.contains(value)` on a constant collection settles redirects, view
+names, templates and JNDI names.
 
 Not checked: cookie values handed to `addCookie`, `ResponseEntity` headers other than `Location`, and a
 returned `ResponseEntity<?>` or `ResponseEntity<Object>` body (XSS).

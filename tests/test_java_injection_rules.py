@@ -1,6 +1,10 @@
 """Data-flow injection rules beyond SQL, command, path and SSRF."""
 from __future__ import annotations
 
+import time
+
+import pytest
+
 from tests.test_java_rules_taint import HEAD, brief, check, line_of
 
 IMPORTS = ("import jakarta.servlet.http.*;\nimport org.springframework.stereotype.Controller;\n"
@@ -138,9 +142,9 @@ def test_ldap_xpath_jndi_and_header(tmp_path):
   @GetMapping("/f") void f(@RequestParam String q) throws Exception {
     new javax.naming.InitialContext().lookup("java:comp/env/" + q); }
   @GetMapping("/g") void g(@RequestParam String q, HttpServletResponse r) {
-    r.setHeader("X-Name", q); }
+    r.setHeader("Set-Cookie", q); }
 ''', [('"(uid=" + q', "JAVA-INJ-006", None), ("x.evaluate", "JAVA-INJ-006", None),
-      ("lookup(q)", "JAVA-INJ-007", None), ('r.setHeader("X-Name"', "JAVA-INJ-008", "REVIEW")])
+      ("lookup(q)", "JAVA-INJ-007", None), ('r.setHeader("Set-Cookie"', "JAVA-INJ-008", "REVIEW")])
 
 
 def test_xss_from_a_servlet_writer(tmp_path):
@@ -226,3 +230,169 @@ def test_a_method_that_evaluates_with_the_simple_context_is_review(tmp_path):
     found = [r for r in rules(run(tmp_path, text)) if r[1] == "JAVA-INJ-004"]
     assert found == [(line_of(text, "// standard"), "JAVA-INJ-004", None),
                      (line_of(text, "// simple"), "JAVA-INJ-004", "REVIEW")]
+
+
+# -- certain only where the value surely arrives unchecked -----------------
+
+SCRIPTS = ("import javax.script.*;\nimport javax.xml.xpath.*;\n"
+           "import org.springframework.expression.spel.standard.SpelExpressionParser;\n")
+
+
+@pytest.mark.parametrize("before", [
+    "if (q != null) log();",
+    "boolean ok = q.matches(\"[a-z]+\"); if (!ok) return;",
+    "assert q.length() < 9;",
+    "switch (q) { case \"a\" -> log(); default -> log(); }",
+    "while (q.isEmpty()) log();",
+    "check(q);",
+    "other.verify(q);",
+    "org.springframework.util.Assert.hasText(q, \"x\");",
+    "q = q.replace(\"a\", \"\");",
+    "q = q.substring(1);",
+    "q = escape(q);",
+    "String copy = q.trim(); check(copy);",
+])
+@pytest.mark.parametrize("sink,rule", [
+    ("new SpelExpressionParser().parseExpression(q);", "JAVA-INJ-004"),
+    ("r.sendRedirect(q);", "JAVA-REDIR-001"),
+])
+def test_a_value_looked_at_or_changed_is_review(tmp_path, before, sink, rule):
+    expect(tmp_path, f'''
+  @GetMapping("/a") void a(@RequestParam String q, HttpServletResponse r) throws Exception {{
+    {before}
+    {sink} }}
+''', [(sink, rule, "REVIEW")], imports=SCRIPTS,
+        extra="  Object other;\n  void check(String s) {}\n  String escape(String s) { return s; }\n  void log() {}\n")
+
+
+@pytest.mark.parametrize("before", [
+    "q = q.trim();",
+    "String t = \"x\".concat(q); q = String.valueOf(t);",
+    "log.info(\"q {}\", q);",
+    "new SpelExpressionParser().parseExpression(\"1\");",
+])
+def test_neutral_steps_stay_certain(tmp_path, before):
+    expect(tmp_path, f'''
+  @GetMapping("/a") void a(@RequestParam String q) throws Exception {{
+    {before}
+    new SpelExpressionParser().parseExpression(q); }}
+''', [("parseExpression(q)", "JAVA-INJ-004", None)], imports=SCRIPTS,
+        extra="  org.slf4j.Logger log;\n")
+
+
+def test_a_check_inside_the_method_that_holds_the_sink_is_review(tmp_path):
+    text = web('''
+  @GetMapping("/a") void a(@RequestParam String q) throws Exception {
+    run(q); }
+  void run(String s) {
+    if (s.isEmpty()) return;
+    new SpelExpressionParser().parseExpression(s); } // checked
+  @GetMapping("/b") void b(@RequestParam String z) throws Exception {
+    go(z); }
+  void go(String s) {
+    new SpelExpressionParser().parseExpression(s); } // open
+''', imports=SCRIPTS)
+    assert rules(run(tmp_path, text)) == [(line_of(text, "// checked"), "JAVA-INJ-004", "REVIEW"),
+                                          (line_of(text, "// open"), "JAVA-INJ-004", None)]
+
+
+def test_script_engines_and_xpath_made_through_factories(tmp_path):
+    expect(tmp_path, '''
+  @GetMapping("/a") void a(@RequestParam String q) throws Exception {
+    var en = new ScriptEngineManager().getEngineByName("js"); en.eval(q); }
+  @GetMapping("/b") void b(@RequestParam String q) throws Exception {
+    new ScriptEngineManager().getEngineByName("js").eval(q); }
+  @GetMapping("/c") void c(@RequestParam String q) throws Exception {
+    XPathFactory.newInstance().newXPath().evaluate(q, new Object()); }
+''', [("en.eval", "JAVA-INJ-004", None), ('("js").eval(q)', "JAVA-INJ-004", None),
+      ("newXPath().evaluate", "JAVA-INJ-006", None)], imports=SCRIPTS)
+
+
+def test_redirects_that_stay_on_this_host_are_nothing(tmp_path):
+    expect(tmp_path, '''
+  @GetMapping("/a") String a(@RequestParam String v) { return "redirect:items/" + v; }
+  @GetMapping("/b") void b(@RequestParam String v, HttpServletResponse r) throws Exception {
+    r.sendRedirect("items?q=" + v); r.sendRedirect("page.jsp?q=" + v); }
+  @GetMapping("/c") void c(@RequestParam String v, HttpServletResponse r) throws Exception {
+    r.sendRedirect(UriComponentsBuilder.fromPath("/x").queryParam("q", v).toUriString()); }
+  @GetMapping("/d") void d(@RequestParam String v, HttpServletResponse r) throws Exception {
+    r.sendRedirect(ServletUriComponentsBuilder.fromCurrentContextPath().path("/x/{id}").buildAndExpand(v)
+        .toUriString()); }
+  @GetMapping("/e") void e(@RequestParam String v, HttpServletResponse r) throws Exception {
+    r.sendRedirect(safe(v)); }
+  @GetMapping("/f") void f(@RequestParam String v, HttpServletResponse r) throws Exception {
+    r.sendRedirect(!ALLOWED.contains(v) ? "/" : v); }
+  private String safe(String s) { return ALLOWED.contains(s) ? s : "/"; }
+''', [], annotation="@Controller", extra='  private static final Set<String> ALLOWED = Set.of("/a");\n',
+        imports="import org.springframework.web.util.UriComponentsBuilder;\n"
+                "import org.springframework.web.servlet.support.ServletUriComponentsBuilder;\n")
+
+
+def test_reactive_and_header_redirects_and_redirect_view(tmp_path):
+    expect(tmp_path, '''
+  @GetMapping("/a") Mono<String> a(@RequestParam String v) { return Mono.just("redirect:" + v); }
+  @GetMapping("/b") void b(@RequestParam String v, ServerHttpResponse r) {
+    r.getHeaders().setLocation(java.net.URI.create(v)); }
+  @GetMapping("/c") ModelAndView c(@RequestParam String v) {
+    return new ModelAndView(new RedirectView(v)); }
+''', [('Mono.just("redirect:"', "JAVA-REDIR-001", None), ("setLocation", "JAVA-REDIR-001", None),
+      ("new RedirectView", "JAVA-REDIR-001", None)], annotation="@Controller",
+        imports="import reactor.core.publisher.Mono;\nimport org.springframework.web.servlet.ModelAndView;\n"
+                "import org.springframework.web.servlet.view.RedirectView;\n"
+                "import org.springframework.http.server.reactive.ServerHttpResponse;\n")
+
+
+def test_a_forward_has_its_own_wording(tmp_path):
+    found = run(tmp_path, web('''
+  @GetMapping("/a") String a(@RequestParam String v) { return "forward:" + v; }
+''', annotation="@Controller"))
+    assert [(f.check_id, f.title) for f in found] == [("JAVA-INJ-005", "Internal forward to a path from the request")]
+
+
+def test_only_headers_that_matter_are_reported(tmp_path):
+    expect(tmp_path, '''
+  @GetMapping("/a") void a(@RequestParam String q, HttpServletResponse r) {
+    r.setHeader("Content-Disposition", q);
+    r.addHeader("X-Trace", q);
+    r.setHeader(HttpHeaders.CONTENT_DISPOSITION, q); }
+  @GetMapping("/b") void b(@RequestParam String q, HttpServletResponse r) {
+    r.setHeader("Access-Control-Allow-Origin", q); }
+  @GetMapping("/c") void c(@RequestParam String q, HttpServletResponse r) {
+    r.setHeader("Content-Type", q); }
+  @GetMapping("/d") void d(@RequestParam String q, @RequestParam String n, HttpServletResponse r) {
+    r.addHeader(n, q); }
+''', [("Access-Control", "JAVA-INJ-008", "REVIEW"), ('"Content-Type"', "JAVA-INJ-008", "REVIEW"),
+      ("r.addHeader(n, q)", "JAVA-INJ-008", "REVIEW")], imports="import org.springframework.http.HttpHeaders;\n")
+
+
+@pytest.mark.parametrize("imports,call", [
+    ("import java.net.*;\n", 'URLEncoder.encode(q, "UTF-8")'),
+    ("import org.owasp.encoder.*;\n", "Encode.forHtml(q)"),
+    ("import com.thoughtworks.xstream.*;\nimport com.github.pagehelper.*;\n", "PageHelper.orderBy(q)"),
+    ("import javax.naming.*;\n", "new InitialContext().lookup(q)"),
+])
+def test_names_the_newer_rules_added_do_not_change_the_older_ones(tmp_path, imports, call):
+    """A wildcard import of a type only the newer rules know: the older rules read it as before."""
+    text = web(f'''
+  @GetMapping("/a") void a(@RequestParam String q) throws Exception {{
+    st.executeQuery("x" + {call}); }}
+''', imports=imports, extra="  Statement st;\n")
+    found = [r for r in rules(run(tmp_path, text)) if r[1] == "JAVA-INJ-001"]
+    assert found == [(line_of(text, "executeQuery"), "JAVA-INJ-001", "REVIEW")]
+
+
+def test_many_sinks_long_texts_and_long_chains_are_quick(tmp_path):
+    many = "".join(f"    r.sendRedirect(q{' + q' * (i % 3)});\n" for i in range(1500))
+    deep = "q" + " + q" * 300
+    chain = "".join(f"  void h{i}(String s, HttpServletResponse r) throws Exception {{ h{i + 1}(s, r); }}\n"
+                    for i in range(30))
+    text = web(f'''
+  @GetMapping("/a") void a(@RequestParam String q, HttpServletResponse r) throws Exception {{
+{many}    r.sendRedirect({deep});
+    h0(q, r); }}
+{chain}  void h30(String s, HttpServletResponse r) throws Exception {{ r.sendRedirect(s); }}
+''')
+    started = time.monotonic()
+    found = run(tmp_path, text)
+    assert time.monotonic() - started < 20
+    assert len(found) == 1502

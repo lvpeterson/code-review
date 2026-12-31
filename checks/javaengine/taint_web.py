@@ -17,7 +17,7 @@ LISTED = frozenset({"redirect", "view", "template", "jndi"})
 # A relative path that starts with a word and then `/` or `?` ("items/", "page.jsp?q=") names no host
 # and no scheme, so it stays on this one.
 _SAFE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}%\\\s\x01]+[/?]|\x00*\?|\x00*/[^/\\\x00\x01]"
-                       r"|[A-Za-z0-9_][A-Za-z0-9_.\-]*[/?]")
+                       r"|(?:\.{1,2}/|[A-Za-z0-9_][A-Za-z0-9_.\-]*[/?])")
 _SAFE_NAME = re.compile(r"java:|[A-Za-z]+://[^/?#\x01]+/")
 _MAPPINGS = frozenset({"GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping", "RequestMapping",
                        "ExceptionHandler"})

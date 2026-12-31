@@ -680,9 +680,13 @@ def _verdict(model, rows: list, tainted: dict) -> str:
     """"certain" (request input is put under this name), "fixed" (only constants), else "review"."""
     if not rows:
         return "review"
+    # an encoded value is safe whatever else is put under other names on the same line
+    rows = [(body, value, line) for body, value, line in rows if not _escaped(body, value)]
+    if not rows:
+        return "fixed"
     if any(tainted.get((body.f.path, line, "model")) for body, _, line in rows):
         return "certain"
-    if all(sites.strings(body, value, model) is not None or _escaped(body, value) for body, value, _ in rows):
+    if all(sites.strings(body, value, model) is not None for body, value, _ in rows):
         return "fixed"
     return "review"
 
