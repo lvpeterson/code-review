@@ -1109,8 +1109,8 @@ class _Calls(Calls):
         key = (rel, line, e.get("col"), ASKED.rule, ASKED.kind, ASKED, 0)
         self.handle(frame, key, ASKED, rel, line, value, doubts, report=False)
 
-    def check_sinks(self, frame, state, e, fnv, recv, prop, args, name) -> None:
-        super().check_sinks(frame, state, e, fnv, recv, prop, args, name)
+    def check_sinks(self, frame, state, e, fnv, recv, prop, args, name, at=None) -> None:
+        super().check_sinks(frame, state, e, fnv, recv, prop, args, name, at)
         holder = (e.get("callee") or {}).get("obj")
         written = e.get("args") or []
         walk = _reduce_walk(self.solver.functions(frame.rel), e)
@@ -1135,7 +1135,7 @@ class _Calls(Calls):
         key = (rel, line, e.get("col"), PATTERN.rule, PATTERN.kind, PATTERN, 0)
         self.handle(frame, key, PATTERN, rel, line, V.flat(value), frozenset(), report=False)
 
-    def apply(self, frame, state, fid, args, line, name, e):
+    def apply(self, frame, state, fid, args, line, name, e, at=None):
         merge = self.solver.merges.get(fid)
         if merge is not None and frame.fn.id not in merge.inside and len(args) > merge.index:
             value = V.join_all(args[merge.index:]) if merge.rest else args[merge.index]
@@ -1153,7 +1153,7 @@ class _Calls(Calls):
             self.solver.own[rel, line] = (setter, written[setter.target] if setter.target < len(written) else None)
             self.handle(frame, key, PATH_OWN, rel, line, V.flat(args[setter.keys]), frozenset(setter.doubts),
                         report=False)
-        return super().apply(frame, state, fid, args, line, name, e)
+        return super().apply(frame, state, fid, args, line, name, e, at)
 
 
 class _Solver(taint.Solver):
