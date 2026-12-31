@@ -211,8 +211,8 @@ care. The findings are those of the version before the fixes that came out of it
 | `php / code` | `LANG-COV-001`; AUTH-001, PHP-AUTHZ-004 (plain PHP pages); PHP-XSS-001, PHP-XSS-002 (plain PHP and HTML output); SQLI-001, CMD-001, PHP-INJ-001 (code), PHP-INJ-002 (include), PHP-INJ-003 (LDAP, XPath, MongoDB), PHP-INJ-004 (variable overwrite), PHP-INJ-005 (templates); PATH-001, PHP-UPL-001, DESER-001, SSRF-001, XML-001, REDIRECT-001, SORT-001, PHP-CMP-001, PHP-LOG-001, PHP-RES-002, PHP-CONSUME-001; SECRET-001..006 over PHP and `.env` files |
 | `crypto / php` | PHP-001..015, see `languages/crypto/README.md` |
 
-Not checked: the routes, login and permission checks of Laravel, Symfony and
-other frameworks, roles and ownership, mass assignment, Blade and Twig
+Not checked: the routes, login and permission checks of other
+frameworks (those of Laravel, Symfony and WordPress: see below), roles and ownership, mass assignment, Blade and Twig
 templates, CSRF protection, sessions and error handling, configuration,
 mail headers, links built from the `Host` header, Composer dependencies.
 Run `--sca` for known-vulnerable packages in `composer.lock`.
@@ -226,6 +226,104 @@ what a function was not followed through counts as unknown, and a page that
 could not be judged is unknown. After more than three pages that fail, the rest
 is not judged.
 
+## Laravel: routes
+
+- **Listed:** the routes of the route files, of providers and of the bootstrap
+  file, for Laravel 8 to 13. When some registrations cannot be listed, one
+  REVIEW finding names their places; some of them may be calls that only look
+  like a registration.
+- **No route is called protected.** It is unknown when a login or check is seen
+  on the way to the handler (the `auth` middleware, a check in the handler; it
+  is named with its place), and when something on the way was not read or not
+  understood: middleware of the project or of a package, a condition,
+  constructor code, a call that asks who the visitor is, or a way to stop or
+  turn away the request (`exit`, `throw`, `abort`, a redirect or 4xx answer
+  under a condition, also after a failed validator). Only a plain 404 for a
+  record of the path that was not found does not count, for a model without
+  scopes of its own. It is unprotected otherwise.
+- **An open route is for review, never certain:** high when it changes or
+  deletes an existing record.
+- **"A login is named but not proven"** is low, so that other unknown routes
+  come first. It is given only where the framework's own `auth` (or a subclass
+  that changes no more than `redirectTo`) is on the route, with a guard of
+  `config/auth.php` whose driver is the framework's (`session`, `token`,
+  `sanctum`, `passport`), and nothing is seen that takes it off. A project
+  with a login class of its own does not get it.
+- **Missed:** a check under a name of its own that shows no stop in the handler
+  or a helper reads as unprotected; model events and observers that refuse; a
+  status or rule that is held in a variable or passed to a helper.
+
+## Symfony: routes
+
+- **Listed:** the routes of attributes, annotations, and YAML, XML and PHP route
+  files, also those that a directory or glob import takes from outside
+  `config/`. Routes that could not be listed (of bundles, of other route
+  libraries, in files that cannot be read) are named in one REVIEW finding.
+- **No route is called protected.** It is unknown, with the place named, when an
+  `access_control` rule, `IsGranted` or `denyAccessUnlessGranted` asks for a
+  login, and when something on the way may stop the request: in the handler,
+  the constructor, what they call, or a listener. A call whose target is not
+  known counts as such. Only a plain 404 in the handler does not count, for a
+  record that `find()` did not return for a part of the path, or for an entity
+  parameter. It is unprotected when nothing of the kind was seen.
+- **An open route that changes data is high and for review, never certain.** So
+  is a route that stays unknown only because of the redirect after its own
+  submitted form, when no login or permission check is named and nothing in the
+  form type looks at who is asking. The text names the redirect to look at.
+- **Low** is given only where a login is asked for by something that can have an
+  effect: a firewall with security on covers the path, or `IsGranted` is that
+  of Symfony 6.2 or later, or Sensio's with its bundle and its security
+  annotations not switched off.
+- **A voter that always grants** is certain only when everything it calls was
+  read and cannot throw; otherwise it is for review.
+- **Missed:** a service of a package that itself refuses; callbacks given to a
+  few rare PHP functions, such as `register_shutdown_function`; a check of the
+  user's password in a form type extension, a validation file or a data class
+  that only the controller names (the route then reads high, not quieter). An
+  access rule with a regular expression is not taken as a proven login.
+
+## WordPress plugins and themes: entry points
+
+- **Listed:** `wp_ajax_*` and `wp_ajax_nopriv_*`, `admin_post_*`,
+  `register_rest_route`, admin menu pages, shortcodes, block render callbacks,
+  and the handlers of `init`, `admin_init`, `template_redirect`, `wp_loaded`,
+  `parse_request`, `shutdown`, `plugins_loaded`, `setup_theme`,
+  `after_setup_theme`, `wp`, `send_headers`, `parse_query` and `widgets_init`
+  (a widget is made there), unless all of the
+  handler was read and it surely does not read the request. This includes the
+  plugin's own callbacks on the hooks that the called WordPress functions
+  apply. Registrations through a loader class are listed as unknown. What could
+  not be listed gives one REVIEW finding with its places.
+- **Hooks that are not listed,** though WordPress runs them on every request, or
+  on every one of their kind: `muplugins_loaded`, `mu_plugin_loaded`,
+  `plugin_loaded`, `network_plugin_loaded` and `sanitize_comment_cookies`; in
+  the admin area `load-*`, `admin_action_*` and what builds the page, such as
+  `admin_menu` and `admin_notices`; on the login page `login_init` and
+  `login_form_*`; for pages of the site the filters `do_parse_request`,
+  `query_vars`, `request` and `wp_headers`, `pre_get_posts`, `wp_head` and
+  `wp_footer`; for the REST API `rest_api_init`, of which only the routes that
+  it registers are listed. Look at their handlers by hand. A check in a
+  `widgets_init` handler is not looked for either.
+- **No entry point is called protected.** It is unknown when a permission or
+  login check is seen (named with its place), when something on the way is not
+  understood, when WordPress's user variables are read, or when something
+  outside the handler may check: another callback on the hook, an `init` or
+  `admin_init` handler, a REST authentication filter or the route's argument
+  callbacks. It is unprotected otherwise.
+- **An open entry point that changes data is high and for review, never
+  certain.** The same holds, with the state unknown, when no check is seen in
+  its handler and only something outside it may check: the finding names that
+  place. Where it changes nothing and its handler holds another finding, the
+  two are linked.
+- **WordPress's own functions are not known.** A request value that went through
+  `$wpdb->prepare()`, `esc_html()`, `esc_attr()`, `sanitize_text_field()` and
+  the like stays reported (SQLI-001, PHP-XSS-001), also as certain, although
+  they may make it safe. Look for them first when you check such a finding. Of
+  the `$wpdb` methods only `query()` is looked at: request data in the SQL of
+  `get_var()`, `get_row()`, `get_col()` and `get_results()` gives no finding.
+- **Not checked:** the slashes WordPress adds to request data, and nonces as
+  protection against forged requests.
+
 ## Plain pages and their login
 
 - **Pages.** Under a web root (`public`, `web`, `htdocs`, `public_html`, `www`)
@@ -234,8 +332,8 @@ is not judged.
   counts only if it reads `$_GET`, `$_POST`, `$_REQUEST` or `$_FILES`. There, a
   file of classes or functions that only includes besides is no page, nor is one
   whose includes only define things. Files that start with `#!` and Blade views
-  are not pages. Files that boot Laravel or Symfony are not judged; the scan
-  note counts them. A file that was not read is listed as unknown, with the
+  are not pages. Files that boot Laravel or Symfony are not judged as pages; the
+  scan note counts them. A file that was not read is listed as unknown, with the
   reason, and so is a file that includes it when it is opened. When the pages
   cannot be judged at all, every PHP file is listed as unknown.
   In such an application, pages outside the web root that look like settings or

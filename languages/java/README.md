@@ -343,6 +343,44 @@ more time, at least 5 seconds, over all such methods): sinks that walk reaches
 are REVIEW, sinks behind calls not yet analysed are not reported, and the note
 counts the unfinished methods.
 
+## Cookie, session, token and login rules
+
+These run on every Java project, on production code and configuration. A class or method kept to a
+development or test `@Profile` (`dev`, `develop`, `development`, `local`, `test`, `testing`, `!prod`) is
+REVIEW, also an anonymous class created by one. Any other profile name may be production's, so the finding
+stays certain.
+
+| Id | Reported | REVIEW when |
+|---|---|---|
+| `JAVA-SESS-001` | A servlet `Cookie`, `ResponseCookie` or `NewCookie` sent without `Secure` or `HttpOnly`; `session.cookie.secure` or `http-only` false in configuration, `web.xml` or code | The cookie leaves the code before the flags are known; a flag comes from a value that cannot be read; the name looks like a display preference; `SameSite=None` in configuration without `secure=true` |
+| `JAVA-SESS-002` | Session fixation protection off; a constant remember-me key; an idle timeout over 24 hours or none (low) | The receiver of `setMaxInactiveInterval` is not proven to be a session |
+| `JAVA-SESS-003` | A JWT read without verification whose claims decide who the user is; `Algorithm.none()` used to verify; a custom `JwtDecoder` that builds a `Jwt` unchecked | Every JWT read without verification, also when its claims decide who the user is: another method may have verified the token, so check that. It is medium instead of high when the claims only go back to the caller, a read is only used as a format check, another method of the class, or a caller, verifies, a call that was not read receives the token, a call that takes the request (or is made on the object that gave the token) is tested in a condition or named like a check, or `parse()` has a signing key. Also REVIEW: `unsecured()`; jose4j with the signature check off; replaced validators |
+| `JAVA-SESS-004` | An `authenticate` method that returns an authenticated token on every path and never checks the credentials; an empty `additionalAuthenticationChecks` | It refuses some requests or passes request data on; it serves another token type; `retrieveUser` looks at the request; a password compared with `equals()`; an LDAP bind with authentication `none` |
+| `JAVA-CRY-001` | An encoder for new passwords that is `NoOpPasswordEncoder` or weak, `{noop}` or `{plain}`, a weak default id, BCrypt below 10, few PBKDF2 iterations; a project `PasswordEncoder` that returns the password or a one-call fast digest, as hex or Base64 (hex or Base64 text of a digest hashed again by BCrypt or another encoder is fine) | The encoder only matches old hashes; a Shiro, Commons or Spring one-call hash of a value named like a password; a bare digest passed on as raw bytes, which BCrypt can cut off at a zero byte |
+
+Login cookies deleted with max age 0 are left alone, and so is a CSRF cookie without `HttpOnly`.
+An older `AUTH-006` finding is dropped only where `JAVA-SESS-001` on the same line says at least as
+much, at least as strongly.
+
+What can be missed:
+
+- A flag set inside an `if`, or after the cookie was added, counts as set. A response filter or
+  container setting that adds flags to every cookie is not seen.
+- `Set-Cookie` headers written as text, Shiro `SimpleCookie` and framework cookie builders are not read.
+- Session settings in Spring XML (`session-fixation-protection`), and a session cookie flag that is
+  simply absent, are not findings.
+- A token decoded by hand (split and Base64), and a verification or password comparison whose result
+  is ignored.
+- A decoded token handed back through a lambda, or a parser held in another class or behind another name.
+- A lambda `AuthenticationManager` (or other lambda provider) is not read.
+- An `additionalAuthenticationChecks` that only checks that a password is present.
+- A custom `PasswordEncoder` whose `encode` is more than one return (`MessageDigest` use is left to the
+  crypto checks), and `{noop}` held in a constant.
+- A `UserDetailsService` or filter that skips the password check, and an empty password on a simple
+  LDAP bind.
+- `{noop}` in XML, SQL data or `@Value` defaults. Plain `MessageDigest` use is reported by the crypto checks.
+- Short or written-in signing keys belong to the secrets checks.
+
 ## Dependencies (`JAVA-SCA-*`)
 
 Read from the build files, `gradle/libs.versions.toml`, wrapper properties,

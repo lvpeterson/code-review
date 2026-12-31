@@ -472,6 +472,8 @@ _add(["JAVA-PARSE-002"], "A02", "A05", None, "api_surface")   # older Spring che
 _add(["JAVA-INJ-001", "JAVA-INJ-003"], "A05", "A03", "API8")
 _add(["JAVA-PATH-001"], "A01", "A01", None)
 _add(["JAVA-SSRF-001"], "A01", "A10", "API7", "always")
+_add(["JAVA-SESS-001", "JAVA-SESS-002", "JAVA-SESS-003", "JAVA-SESS-004"], "A07", "A07", "API2")
+_add(["JAVA-CRY-001"], "A04", "A02", None)
 _add(["JAVA-SCA-001", "JAVA-SCA-003"], "A03", "A06", None)
 _add(["JAVA-SCA-002"], "A03", "A06", "API9", "always")
 _add(["JAVA-SCA-004", "JAVA-SCA-005", "JAVA-SCA-006"], "A03", "A08", None)

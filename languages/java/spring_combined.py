@@ -12,15 +12,16 @@ from core.registry import register
 from . import engine_analyzers, spring_analyzer
 
 # The older rules the engine does itself: AUTH-001 (JAVA-AUTHZ-001) and AUTH-002 (JAVA-AUTHZ-003).
-# CSRF, actuator and CORS findings give way only on the same line (SAME_FLAW); cookie flags (AUTH-006) stay.
+# CSRF, actuator, CORS and cookie flag findings (AUTH-006) give way only on the same line (SAME_FLAW).
 REPLACED = {"AUTH-001", "AUTH-002"}
 
 # The older presence checks and the engine rule that follows the flow. An older finding is dropped only
-# where the engine reports the same kind of flaw on the same line; every other one stays.
+# where the engine reports the same kind of flaw on the same line; every other one stays. A cookie finding
+# is dropped only when the engine's one says at least as much, at least as strongly.
 SAME_FLAW = {"CMD-001": "JAVA-INJ-003", "PATH-001": "JAVA-PATH-001", "SSRF-001": "JAVA-SSRF-001",
              "SQLI-001": "JAVA-INJ-001",
              "AUTH-003": "JAVA-CSRF-001", "AUTH-004": "JAVA-CFG-003", "AUTH-005": "JAVA-CFG-003",
-             "CONFIG-002": "JAVA-CFG-001", "CONFIG-003": "JAVA-SCA-002"}
+             "CONFIG-002": "JAVA-CFG-001", "AUTH-006": "JAVA-SESS-001", "CONFIG-003": "JAVA-SCA-002"}
 
 _PARSER_CHECKS = (
     "IDOR (IDOR-001), request validation (VALID-001/002), mass assignment (MASS-001), sort field "
@@ -84,11 +85,25 @@ def _place(check_id: str, f: Finding) -> tuple[str, str, int]:
     return check_id, f.file.replace("\\", "/"), f.line
 
 
+_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def _covers(new: Finding, old: Finding) -> bool:
+    if old.check_id != "AUTH-006":
+        return True
+    return (new.confidence is None or old.confidence is not None) \
+        and _RANK[new.severity] >= _RANK[old.severity] \
+        and all(flag in new.title for flag in ("Secure", "HttpOnly") if flag in old.title)
+
+
 def _carry(findings: list[Finding], matcher: _Matcher, engine: list[Finding]) -> list[Finding]:
-    reported = {_place(f.check_id, f) for f in engine}
+    reported: dict = {}
+    for f in engine:
+        reported.setdefault(_place(f.check_id, f), []).append(f)
     out = []
     for f in findings:
-        if f.check_id in REPLACED or _place(SAME_FLAW.get(f.check_id, ""), f) in reported:
+        same = reported.get(_place(SAME_FLAW.get(f.check_id, ""), f), ())
+        if f.check_id in REPLACED or any(_covers(new, f) for new in same):
             continue
         if f.route is not None:
             old = f.route

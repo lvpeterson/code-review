@@ -129,7 +129,7 @@ language (medium, `REVIEW`), so a scan that analysed nothing does not look
 clean, and `--fail-on medium` or stricter fails on it. A few stray scripts or
 static `.js` files beside a covered application are enough to raise it. Go is the exception: every Go project
 gets the project-wide `go / config` analyzer, so Go raises no `LANG-COV-001` (its taint and route rules still
-need a known web framework). PHP always raises it for now: it has credential, crypto, dangerous-use and plain-page output and login rules, but no framework routes or login, no Blade or Twig template checks, and no
+need a known web framework). PHP always raises it for now: it has credential, crypto, dangerous-use and plain-page output and login rules, and lists the routes of Laravel and Symfony and the entry points of WordPress plugins and themes, but no routes or login of other frameworks, no Blade or Twig template checks, and no
 ownership, mass-assignment, settings or Composer checks.
 
 ### `--sarif`: for GitHub Code Scanning / VS Code's SARIF Viewer
@@ -255,7 +255,7 @@ checks/                    heuristics that build Finding objects from Route data
   repo_files.py                      REPO-* -- state files, keys, plans, .env in the tree
   secrets.py                         SECRET-* -- hardcoded credentials / default passwords (shared)
   crypto.py                          JC-*/JC-FIPS-*/PHP-* -- Java JCA + Bouncy Castle FIPS, PHP OpenSSL/key generation
-  php/                               PHP parser, value engine, dangerous-use, output and plain-page login rules (see languages/php/README.md)
+  php/                               PHP parser, value engine, dangerous-use, output, plain-page login, Laravel and Symfony route and WordPress entry point rules (see languages/php/README.md)
   java_crypto_ast.py                 javalang pass for JC-* -- resolves constants, fields, locals, call-site args to each crypto sink
   aws_lambda.py                      LMB-* -- Python Lambda handlers: event taint -> sinks, config checks
 languages/<lang>/
@@ -302,7 +302,7 @@ Currently implemented (route extraction + baseline checks):
   2025/2021/API tags) -- see
   `languages/dotnet_legacy/README.md`.
 - **ruby**: rails, sinatra, grape (Ruby engine on tree-sitter: routes resolved to controller actions and handler code, effective auth per route, rules over settings and secrets, rate limit and exposure hints over the route list, code rules that need no request flow, dependency rules with a short built-in advisory list, non-HTTP entry points, analysis gaps) -- see `languages/ruby/README.md`.
-- **php**: code (the pages of plain PHP with their login, no framework routes yet; hardcoded credentials in PHP and `.env` files; request data followed across
+- **php**: code (the pages of plain PHP with their login; the routes of Laravel and Symfony and the entry points of WordPress plugins and themes, for review; no routes of other frameworks yet; hardcoded credentials in PHP and `.env` files; request data followed across
   functions and files to injection, file, upload, deserialization, outbound request, redirect and other calls; cross-site scripting in plain PHP and HTML output; plus the PHP crypto rules below; every scan with PHP raises `LANG-COV-001`, which lists what was not checked) -- see `languages/php/README.md`
 - **sql**: plsql (Oracle), tsql (SQL Server), ords (Oracle REST Data
   Services). plsql and tsql have no routes: every finding is project-wide and
@@ -393,7 +393,7 @@ javascript/express (per handler), javascript/hono, go (gin, echo, fiber, grpc), 
 | Family | Rules | Web 2025 covered | Web 2025 gaps | API 2023 covered | API 2023 gaps |
 |---|---|---|---|---|---|
 | python | 97 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
-| java | 62 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
+| java | 67 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | javascript | 9 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 API9 | API2 API3 API4 API6 API10 |
 | go | 62 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | ruby | 51 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API8 API9 API10 | API7 |
