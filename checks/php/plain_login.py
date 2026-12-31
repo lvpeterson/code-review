@@ -1458,11 +1458,11 @@ def judged(project: Project) -> list[_Judged]:
             break
         except Exception as ex:
             failures += 1
-            lost = found[at:] if failures > _FAILURES else [page]
-            for one in lost:
+            given_up = found[at:] if failures > _FAILURES else [page]
+            for one in given_up:
                 project.failed.add("judging the login of a page", one.file, ex)
                 out.append(_Judged(one, Login("unknown", "the scanner failed on this page"), [], []))
-            if len(lost) > 1:
+            if len(given_up) > 1:
                 break
             proof, reach = judges()
     _name_checks(project, out, reach, budget)

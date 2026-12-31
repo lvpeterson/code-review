@@ -5,10 +5,13 @@ from __future__ import annotations
 import re
 
 from checks.php.pages import _EXTENSIONS, _FRONT, WEB_ROOTS, Page
-from checks.php.project import _INCLUDES, PhpFile, Project
+from checks.php.parse import _preorder, node_text
+from checks.php.project import _CLASSES, _INCLUDES, PhpFile, Project
 from core.models import Route
 
 NOT_JUDGED = "the pages could not be judged"
+_FILE_NAME = re.compile(r"[\w.-]+\.\w+")
+_APART = frozenset({"function_definition", "anonymous_function", "arrow_function", *_CLASSES})
 _METHODS = re.compile(rb"\$(?:_POST|_REQUEST|_FILES|HTTP_POST_VARS)\b")
 
 
@@ -29,19 +32,35 @@ def every(project: Project) -> list[Page]:
     return [page for rel, file in sorted(project.files.items()) if (page := _page(rel, file))]
 
 
+def _includes(file: PhpFile):
+    """The includes that run when the file is opened, as far as the code outside functions tells."""
+    skip = 0
+    for node, _ in _preorder(file.tree.root):
+        if node.start_byte < skip:
+            continue
+        if node.type in _APART:
+            skip = node.end_byte
+        elif node.type in _INCLUDES:
+            yield node
+
+
 def listed(project: Project, judged_as_pages: list[Page]) -> tuple[list[Page], dict]:
     """(the pages, {a file that was not read: why}). Nothing is known of what such a file does, so it is not left out
-    as one that only defines things, and neither is a file that includes it at its top."""
+    as one that only defines things, and neither is a file that includes it when it is opened."""
     found = {page.file: page for page in judged_as_pages}
     lost = {rel: f"this file was not read: {file.tree.unread[0].why}"
             for rel, file in project.files.items() if file.tree._from == -1}
     if lost:
-        includers: dict = {}        # a file -> the files that include it outside all blocks and functions
+        includers: dict = {}        # a file -> the files that include it outside all functions
+        unclear: dict = {}          # the same by the last name of the path, where the folder is not known
         for rel, file in project.files.items():
-            for statement in file.tree.root.named_children:
-                for node in statement.named_children[:1]:
-                    if node.type in _INCLUDES:
-                        includers.setdefault(project.include_target(node, file), []).append(rel)
+            for node in _includes(file):
+                target = project.include_target(node, file)
+                if target in project.files:
+                    includers.setdefault(target, []).append(rel)
+                else:
+                    for name in set(_FILE_NAME.findall(node_text(file.tree, node).lower())):
+                        unclear.setdefault(name, []).append(rel)
         todo, seen = list(lost), set()
         while todo:
             rel = todo.pop()
@@ -50,6 +69,7 @@ def listed(project: Project, judged_as_pages: list[Page]) -> tuple[list[Page], d
                 if rel not in found and (page := _page(rel, project.files[rel])):
                     found[rel] = page
                 todo += includers.get(rel, ())
+                todo += unclear.get(rel.rpartition("/")[2].lower(), ())
     return [found[rel] for rel in sorted(found)], lost
 
 

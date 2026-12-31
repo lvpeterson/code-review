@@ -59,6 +59,7 @@ _NUMERIC = {"==": lambda a, b: a == b, "===": lambda a, b: a == b, "!=": lambda 
             ">": lambda a, b: a > b, "<=": lambda a, b: a <= b, ">=": lambda a, b: a >= b}
 # written-out values that a comparison or a `case` label may name
 _CONSTANTS = frozenset({"string", "integer", "float", "class_constant_access_expression", "name"})
+_JUMPS = frozenset({"break_statement", "continue_statement", "goto_statement"})
 # functions that only test or measure what they are given
 _CHECKS = frozenset({"in_array", "preg_match", "filter_var", "array_key_exists", "isset", "empty", "strlen",
                      "mb_strlen", "count", "array_search", "strpos", "stripos", "str_starts_with", "str_ends_with",
@@ -2195,14 +2196,18 @@ class _Walker(Sinks):
                 cases.append((part, []))
             elif cases:
                 cases[-1][1].append(part)
+        plain = True        # what falls in surely does: no jump above, and no label that is not written out
         for case, extras in cases:
             mark = self.env.mark()
             default |= case.type == "default_statement"
             label = case.child_by_field_name("value")
-            if key and self._is_constant(label):
+            limits = key and self._is_constant(label)
+            if limits:
                 self.apply([(key, condition, "maybe")], False)
             if falls is not None:
                 self._fall_in(mark, falls)
+                if limits and not plain:
+                    self.apply([(key, condition, "maybe")], False)
             if typed:       # every way into this case is one of the types that only a number or a boolean has
                 numeric = (label is not None and label.type in ("string", "encapsed_string")
                            and self.text(label)[1:-1] in _NUMBER_NAMES and (numeric or not open_))
@@ -2220,6 +2225,8 @@ class _Walker(Sinks):
             if leaves != 2:
                 branches.append(changes)
             falls = None if stops else changes
+            plain = (plain or stops) and (label is None or self._is_constant(label)) and not any(
+                part.type in _JUMPS for statement in statements for part, _ in _preorder(statement))
             open_, numeric = not stops, numeric and not statements     # statements may have given it another value
         self.merge(branches, not default)
 

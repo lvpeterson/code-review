@@ -263,3 +263,28 @@ def test_the_list_of_pages_is_never_lost(site, monkeypatch, name):
     assert set(states(code)) >= before and set(states(code)) <= ALL_PAGES | {"/x.php"}
     assert set(states(code).values()) == {"unknown"}
     assert len(failed) == 1 and SECRET not in failed[0]
+
+
+@pytest.mark.parametrize("text, listed", [
+    ("if ($x) { require __DIR__ . '/bad.php'; }\n", True),
+    ("if ($x) { if ($y) require 'bad.php'; }\n", True),
+    ("function help() {}\nrequire 'bad.php';\n", True),
+    ("function help() {}\n{ require $dir . '/bad.php'; }\n", True),
+    ("function help() { require 'bad.php'; }\n", False),        # opening the file does not run it
+    ("class A { function f() { require 'bad.php'; } }\n", False),
+], ids=["in a condition", "in two", "beside a function", "a folder that is not known", "in a function", "in a method"])
+def test_a_file_that_includes_an_unread_one_when_opened_stays_a_page(site, monkeypatch, text, listed):
+    (site / "entry.php").write_text("<?php\n" + text, encoding="utf-8")
+    (site / "outer.php").write_text("<?php\nfunction o() {}\n{ require 'entry.php'; }\n", encoding="utf-8")
+    BROKEN["too long to parse"](monkeypatch)
+    found = states(parts(site)[0])
+    assert (found.get("/entry.php"), found.get("/outer.php")) == (("unknown", "unknown") if listed else (None, None))
+
+
+def test_a_page_that_fails_leaves_the_reasons_of_the_next(site, monkeypatch):
+    BROKEN["too long to parse"](monkeypatch)
+    fails_when(monkeypatch, plain_login, "_judge_page", lambda project, page, *rest: page.file == "admin.php")
+    code, failed = parts(site)
+    reason = next(r for r in code.routes if r.path == "/bad.php").meta["auth_unresolved"]
+    assert reason.startswith("this file was not read")
+    assert len(failed) == 1
