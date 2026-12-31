@@ -151,10 +151,9 @@ def _empty(value: Value) -> bool:
 def _common(a: Value, b: Value, name: str) -> tuple | None:
     """The elements known in both of two values. One without any element takes nothing from the other."""
     left, right = getattr(a, name), getattr(b, name)
-    if _empty(a):
-        return right
-    if _empty(b):
-        return left
+    if _empty(a) or _empty(b):
+        only = right if _empty(a) else left
+        return only and tuple((k, replace(v, off=None) if v.off else v) for k, v in only)   # it may not be there
     if left is None or right is None:
         return None
     other = dict(right)

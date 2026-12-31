@@ -24,7 +24,7 @@ _FACADE = frozenset({"illuminate\\support\\facades\\http", "http"})
 _OPTIONS = {"create": 0, "withoptions": 0, "createforbaseuri": 1, "request": 2, "requestasync": 2}
 _PROXIES = frozenset({"CURLOPT_PROXY", "CURLOPT_PRE_PROXY"})
 _TARGETS = frozenset({"CURLOPT_RESOLVE", "CURLOPT_CONNECT_TO"})      # "host:port:address[:port]"
-_GUZZLE = re.compile(rb"GuzzleHttp|\bHttp::|Facades\\Http\b|\buse\s+Http\s*;")
+_GUZZLE = re.compile(rb"GuzzleHttp|Illuminate\\Http\\Client|\bHttp::|Facades\\Http\b|\buse\s+Http\s*;")
 _READS = frozenset({"subscript_expression", "member_call_expression", "scoped_call_expression"})     # of the request
 _PATHS = frozenset({"storage_path", "base_path", "resource_path", "public_path", "config_path", "database_path",
                     "app_path"})

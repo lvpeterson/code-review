@@ -44,6 +44,9 @@ VERIFY = {
     "zero": ("$c = new Client(['verify' => 0]);", "R"),
     "unknown": ("$c = new Client(['verify' => config('a.verify')]);", "R"),
     "negated": ("$c = new Client(['verify' => !$insecure]);", "R"),
+    "all options under a condition": ("$c = new Client($dev ? ['verify' => false] : []);", "R"),
+    "all options from a helper under a condition": (
+        "function o($dev) { if ($dev) { return ['verify' => false]; } return []; }\n$c = new Client(o($dev));", "R"),
     "either way": ("$c = new Client(['verify' => $local ? false : true]);", "R"),
     "constant key": ("$c = new Client([RequestOptions::VERIFY => false]);", "C"),
     "constant key on": ("$c = new Client([RequestOptions::VERIFY => true]);", ""),
@@ -176,3 +179,22 @@ def test_the_proxy_and_the_address_keep_their_own_text(tmp_path):
 
 def test_a_project_where_nothing_is_walked(tmp_path):
     assert rules_taint.scan(php.build(Path(str(tmp_path))))[0] == []
+
+
+@pytest.mark.parametrize("first,second,left", [
+    (None, None, 0), (None, "REVIEW", 0), ("REVIEW", "REVIEW", 0),
+    ("REVIEW", None, 1)])       # cURL's switched-off check beside a Guzzle option that is not known
+def test_a_certain_finding_is_not_dropped_for_one_that_is_for_review(first, second, left):
+    def made(confidence):
+        return Finding(check_id="PHP-012", severity="high", title="t", description="d", file="a.php", line=2,
+                       confidence=confidence)
+    code = ScanResult(language="php", framework="code", findings=[made(first)])
+    crypto = ScanResult(language="crypto", framework="php", findings=[made(second)])
+    _drop_repeated_php([code, crypto])
+    assert len(code.findings) == 1 and len(crypto.findings) == left
+
+
+def test_a_client_that_only_its_type_names(tmp_path):
+    code = ("use Illuminate\\Http\\Client\\PendingRequest;\n"
+            "function f(PendingRequest $r) { return $r->withoutVerifying()->get('https://a.example'); }\n")
+    assert levels(tmp_path, code, "PHP-012") == "R"
