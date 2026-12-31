@@ -540,11 +540,191 @@ def _listed(model, rel: str, e) -> set:
     return set()
 
 
-def _refused(model, rel: str, leaf, key: str, stops: bool) -> set:
+# -- a key handed to a helper -----------------------------------------------------------
+
+_HELPERS = 3  # how far one helper is read into the next
+_BUILTINS = ("console", "Array", "Number", "Boolean", "String", "Math", "parseInt", "parseFloat", "isNaN")
+_OWN = ("hasOwnProperty", "hasOwn", "propertyIsEnumerable")  # read where the key is checked
+_ASSERTS = re.compile(r"assert|check|valid|guard|ensure|forbid|sanit|safe|deny|block|reject", re.I)
+
+
+def _function_named(model, rel: str, name: str, depth: int = 0) -> Optional[tuple]:
+    """(file, function) that `name` of the file `rel` is, when there is just one."""
+    if depth > _HELPERS:
+        return None
+    functions = model.ir[rel].functions
+    values = _variables(model, rel).get(name)
+    if values:
+        value = values[0] if len(values) == 1 and isinstance(values[0], dict) else {}
+        if value.get("k") == "func":
+            return next(((rel, f) for f in functions if f.id == value.get("ref")), None)
+        if value.get("k") == "name" and value.get("id") != name:
+            return _function_named(model, rel, value.get("id"), depth + 1)
+    found = [f for f in functions if f.name == name and not f.class_]
+    if found:
+        return (rel, found[0]) if len(found) == 1 else None
+    for imp in model.ir[rel].imports:
+        for n in imp.names:
+            if n.get("local") == name and imp.resolved in model.ir:
+                wanted = n.get("imported")
+                if wanted == "default":
+                    value = next((x.value for x in model.ir[imp.resolved].exports
+                                  if x.name == "default" and x.value), None) or {}
+                    if value.get("k") == "func":
+                        return next(((imp.resolved, f) for f in model.ir[imp.resolved].functions
+                                     if f.id == value.get("ref")), None)
+                    wanted = value.get("id") or name
+                return _function_named(model, imp.resolved, wanted, depth + 1)
+    return None
+
+
+def _helper(model, rel: str, callee) -> Optional[tuple]:
+    """(file, function) that a call of `callee` runs, when it is written in this code."""
+    callee = callee or {}
+    if callee.get("k") == "name":
+        return _function_named(model, rel, callee.get("id"))
+    obj = callee.get("obj") or {}
+    if callee.get("k") != "member" or obj.get("k") != "name" or not callee.get("prop"):
+        return None
+    for imp in model.ir[rel].imports:
+        if imp.resolved in model.ir and any(n.get("local") == obj.get("id") for n in imp.names):
+            return _function_named(model, imp.resolved, callee["prop"])
+    return None
+
+
+def _handed(model, rel: str, call: dict, key: str) -> Optional[tuple]:
+    """(file, helper, parameter) when `call` hands the key, as it is, to a function written here."""
+    at = [i for i, a in enumerate(call.get("args") or []) if render(a) == key]
+    found = len(at) == 1 and _helper(model, rel, call.get("callee"))
+    if not found or at[0] >= len(found[1].params) or not found[1].params[at[0]].name:
+        return None
+    return found[0], found[1], found[1].params[at[0]].name
+
+
+def _is_type_test(e, name: str) -> bool:
+    return any(d.get("k") == "unary" and d.get("op") == "typeof" and render(d.get("e")) == name for d in _walk(e))
+
+
+def _answers(model, rel: str, fn, param: str, truthy: bool, depth: int) -> set:
+    """The names for which the helper plainly returns something truthy, or with `truthy` False falsy."""
+    got, decided = set(), set()
+    for s in fn.body:
+        k = s.get("k")
+        if k == "var" or k == "expr" and render((s.get("e") or {}).get("callee")).startswith("console."):
+            continue
+        if k == "if" and not s.get("else") and len(s.get("then") or []) == 1 \
+                and s["then"][0].get("k") in ("return", "throw"):
+            cond = s.get("cond")
+            names = set().union(*(_refused(model, rel, x, param, True, depth) for x in _leaves(cond, "||")))
+            then = s["then"][0]
+            value = then.get("e") or {}
+            if then["k"] == "return":
+                if value.get("k") != "bool":
+                    return got
+                if (value.get("v") is True) == truthy:
+                    got |= names - decided
+                elif not names and not _is_type_test(cond, param):  # it may answer the other way for anything
+                    return got
+            decided |= names
+            continue
+        if k != "return":
+            return got
+        value = s.get("e") or {}
+        if value.get("k") == "bool":
+            return got | set(_NAMES) - decided if (value.get("v") is True) == truthy else got
+        return got | set().union(*(_refused(model, rel, x, param, truthy, depth)
+                                   for x in _leaves(value, "||" if truthy else "&&"))) - decided
+    return got if truthy else got | set(_NAMES) - decided  # nothing returned is falsy
+
+
+def _throws(model, rel: str, fn, param: str) -> set:
+    """The names for which the helper plainly throws."""
+    got: set = set()
+    for s in fn.body:
+        if s.get("k") == "var":
+            continue
+        if s.get("k") != "if" or any(x.get("k") == "return" for x in _walk(s)):
+            break
+        if any(x.get("k") == "throw" for x in s.get("then") or []):
+            got |= set().union(*(_refused(model, rel, x, param, True, 1) for x in _leaves(s.get("cond"), "||")))
+    return got
+
+
+def _made_of(e, key: str) -> bool:
+    """Is the key, or something made of it, what `e` is? `s[key]` is what is under it, not the key."""
+    if isinstance(e, list):
+        return any(_made_of(x, key) for x in e)
+    if not isinstance(e, dict):
+        return False
+    if render(e) == key:
+        return True
+    if e.get("k") == "member":
+        return _made_of(e.get("obj"), key)
+    return any(_made_of(v, key) for v in e.values() if isinstance(v, (dict, list)))
+
+
+def _only_typed(fn, name: str) -> bool:
+    """The function does no more with the parameter than ask its type and print it."""
+    seen: set = set()
+    for d in _walk(fn.body):
+        if d.get("k") == "unary" and d.get("op") == "typeof" \
+                or d.get("k") == "call" and render(d.get("callee")).startswith("console."):
+            seen |= {id(x) for x in _walk(d)}
+    return all(id(d) in seen for d in _walk(fn.body) if d.get("k") == "name" and d.get("id") == name)
+
+
+def _says_nothing(model, rel: str, call: dict, key: str) -> bool:
+    """A call handed the key that cannot be what keeps a dangerous name out."""
+    callee = call.get("callee") or {}
+    prop = callee.get("prop")
+    if render(callee).split(".")[0] in _BUILTINS or prop in _OWN or "hasOwnProperty" in render(callee):
+        return True
+    if prop in ("includes", "has", "indexOf") and _listed(model, rel, callee.get("obj")) \
+            or prop == "test" and _pattern_of(model, rel, callee.get("obj")):
+        return True  # what the list or the pattern holds is read where the key is checked
+    handed = _handed(model, rel, call, key)
+    return bool(handed) and _only_typed(handed[1], handed[2])
+
+
+def _guards(s: dict, key: str, stops: bool) -> bool:
+    """Does the `if` decide whether something is done with the key?"""
+    if stops or any(x.get("k") in ("return", "throw", "jump") for x in s.get("else") or []):
+        return True
+    return any(d.get("k") in ("assign", "var")
+               or d.get("k") == "call" and not render(d.get("callee")).startswith("console.")
+               and any(x.get("k") == "name" and x.get("id") == key for x in _walk(d))
+               for d in _walk([s.get("then"), s.get("else")]))
+
+
+def _asks(model, rel: str, cond, key: str) -> bool:
+    """Is the key handed to a call in `cond` that may keep dangerous names out?"""
+    return any(d.get("k") == "call" and any(_made_of(a, key) for a in d.get("args") or [])
+               and not _says_nothing(model, rel, d, key) for d in _walk(cond))
+
+
+def _filtered(model, rel: str, call: dict, functions: list) -> bool:
+    """`Object.keys(x).filter(helper)`: the names that are walked went through a helper."""
+    callee = call.get("callee") or {}
+    if callee.get("prop") != "filter" or not call.get("args") \
+            or not any(render(d.get("callee")) in ("Object.keys", "Object.entries") for d in _walk(callee.get("obj"))):
+        return False
+    test = call["args"][0]
+    if test.get("k") == "name":
+        found = _helper(model, rel, test)
+        return not found or bool(found[1].params) and not _only_typed(found[1], found[1].params[0].name)
+    return any(f.id == test.get("ref") and f.params and f.params[0].name and _asks(model, rel, f.body, f.params[0].name)
+               for f in functions)
+
+
+def _refused(model, rel: str, leaf, key: str, stops: bool, depth: int = 0) -> set:
     """The names that `leaf` singles out: with `stops` a test that is true for them, else one that is
     false for them."""
     if not isinstance(leaf, dict):
         return set()
+    negated = leaf.get("k") == "unary" and leaf.get("op") == "!"
+    asked = (leaf.get("e") or {}) if negated else leaf
+    if asked.get("k") == "call" and depth < _HELPERS and (handed := _handed(model, rel, asked, key)):
+        return _answers(model, *handed, stops != negated, depth + 1)
     if leaf.get("k") == "bin" and leaf.get("op") in (("===", "==") if stops else ("!==", "!=")):
         for one, other in ((leaf.get("l"), leaf.get("r")), (leaf.get("r"), leaf.get("l"))):
             if render(one) == key and (other or {}).get("k") == "str":
@@ -591,8 +771,35 @@ def _key_check(model, rel: str, functions: list, key: str, line: int, deep: bool
     lines = read_lines(model, rel)
     for fn in functions:
         aside = _one_way(fn, key, line)
+        nested = {id(n) for d in _walk(fn.body) if d.get("k") == "if" for n in _walk([d.get("then"), d.get("else")])}
+        # `const ok = isSafe(key)` and then `if (!ok)`
+        answers = {d["name"]: d["init"] for d in _walk(fn.body)
+                   if d.get("k") == "var" and d.get("name") and (d.get("init") or {}).get("k") == "call"
+                   and _handed(model, rel, d["init"], key)}
+
+        def resolved(x):
+            if isinstance(x, dict) and x.get("k") == "unary" and x.get("op") == "!":
+                return {**x, "e": resolved(x.get("e"))}
+            return answers.get(x.get("id"), x) if isinstance(x, dict) and x.get("k") == "name" else x
+
         for s in _walk(fn.body):
             kind = s.get("k")
+            if kind == "expr":
+                # `checkKey(key);` - a helper that throws
+                call = s.get("e") or {}
+                call = (call.get("e") or {}) if call.get("k") == "await" else call
+                if call.get("k") == "call" and any(_made_of(a, key) for a in call.get("args") or []):
+                    handed = _handed(model, rel, call, key)
+                    thrown = _throws(model, *handed) if handed else set()
+                    if _covers(thrown, deep) and s.get("line", 0) <= line and id(s) not in nested:
+                        return "refused"
+                    name = render(call.get("callee")).rpartition(".")[2]
+                    seen = seen or bool(thrown) or bool(_ASSERTS.search(name)) \
+                        and not _says_nothing(model, rel, call, key)
+            elif kind == "cond":
+                seen = seen or _asks(model, rel, s.get("test"), key)
+            if kind == "call" and _filtered(model, rel, s, functions):
+                seen = True
             if kind == "str" and s.get("v") == "__proto__" or kind == "regex" and "__proto__" in str(s.get("v")):
                 seen = True
             elif kind == "call":
@@ -605,16 +812,18 @@ def _key_check(model, rel: str, functions: list, key: str, line: int, deep: bool
             elif kind == "if":
                 start = s.get("line", 0)
                 cond = s.get("cond")
-                refused = set().union(*(_refused(model, rel, x, key, True) for x in _leaves(cond, "||")))
+                refused = set().union(*(_refused(model, rel, resolved(x), key, True) for x in _leaves(cond, "||")))
                 text = " ".join(lines[start - 1:start + 2]) if start else ""
                 stops = any(x.get("k") in ("return", "throw") for x in s.get("then") or []) \
                     or not s.get("then") and re.search(r"\b(continue|break)\b", text)
                 if stops and start <= line and _covers(refused, deep) and id(s) not in aside:
                     return "refused"
-                allowed = set().union(*(_refused(model, rel, x, key, False) for x in _leaves(cond, "&&")))
+                allowed = set().union(*(_refused(model, rel, resolved(x), key, False) for x in _leaves(cond, "&&")))
                 if _covers(allowed, deep) and any(x.get("line") == line for x in _walk(s.get("then") or [])):
                     return "refused"
-                seen = seen or bool(refused | allowed)
+                seen = seen or bool(refused | allowed) or _guards(s, key, bool(stops)) \
+                    and _asks(model, rel, [resolved(x) for x in _leaves(resolved(cond), "||")
+                                           + _leaves(cond, "&&")], key)
     return "checked" if seen else "none"
 
 

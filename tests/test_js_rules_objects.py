@@ -612,3 +612,74 @@ def test_a_merge_into_a_chosen_target(tmp_path, js_mode, declared, read):
 def test_a_merge_into_a_new_object(tmp_path, js_mode, declared):
     head = _CHOSEN.replace("DECL", declared).replace("FROM", "dst")
     _expect(_handler(tmp_path, "merge(store, req.body);", head), "JS-PROTO-001", None, js_mode)
+
+
+# -- a recursive merge guarded by a helper -----------------------------------------------
+
+_GUARDED = ("const isObj = v => v && typeof v === 'object';\nHELPER\n"
+            "function merge(t, s) {\n  for (const k in s) {\n    GUARD\n"
+            "    if (isObj(s[k])) {\n      if (!t[k]) t[k] = {};\n      merge(t[k], s[k]);\n    } else t[k] = s[k];\n"
+            "  }\n}\n")
+_BAD = "const bad = k => k === '__proto__' || k === 'constructor' || k === 'prototype';"
+
+
+@pytest.mark.parametrize("helper,guard", [
+    (_BAD, "if (bad(k)) continue;"),
+    ("function bad(key) {\n  return ['__proto__', 'constructor', 'prototype'].includes(key);\n}", "if (bad(k)) continue;"),
+    ("const BLOCKED = new Set(['__proto__', 'constructor']);\nconst bad = k => BLOCKED.has(k);", "if (bad(k)) continue;"),
+    ("function bad(k) {\n  if (k === '__proto__' || k === 'constructor') return true;\n  return false;\n}",
+     "if (bad(k)) continue;"),
+    ("const isSafeKey = k => k !== '__proto__' && k !== 'constructor';", "if (!isSafeKey(k)) continue;"),
+    ("function isSafeKey(k) {\n  if (typeof k !== 'string') return false;\n"
+     "  if (k === '__proto__' || k === 'constructor') return false;\n  return true;\n}", "if (!isSafeKey(k)) continue;"),
+    (_BAD + "\nconst isSafeKey = k => !bad(k);", "if (!isSafeKey(k)) continue;"),
+    (_BAD, "const skip = bad(k);\n    if (skip) continue;"),
+    ("function check(k) {\n  if (k === '__proto__' || k === 'constructor') throw new Error('key');\n}", "check(k);"),
+    (_BAD, "if (bad(k)) throw new Error('key');"),
+])
+def test_a_merge_guarded_by_a_helper_that_refuses(tmp_path, js_mode, helper, guard):
+    head = _GUARDED.replace("HELPER", helper).replace("GUARD", guard)
+    _expect(_handler(tmp_path, "merge(store, req.body);", head), "JS-PROTO-001", None, js_mode)
+
+
+def test_a_merge_guarded_by_an_imported_helper(tmp_path, js_mode):
+    head = _GUARDED.replace("HELPER", "const { bad } = require('./keys');\nconst keys = require('./keys');")
+    keys = _BAD + "\nmodule.exports = { bad };\n"
+    for i, guard in enumerate(("if (bad(k)) continue;", "if (keys.bad(k)) continue;")):
+        found = _handler(tmp_path / str(i), "merge(store, req.body);", head.replace("GUARD", guard),
+                         {**_LODASH_OLD, "keys.js": keys})
+        _expect(found, "JS-PROTO-001", None, js_mode)
+
+
+@pytest.mark.parametrize("helper,guard", [
+    ("const { isSafeKey } = require('some-guard');", "if (!isSafeKey(k)) continue;"),
+    ("", "if (!isSafeKey(k)) return;"),
+    ("const bad = k => k.startsWith('__');", "if (bad(k)) continue;"),
+    ("const bad = k => k === '__proto__';", "if (bad(k)) continue;"),
+    ("const bad = k => String(k).toLowerCase() === 'x';", "if (bad(k)) continue;"),
+    (_BAD, "if (!bad(k)) continue;"),
+    (_BAD, "if (strict && bad(k)) continue;"),
+    (_BAD, "if (bad(k.trim())) continue;"),
+    (_BAD, "if (bad(k)) console.log(k);"),
+    ("function check(k) { verify(k); }", "assertKey(k);"),
+])
+def test_a_merge_guarded_by_a_helper_not_understood(tmp_path, js_mode, helper, guard):
+    head = _GUARDED.replace("HELPER", helper).replace("GUARD", guard)
+    _expect(_handler(tmp_path, "merge(store, req.body);", head), "JS-PROTO-001", "review", js_mode)
+
+
+@pytest.mark.parametrize("helper,guard", [
+    (_BAD, "if (isObj(s[k]) && bad(s[k])) continue;"),
+    ("const empty = v => v === '';", "if (empty(s[k])) continue;"),
+    ("const isText = v => typeof v === 'string';", "if (!isText(k)) continue;"),
+    ("const note = k => console.log(k);", "note(k);"),
+    ("", "if (verbose(k)) console.log(k);"),
+])
+def test_a_helper_that_is_no_guard_silences_nothing(tmp_path, js_mode, helper, guard):
+    head = _GUARDED.replace("HELPER", helper).replace("GUARD", guard)
+    _expect(_handler(tmp_path, "merge(store, req.body);", head), "JS-PROTO-001", "certain", js_mode)
+
+
+def test_a_nested_write_guarded_by_a_helper(tmp_path, js_mode):
+    body = "const k = req.body.a;\nif (bad(k)) return res.sendStatus(400);\nstore[k][req.body.b] = 1;"
+    _expect(_handler(tmp_path, body, _BAD + "\n"), "JS-PROTO-001", None, js_mode)
