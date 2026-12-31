@@ -287,3 +287,68 @@ WRAPPED = {
 @pytest.mark.parametrize("code, level", WRAPPED.values(), ids=WRAPPED)
 def test_what_is_done_for_a_text_is_not_certain_for_an_upload(tmp_path, code, level):
     assert levels(tmp_path, OPEN + code, "PATH-001", "SSRF-001") == level
+
+
+HOST = ("function check($u) { $p = parse_url($u); if (!$p || !isset($p['host'])) { die('x'); } return $p; }\n"
+        f"$u = {GET}['u'];\ncheck($u);\n")
+ADDRESS = {
+    "an address": (HOST + "$x = curl_init($u);\n", "SSRF-001", "R"),
+    "its SQL": (HOST + "mysqli_query($c, 'SELECT ' . $u);\n", "SQLI-001", "C"),
+    "another value": (HOST + f"$x = curl_init({GET}['v']);\n", "SSRF-001", "C"),
+    "a part that nothing tests": (f"function check($u) {{ $p = parse_url($u); die(); }}\n"
+                                  f"$u = {GET}['u'];\ncheck($u);\n$x = curl_init($u);\n", "SSRF-001", "C"),
+}
+
+
+@pytest.mark.parametrize("code, rule, level", ADDRESS.values(), ids=ADDRESS)
+def test_a_check_of_the_parts_of_an_address(tmp_path, code, rule, level):
+    assert levels(tmp_path, code, rule) == level
+
+
+KEEP = (f"$e = pathinfo({FILES}['p']['name'], PATHINFO_EXTENSION);\n$e = ok($e) ? $e : 'png';\n"
+        f"move_uploaded_file({FILES}['p']['tmp_name'], 'd/x.' . $e);\n")
+CHECKS = {
+    "two checks": ("return in_array($e, ['png']);", "return in_array($e, ['jpg']);", "R"),
+    "one that checks nothing": ("return in_array($e, ['png']);", "return true;", "C"),
+}
+
+
+@pytest.mark.parametrize("first, second, level", CHECKS.values(), ids=CHECKS)
+def test_a_name_that_two_functions_have_is_a_check_when_both_are(tmp_path, first, second, level):
+    (tmp_path / "other.php").write_text(f"<?php\nfunction ok($e) {{ {second} }}\n", encoding="utf-8")
+    assert levels(tmp_path, f"function ok($e) {{ {first} }}\n" + KEEP, "PHP-UPL-001") == level
+
+
+ESC = ("function esc($v) {{ switch ($t = gettype($v)) {{\n{}\ncase 'string': return htmlspecialchars($v);\n"
+       "default: throw new TypeError($t); }} }}\n")
+TYPES = {
+    "numbers as they are": ("case 'double': case 'integer': return $v;", ""),
+    "an array as it is": ("case 'array': return $v[0];", "C"),
+    "one that falls into numbers": ("case 'array': case 'integer': return $v;", "C"),
+    "falling after statements": ("case 'array': $n = 1; case 'integer': return $v;", "C"),
+}
+
+
+@pytest.mark.parametrize("cases, level", TYPES.values(), ids=TYPES)
+def test_a_value_is_a_number_under_the_case_of_its_type(tmp_path, cases, level):
+    assert levels(tmp_path, ESC.format(cases) + f"echo esc({GET}['a']);\n", "PHP-XSS-001") == level
+
+
+@pytest.mark.parametrize("head", ["case 'string': return $v;", "default: return $v;"], ids=["string", "default"])
+def test_a_text_as_it_is_stays_certain(tmp_path, head):
+    code = f"function esc($v) {{ switch (gettype($v)) {{ {head} }} }}\necho esc({GET}['a']);\n"
+    assert levels(tmp_path, code, "PHP-XSS-001") == "C"
+
+
+QUERY = {
+    "a token behind a checked address": (HOST + f"$x = curl_init($u . '/m?t=' . {GET}['t']);\n", "R"),
+    "more than one": (HOST + f"$x = curl_init($u . '?a=' . {GET}['a'] . '&b=' . {GET}['b']);\n", "R"),
+    "behind a path only": (HOST + f"$x = curl_init($u . '/' . {GET}['t']);\n", "C"),
+    "the address itself": (f"$x = curl_init({GET}['u'] . '?a=1');\n", "C"),
+    "a host of the request": (f"$x = curl_init('http://' . {GET}['h'] . '?a=' . {GET}['a']);\n", "C"),
+}
+
+
+@pytest.mark.parametrize("code, level", QUERY.values(), ids=QUERY)
+def test_a_value_in_the_query_behind_a_checked_address(tmp_path, code, level):
+    assert levels(tmp_path, code, "SSRF-001") == level

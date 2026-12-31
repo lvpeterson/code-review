@@ -30,6 +30,7 @@ from checks.php.values import (LOST, MAX_PARTS, PLAIN, PLAIN_VALUE, TAINTED, UNK
 __all__ = ["Hit", "Use", "Value", "analyse", "follow", "judge", "safe_for", "values_of"]
 
 CANDIDATES = 3          # of a call that may run one of these: more are not followed from it
+_SAME_NAMES = 16        # functions of one name that are asked whether all of them are checks
 FUNCTION_STEPS = 200_000        # nodes, counted again for every pass of a loop
 FUNCTION_SECONDS = 60.0         # only a safety stop: what the clock ends differs between runs
 LOOP_PASSES = 6
@@ -45,6 +46,7 @@ _SKIP = frozenset({"comment", "php_tag", "php_end_tag", "function_definition",
                    "namespace_use_declaration", "const_declaration", "named_label_statement", "goto_statement",
                    "attribute_list", "variadic_placeholder"})
 _EXITS = frozenset({"exit", "die"})
+_NUMBER_NAMES = frozenset({"integer", "double", "boolean", "NULL"})     # what `gettype` says of no text
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "v": "\v", "e": "\x1b", "f": "\f"}
 _EQUALITY = frozenset({"===", "==", "!==", "!=", "<>"})
 _MIRRORED = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
@@ -2139,12 +2141,25 @@ class _Walker(Sinks):
             return join(there, missing), epoch
         return join(a[0], b[0]), min(a[1], b[1])
 
+    def _type_asked(self, condition: Node | None) -> str | None:
+        """`$v` of `switch (gettype($v))` and `switch ($t = gettype($v))`."""
+        node = _bare(condition)
+        if node is not None and node.type == "assignment_expression":
+            node = _bare(node.child_by_field_name("right"))
+        if node is None or node.type != "function_call_expression" or not self._calls(node, "gettype") \
+                or self.project.resolve_call(node, self.func).kind != "builtin":
+            return None
+        first = next((a for a in _named(node.child_by_field_name("arguments")) if _named(a)), None)
+        asked = None if first is None else _named(first)[-1]
+        return self.text(asked)[1:] if asked is not None and asked.type == "variable_name" else None
+
     def on_switch_statement(self, node):
         condition = node.child_by_field_name("condition")
         yield self.visit(condition)
         branches, falls, default = [], None, False
         # `case` compares loosely, so what a written-out label lets through is not certain either way
         key, from_default = self._guard_key(condition), False
+        typed, numeric = self._type_asked(condition), False
 
         def run(statements):
             for statement in statements:
@@ -2168,6 +2183,11 @@ class _Walker(Sinks):
             label = case.child_by_field_name("value")
             if key and not from_default and self._is_constant(label):
                 self.apply([(key, condition, "maybe")], False)
+            if typed:       # every way into this case is one of the types that only a number or a boolean has
+                numeric = (label is not None and self.text(label)[1:-1] in _NUMBER_NAMES
+                           and (numeric or not falls))
+                if numeric:
+                    self.write(typed, number(self.read(typed)))
             statements = [c for c in _named(case) if c != label]
             if label is not None:
                 yield self.visit(label)
@@ -2495,6 +2515,10 @@ class _Walker(Sinks):
             tested = self.guards_of(target.func)[1]
             known = [(self._guard_key(a), a, "maybe") for i, a in enumerate(args) if i in tested and self._guard_key(a)]
             return known, known
+        if target.candidates and len(target.candidates) <= _SAME_NAMES:     # a check when every one of them is
+            tested = frozenset.intersection(*(self.guards_of(f)[1] for f in target.candidates))
+            known = [(self._guard_key(a), a, "maybe") for i, a in enumerate(args) if i in tested and self._guard_key(a)]
+            return known, known
         if node.type != "function_call_expression" or target.kind != "builtin" and name not in ("isset", "empty"):
             return [], []
         checked, strength = None, "maybe"
@@ -2605,7 +2629,10 @@ class _Walker(Sinks):
 
     def guarded(self, node: Node, func, nodes: list) -> None:
         """What was passed to a function that tests it and can end the request is not certain after the call."""
-        stops, _, answers = self.guards_of(func)
+        stops, _, answers, parts = self.guards_of(func)
+        # what was tested only through `parse_url` says something about paths and addresses, and nothing else
+        self.apply([(self._guard_key(a), a, "part") for i, a in enumerate(nodes)
+                    if i in parts and self._guard_key(a)], False)
         if not stops:
             return
         parent = node.parent
@@ -2626,7 +2653,8 @@ class _Walker(Sinks):
 
     def guards_of(self, func) -> tuple:
         """(the parameters that `func` tests before it may end the request, those it tests at all and answers about,
-        whether it can answer no), the parameters by position."""
+        whether it can answer no, those whose address it takes apart, tests and may end the request), the parameters
+        by position."""
         cache = self.project._flow.setdefault("guards", {})
         found = cache.get(func)
         if found is not None:
@@ -2636,8 +2664,8 @@ class _Walker(Sinks):
         body = func.node.child_by_field_name("body")
         if (depth >= CALLEE_DEPTH or func.unread or body is None or file.tree.is_unread(body)
                 or func.node.type not in ("function_definition", "method_declaration")):
-            return frozenset(), frozenset(), False
-        cache[func] = frozenset(), frozenset(), False       # while it is worked out: it may call itself
+            return frozenset(), frozenset(), False, frozenset()
+        cache[func] = frozenset(), frozenset(), False, frozenset()      # while it is worked out: it may call itself
         self.project._flow["guard_depth"] = depth + 1
         walker = _Walker(self.project, file)
         walker.func = func
@@ -2648,6 +2676,7 @@ class _Walker(Sinks):
     def _guards(self, func, body: Node) -> tuple:
         places = {p.name: i for i, p in enumerate(func.params)}
         conditions, returned, stops, handed, answers = [], [], False, set(), False
+        taken: dict = {}        # a variable that holds what `parse_url` gave of a parameter -> the parameter
         skip_to = 0
         for node, _ in _preorder(body):
             if node.start_byte < skip_to:
@@ -2658,6 +2687,14 @@ class _Walker(Sinks):
             elif kind in ("if_statement", "else_if_clause", "switch_statement", "conditional_expression",
                           "match_expression"):
                 conditions.append(node.child_by_field_name("condition"))
+            elif kind == "assignment_expression":
+                left, right = node.child_by_field_name("left"), _bare(node.child_by_field_name("right"))
+                if left is not None and left.type == "variable_name" and right is not None \
+                        and right.type == "function_call_expression" and self._calls(right, "parse_url"):
+                    first = next((a for a in _named(right.child_by_field_name("arguments")) if _named(a)), None)
+                    name = "" if first is None else self.text(_named(first)[-1])[1:]
+                    if name in places:
+                        taken[self.text(left)[1:]] = places[name]
             elif kind == "binary_expression" and _operator(node) in ("||", "or", "&&", "and"):
                 if self._stops(node.child_by_field_name("right")):
                     conditions.append(node.child_by_field_name("left"))
@@ -2695,7 +2732,11 @@ class _Walker(Sinks):
                 answers = True
         if answers:
             answered |= tested
-        return frozenset(tested | handed if stops else ()), frozenset(answered), answers
+        parts: set = set()
+        if stops:
+            for condition in conditions:
+                parts |= self._tested(condition, taken)
+        return frozenset(tested | handed if stops else ()), frozenset(answered), answers, frozenset(parts)
 
     def _is_check(self, call: Node) -> bool:
         function = call.child_by_field_name("function")

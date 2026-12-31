@@ -27,6 +27,7 @@ _PLACED = _CONTEXT_USES | _URLS | {Use.PATH_READ, Use.INCLUDE, Use.REGEX, Use.PH
 _KEPT_MARKS = frozenset({"mixed", "lost", "quotes", "dbconn", "process", "guessed"}) | OBJECT_MARKS
 # A redirect whose constant start cannot lead to another host, whatever follows (the design, added after the Task 5
 # review): one "/" and the start of a path, or a relative file name and "?".
+_IN_QUERY = re.compile(r"\0no[^?#]*[?#]")      # of an address: a value, then constant text that begins a query
 _SAME_SITE = re.compile(r"/[^/\\\s\x00-\x1f]|(?:[\w~-]+/)*[\w~-][\w.~-]*\.[A-Za-z0-9]+\?")
 
 
@@ -429,7 +430,7 @@ def _after_leaf(use: Use, context: tuple, leaf: Value) -> tuple:
         if tail == "" and leaf.state == PLAIN:
             tail = "\0base"             # a host that the operator set
         elif tail not in ("\0fixed",):
-            tail = "\0no"
+            tail = "\0no?" if _IN_QUERY.match(tail) else "\0no"
     elif use in (Use.PATH_READ, Use.INCLUDE, Use.REGEX):
         tail = tail if use is Use.REGEX else ""
     return quote, tail
@@ -456,7 +457,8 @@ def _leaf_safe(leaf: Value, use: Use, context: tuple, after: Value | None) -> tu
     if use in _URLS:
         if tail == "\0fixed":
             return True, soft
-        return use in leaf.safe and tail == "", soft
+        # behind a value and then a "?": which address it is was already decided, as far as that value allows
+        return use in leaf.safe and tail == "", soft or bool(_IN_QUERY.match(tail))
     if use in (Use.PATH_READ, Use.INCLUDE) and "base" in leaf.marks:
         ext = after.const if after is not None else None
         return (tail.endswith("/") and ext is not None and re.match(r"\.\w", ext) is not None), soft
