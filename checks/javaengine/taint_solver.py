@@ -157,7 +157,8 @@ def _shape(value: Taint | None) -> tuple | None:
 
 def _signature(s: Summary) -> tuple:
     """What a recursive group must stop changing (hop trails do not count)."""
-    return (_shape(s.ret), tuple((h.file, h.line, h.sink.rule, h.sink.severity, h.program, _shape(h.taint)) for h in s.sinks),
+    return (_shape(s.ret), None if s.ret is None else s.ret.doubted, tuple((h.file, h.line, h.sink.rule, h.sink.severity, h.program, _shape(h.taint), h.taint.doubted)
+                                  for h in s.sinks),
             tuple((k, _shape(v)) for k, v in sorted(s.fields.items())),
             tuple((k, _shape(v)) for k, v in sorted(s.params_after.items())))
 
@@ -234,7 +235,9 @@ def _compose(actual: Taint, path: Taint, between: tuple[Hop, ...], symbol) -> Ta
                 fixed_host=fixed, reshaped=actual.reshaped or path.reshaped,
                 configured=actual.configured or path.configured, bare_base=actual.bare_base or path.bare_base,
                 host_from=path.host_from if path.fixed_host or not fixed else actual.host_from,
-                host_ends=path.host_ends or actual.host_ends or actual.host_done, filtered=actual.filtered)
+                host_ends=path.host_ends or actual.host_ends or actual.host_done, filtered=actual.filtered,
+                doubted=actual.doubted | (actual.origins if symbol in path.doubted else frozenset()),
+                built_url=actual.built_url or path.built_url)
     if path.filtered:
         out = out.through_filter({h for o, h in path.filtered if o == symbol})
     for h in (*between, *path.hops):
@@ -394,7 +397,7 @@ class _Solver:
     def walk_now(self, t: TypeDecl, m: Method, seeds: dict[str, Taint], on_call=None):
         """`walk` whatever the time."""
         f = self.index.file_of(t)
-        env = TypeEnv(self.index, f, t, m)
+        env = TypeEnv(self.index, f, t, m, wide=False)
         writes: dict[str, Taint] = {}
         if on_call is None:
             def on_call(call, recv, args):
@@ -414,7 +417,7 @@ class _Solver:
         method references are applied and seen."""
         node = self.nodes[key]
         f = self.index.file_of(node.t)
-        env = TypeEnv(self.index, f, node.t, node.m)
+        env = TypeEnv(self.index, f, node.t, node.m, wide=False)
         stand_in = Taint(frozenset({Origin("param", "0", node.t.file, node.m.line)}), host_from=frozenset({"0"}))
         found: dict[tuple, None] = {}
 
@@ -867,6 +870,8 @@ class _Solver:
         """The hit of one line: the first certain flow if there is one, else the first flow. It names
         the inputs of every flow of its kind and takes the highest severity of all."""
         good = [h for h in flows if certain(h, self.cut_methods)]
+        # a redirect that did not go through a URL builder stays certain beside one that did
+        good = [h for h in good if not (h.sink.cls == "redirect" and h.taint.built_url)] or good
         chosen = (good or flows)[0]
         peers = good or [h for h in flows if h.taint.all_filtered == chosen.taint.all_filtered]
         sink = max(flows, key=lambda h: taint._SEVERITY.get(h.sink.severity, 0)).sink
