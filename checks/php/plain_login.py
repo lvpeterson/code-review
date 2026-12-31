@@ -1415,6 +1415,7 @@ class _Judged:
         self.functions = [k for k in keys if not isinstance(k, str)]
         self.looked = bool(units)           # whether it was looked through for a login check
         self.seen: dict | None = None       # the one that was found on the way to an unknown page
+        self.doubted: tuple | None = None   # (file, line) of a test of the session that was not understood
 
 
 _TOO_DEEP = "some code is nested too deeply to follow"
@@ -1476,6 +1477,7 @@ def _name_checks(project: Project, found: list[_Judged], reach: _Reach, budget: 
             continue
         try:
             item.seen = looking.find(item.page.file)
+            item.doubted = looking.doubted
         except RecursionError:
             continue
         except Exception as ex:
@@ -1498,6 +1500,9 @@ def _why_unknown(item: _Judged) -> dict:
 def _said(item: _Judged) -> str:
     if not item.looked:
         return ""
+    if item.seen is None and item.doubted:
+        return (" No login check was recognised, but a test of the session at "
+                f"{item.doubted[0]}:{item.doubted[1]} can stop the request.")
     if item.seen is None:
         return " No login check found."
     return (f" Login check seen: {item.seen['name']} ({item.seen['file']}:{item.seen['line']}), but the scanner could "
