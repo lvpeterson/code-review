@@ -640,6 +640,13 @@ label), except in `http_basic_authenticate_with`; every `config` result says
 so in its notes. A value that starts with `/` counts as a path only when all
 its parts look like words.
 
+RB-CRY-001 needs no telling argument name when the digest goes to, or is
+compared with, a password column. RB-MASS-002 reads the secret columns from
+`db/schema.rb`. A model whose table is not there (`db/structure.sql` is not
+read) is reported only for `has_secure_password`; any other one that is sent as
+a whole record is named in the notes. The notes also list what RB-INT-003,
+RB-ERR-003, RB-RES-001 and RB-AUTH-002 can miss.
+
 RB-SEC-001 never holds the secret's value. The HTML report quotes no lines for
 any finding of the `config` result: settings files hold secrets, so the file
 and line are all it shows. A tracked key file that the infra `repo_files` check
@@ -651,6 +658,40 @@ Limits: a setting written by a method, a gem, `config.send` or a file that is
 `require`d from the config files is not seen; a value from `ENV`, credentials or
 a method is unknown and is reported only when a literal it can fall back to is
 dangerous; `staging` and other environments are not judged.
+
+## Code rules
+
+These read the code itself and need no request flow. They never read test, spec, seed, `db/`, `vendor/` or generated
+files, development and test settings, or a branch that `Rails.env` rules out in production. RB-INT-003 and RB-RES-001
+go with their route's framework result; the others are in the `config` result.
+
+Only RB-XXE-001, RB-CRY-001, RB-INT-002 and RB-MASS-001 are ever certain.
+A certain finding is also unconditional: no `if`, `case`, ternary, `&&` or `||` around it, no earlier guard
+clause, not in a `rescue` and not in a method that nothing calls. Anything else is REVIEW.
+Sinatra `configure :development` / `:test` blocks are not read; another environment's block is a condition.
+
+| Id | Certain | REVIEW |
+|---|---|---|
+| RB-XXE-001 | a Nokogiri / LibXML parse call with `NOENT` | `DTDLOAD`, `default_substitute_entities = true`, raised REXML limits, `NOENT` outside a parse call |
+| RB-CRY-001 | the plain MD5 / SHA1 / unsalted SHA2 of a password, with nothing around it, written to or compared with a record's password or digest attribute | other password hashing, a token made with MD5 / SHA1 |
+| RB-CRY-002 | -- | DES, RC4, RC2, ECB, triple DES, a fixed or missing IV (key wrapping and file formats force these) |
+| RB-CRY-003 | -- | `rand` / `sample` for a token, code, password or salt |
+| RB-AUTH-002 | -- | request value or method parameter compared (`==`, `!=`, `eql?`, `casecmp?`) with a secret by name (attribute, constant, setting, ENV or credentials, also inside interpolation or `+`); a secret-named request value against a literal of 8+ characters; a plain `password` column |
+| RB-AUTH-004 | -- | unverified or `none` decode; algorithm from the token. The text says where a verified decode was seen. A missing `algorithm:` is not reported: the gem pins HS256 |
+| RB-AUTH-005 | -- | user id written into the session with no unconditional reset in the method, callback or helper |
+| RB-ERR-001 | -- | dropped error around a check call, `nil` / `false` answers in a callback included |
+| RB-ERR-002 | -- | broad or unrecognised rescue, `rescue_from`, Sinatra `error` sends the exception or its text |
+| RB-ERR-003 | -- | a callback, `authorize*`, predicate or validation method goes on after it raises |
+| RB-ERR-004 | -- | `rescue_from StandardError` / `Exception` answering with a success status |
+| RB-INT-001 | -- | a third-party script or stylesheet without `integrity` in a `.rb` file. **ERB, Haml and Slim templates are not read yet** |
+| RB-INT-002 | `VERIFY_NONE` / `verify: false` on a Net::HTTP, Faraday, HTTParty, RestClient, Excon, Redis or OpenSSL client connection | unknown receiver, other libraries, mail settings. A server's verify mode is not reported |
+| RB-INT-003 | -- | webhook route where nothing compares or verifies the request (followed into methods); a check that cannot be read is named |
+| RB-LOG-002 | -- | `params`, `request.headers`, `request.env` or a secret-sounding value written to the log |
+| RB-LOG-004 | -- | one finding listing `rescue_from` handlers of auth errors that do not log |
+| RB-MASS-001 | `permit!`, raw `to_unsafe_h` / `to_h` or a permit list of all columns reaching a record write, directly, through one local, one `*_params` method or `expose`, with no callback or `params` override that may change `params` | not proven to reach a record; a filter callback or `params` override that may change `params`; privilege key in `permit` (not in admin-only controllers) |
+| RB-MASS-002 | -- | a whole model rendered as JSON while its table has secret columns, unless its own JSON is proven to leave them out |
+| RB-RES-001 | -- | an index action returns a whole table (a date window needs a lower bound) |
+| RB-RES-004 | -- | one finding per class listing outbound calls with no timeout. Request-controlled sizes are not traced |
 
 ## Analysis gaps
 
