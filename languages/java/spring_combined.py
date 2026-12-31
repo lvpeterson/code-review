@@ -85,6 +85,8 @@ def _place(check_id: str, f: Finding) -> tuple[str, str, int]:
 
 def _carry(findings: list[Finding], matcher: _Matcher, engine: list[Finding]) -> list[Finding]:
     reported = {_place(f.check_id, f) for f in engine}
+    reported |= {(f.check_id, file.replace("\\", "/"), line)    # one finding that names several handlers
+                 for f in engine for file, line in getattr(f, "places", ())}
     out = []
     for f in findings:
         if f.check_id in REPLACED or _place(SAME_FLAW.get(f.check_id, ""), f) in reported:

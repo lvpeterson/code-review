@@ -343,6 +343,61 @@ more time, at least 5 seconds, over all such methods): sinks that walk reaches
 are REVIEW, sinks behind calls not yet analysed are not reported, and the note
 counts the unfinished methods.
 
+## Object and property rules (the tree-sitter engine)
+
+- **`JAVA-AUTHZ-004`** -- an object is loaded, changed or deleted by an id from
+  the request and no ownership check was found. Always REVIEW.
+- **`JAVA-AUTHZ-006`** -- a role or admin decision read from client input.
+- **`JAVA-AUTHZ-009`** -- request data bound to a persistent or saved object.
+- **`JAVA-AUTHZ-010`** -- a password, secret or token field in an API response.
+
+Several REVIEW findings of 004 or 009 with the same cause in one class are one
+finding, placed at the first handler; its text names every handler with file
+and line.
+
+### Left out, and named in a scan note
+
+Each note gives the count, the reason and up to 20 handler names. The older
+Spring checks still report their own `IDOR-001` or `MASS-001` on such a handler.
+
+- **Data that belongs to nobody (004, and 009 where only a status or createBy
+  field is left).** All of these must hold: the handler asks for a specific
+  permission that is shown to be enforced (`@PreAuthorize` with
+  `hasAuthority('x:y')` and method security on, or Shiro's
+  `@RequiresPermissions` with its `AuthorizationAttributeSourceAdvisor` bean and
+  a proxy creator in the same Spring Boot application); neither the object's
+  class nor the classes of the store have a field or relation that leads to a
+  user, owner, account, customer or tenant, and no user class holds it; and no
+  handler runs that class through a check the scan could not read. With only a
+  `createBy` text as a link, the finding stays at low severity.
+- **Public read-only content (004).** A GET that reads only classes that a GET
+  route with a shown public access lists, with a matching response type. Not for
+  classes with a secret field or a visibility-like field (`status`, `published`,
+  `deleted`, ...), nor for a user class read by the request's own id. Where the
+  response has a declared class that the list returns too, a further read whose
+  id comes from the public object (its creator) is part of it.
+- **Unwritten or overwritten fields (009).** Every sensitive field is set by the
+  code on every path before every save, or is not named by any MyBatis statement
+  (XML or `@Insert`/`@Update`) that receives the object, and the object goes to
+  no code that was not read.
+
+### What can be missed
+
+- A permission is taken as limiting who gets in. Whether it is granted to every
+  account, for example by a default role at sign-up, is not checked.
+- "Belongs to nobody" rests on the class. A rule that limits rows per user with
+  no field or relation in Java (a database view, a row policy, an SQL filter
+  added by an interceptor) is not seen.
+- A public list that leaves some rows out in its query, with no field in the
+  class that says so, makes the single-row GET look public.
+- A MyBatis plugin or type handler that writes more than the statement names is
+  not seen.
+- Not proven, so still reported: Shiro's Spring Boot starter or XML set-up, a
+  permission checked by a bean (`@perm.has(...)`), meta-annotations, JPA and
+  JDBC writes, and `@*Provider` statements.
+- A check that is called but not understood (a data-scope helper, for example)
+  keeps the finding; read the helper.
+
 ## What's not covered at all
 
 Real gaps, not built this session, worth knowing about explicitly rather

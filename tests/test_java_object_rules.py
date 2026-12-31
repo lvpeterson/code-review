@@ -113,7 +113,8 @@ def test_idor_checks_that_do_not_protect_are_reported(tmp_path):
  @GetMapping("/d/{id}") public Object d(@PathVariable Long id, @AuthenticationPrincipal Me me) {
    Order o = orders.findById(id).get(); if (o.getUserId().equals(me.getId())) { log(); } return o; }""")}),
         "JAVA-AUTHZ-004")
-    assert sorted(f.route.handler_name for f in found) == ["a", "b", "c", "d"]
+    text = " ".join(f.description for f in found)     # one finding per cause, every handler named
+    assert [n for n in "abcd" if f"({n}):" in text] == ["a", "b", "c", "d"]
 
 
 def test_idor_says_when_a_check_could_not_be_read(tmp_path):
