@@ -521,12 +521,43 @@ def _header_object(model, scope, flow, obj: dict) -> Optional[Verdict]:
     return min(found, key=lambda v: (bool(v.doubts), order[v.severity])) if found else None
 
 
+# calls whose argument says which headers the response they make has
+_MAKES_RESPONSE = re.compile(r"(global:Response|npm:next/server#NextResponse)(\.json)?$|"
+                             r"npm:hono#Context\.(body|text|json|html)$")
+
+
+def _judge_init(model, scope, flow, value) -> Optional[Verdict]:
+    """The `{status, headers}` argument of a response, or Hono's headers argument after the status."""
+    target = scope.follow(value)
+    if target.get("k") in ("num", "str", "tpl"):
+        return None  # a status
+    if flow.sink.symbol.startswith("npm:hono#") and flow.sink.args[0] == 2:
+        headers = target
+    else:
+        if target.get("k") != "obj":
+            return Verdict("JS-INJ-006", "low", ("which headers the response is given is not known",))
+        props = target.get("props") or []
+        headers = next((p.get("value") for p in props if p.get("key") == "headers"), None)
+        if headers is None:
+            if any(p.get("spread") and not free(scope, p.get("value")) for p in props):
+                return Verdict("JS-INJ-006", "low", ("which headers the response is given is not known",))
+            return None
+        headers = scope.follow(headers)
+    if headers.get("k") == "obj":
+        return _header_object(model, scope, flow, headers)
+    if free(scope, headers):
+        return None
+    return Verdict("JS-INJ-006", "low", ("which headers the response is given is not known",))
+
+
 def _judge_header(model, flow, call) -> Optional[Verdict]:
     args = call.get("args") or []
     pos = flow.sink.args[0]
     if pos >= len(args):
         return None
     scope = Scope(model, flow.file, flow.line)
+    if _MAKES_RESPONSE.match(flow.sink.symbol):
+        return _judge_init(model, scope, flow, args[pos])
     member = _member(flow.sink.symbol)
     target = scope.follow(args[pos])
     if member in ("writeHead", "headers") or pos == 0:
@@ -790,8 +821,8 @@ def _from_package(model, rel: str, call: dict) -> bool:
 
 
 def _known_response(model, rel: str, line: int, call: dict, handlers) -> bool:
-    """Is the object the response parameter of an Express, Fastify or pages API handler? The analysis knows
-    those and what it says stands. It does not see the calls of a Koa or Hono context."""
+    """Is the object what answers the request: the response parameter of an Express, Fastify or pages API
+    handler, or the context of a Koa or Hono one? The analysis knows those and what it says stands."""
     e = call.get("callee") or {}
     while e.get("k") in ("member", "call"):
         e = e.get("obj") or e.get("callee") or {}
@@ -800,9 +831,13 @@ def _known_response(model, rel: str, line: int, call: dict, handlers) -> bool:
             if p.name != e.get("id"):
                 continue
             entry = handlers.get(fn.id)
-            typed = entry is not None and (entry.framework in ("express", "fastify")
-                                           or entry.framework == "nextjs" and entry.kind == "pages_api")
-            return typed and i > 0 and not p.decorators
+            if entry is None or p.decorators:
+                return False
+            if entry.framework in ("koa", "hono"):
+                return i == 0
+            typed = entry.framework in ("express", "fastify") \
+                or entry.framework == "nextjs" and entry.kind == "pages_api"
+            return typed and i > 0
     return False
 
 

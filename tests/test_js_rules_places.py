@@ -233,21 +233,82 @@ def test_options_filled_after_they_are_made(tmp_path, js_mode, body):
     _expect(_handler(tmp_path, body), "JS-SSRF-001", "review", js_mode)
 
 
-@pytest.mark.parametrize("app,handler", [
-    ("const Koa = require('koa');\nconst app = new Koa();\napp.use", "ctx => {\n  ctx.redirect(ctx.query.n);\n}"),
-    ("const Koa = require('koa');\nconst app = new Koa();\napp.use",
-     "ctx => {\n  ctx.set('Location', ctx.query.n);\n}"),
-    ("const { Hono } = require('hono');\nconst app = new Hono();\napp.use",
-     "c => {\n  return c.redirect(c.req.query('n'));\n}"),
-])
-def test_context_redirects_are_not_lost(tmp_path, js_mode, app, handler):
-    """The data-flow analysis does not see calls of these contexts, so they are listed as untraced."""
-    found = _scan(tmp_path, {"a.js": f"{app}({handler});\n"})
-    _expect(found, "JS-REDIR-001", "review", js_mode)
-
-
 def test_nest_http_service(tmp_path, js_mode):
     code = ("import { Controller, Get, Query } from '@nestjs/common';\nimport { HttpService } from '@nestjs/axios';\n"
             "@Controller('a')\nexport class C {\n  constructor(private readonly http: HttpService) {}\n"
             "  @Get()\n  a(@Query('u') u: string) {\n    return this.http.get(u);\n  }\n}\n")
     _expect(_scan(tmp_path, {"c.ts": code}, routes_nestjs.discover), "JS-SSRF-001", "certain", js_mode)
+
+
+_KOA = "const Koa = require('koa');\nconst app = new Koa();\napp.use(async ctx => {\n%s\n});\n"
+_HONO = "const { Hono } = require('hono');\nconst app = new Hono();\napp.get('/a', async c => {\n%s\n});\n"
+
+
+@pytest.mark.parametrize("app,body,rule,expected", [
+    (_KOA, "ctx.redirect(ctx.query.n);", "JS-REDIR-001", "certain"),
+    (_KOA, "ctx.response.redirect(ctx.query.n);", "JS-REDIR-001", "certain"),
+    (_KOA, "ctx.redirect('/users/' + ctx.query.n);", "JS-REDIR-001", None),
+    (_KOA, "ctx.set('Location', ctx.query.n);", "JS-REDIR-001", "certain"),
+    (_KOA, "ctx.set(ctx.query.n, ctx.query.v);", "JS-INJ-006", "certain"),
+    (_KOA, "ctx.append('Set-Cookie', ctx.query.v);", "JS-INJ-006", "certain"),
+    (_KOA, "ctx.res.setHeader('Set-Cookie', ctx.query.v);", "JS-INJ-006", "certain"),
+    (_KOA, "ctx.attachment(ctx.query.n);", "JS-INJ-006", None),  # the name is encoded by Koa
+    (_HONO, "return c.redirect(c.req.query('n'));", "JS-REDIR-001", "certain"),
+    (_HONO, "c.header('Set-Cookie', c.req.query('v'));", "JS-INJ-006", "certain"),
+    (_HONO, "c.header('Location', c.req.query('v'));", "JS-REDIR-001", "certain"),
+    (_HONO, "return c.body('x', 302, { Location: c.req.query('n') });", "JS-REDIR-001", "certain"),
+    (_HONO, "return c.text('x', { headers: { Location: c.req.query('n') } });", "JS-REDIR-001", "certain"),
+    (_HONO, "return c.json({ a: c.req.query('n') });", "JS-REDIR-001", None),
+    (_HONO, "return new Response('', { status: 302, headers: { Location: c.req.query('n') } });",
+     "JS-REDIR-001", "certain"),
+    (_HONO, "return new Response(c.req.query('n'), { headers: { 'X-A': 'b' } });", "JS-INJ-006", None),
+    (_HONO, "return Response.json({}, { headers: { 'Set-Cookie': c.req.query('n') } });", "JS-INJ-006", "certain"),
+    # the calls of a response the handler made are not followed; the older pattern still lists a Location
+    (_HONO, "const r = new Response('x');\nr.headers.set('Location', c.req.query('n'));\nreturn r;",
+     "JS-REDIR-001", "review"),
+    (_KOA, "const M = { a: '/a' };\nctx.redirect(M[ctx.query.n] || '/');", "JS-REDIR-001", None),
+    (_HONO, "const h = new Headers();\nh.append('Set-Cookie', c.req.query('n'));\nreturn new Response('', { headers: h });",
+     "JS-INJ-006", "review"),
+])
+def test_context_sinks(tmp_path, js_mode, app, body, rule, expected):
+    _expect(_scan(tmp_path, {"a.js": app % body}), rule, expected, js_mode)
+
+
+@pytest.mark.parametrize("typed,body,rule,expected", [
+    ("", "res.setHeader('Set-Cookie', u);", "JS-INJ-006", "certain"),
+    ("", "res.redirect(u);", "JS-REDIR-001", "certain"),
+    ("", "res.sendFile(u);", "JS-PATH-001", "certain"),
+    (": FastifyReply", "res.header('Set-Cookie', u);", "JS-INJ-006", "certain"),
+    (": FastifyReply", "res.redirect(u);", "JS-REDIR-001", "certain"),
+])
+def test_nest_response_sinks(tmp_path, js_mode, typed, body, rule, expected):
+    code = ("import { Controller, Get, Query, Res } from '@nestjs/common';\n@Controller('a')\nexport class C {\n"
+            f"  @Get()\n  a(@Query('u') u: string, @Res() res{typed}) {{\n    {body}\n  }}\n}}\n")
+    _expect(_scan(tmp_path, {"c.ts": code}, routes_nestjs.discover), rule, expected, js_mode)
+
+
+@pytest.mark.parametrize("body,rule,expected", [
+    ("res.redirect(req.query.n);", "JS-REDIR-001", "certain"),
+    ("res.redirect(307, req.query.n);", "JS-REDIR-001", "certain"),
+    ("res.setHeader('Set-Cookie', req.query.n);", "JS-INJ-006", "certain"),
+    ("res.writeHead(302, { Location: req.query.n });", "JS-REDIR-001", "certain"),
+])
+def test_next_pages_sinks(tmp_path, js_mode, body, rule, expected):
+    code = f"export default function handler(req, res) {{\n  {body}\n}}\n"
+    found = _scan(tmp_path, {"pages/api/a.ts": code, "package.json": '{"dependencies": {"next": "15.0.0"}}'},
+                  routes_nextjs.discover)
+    _expect(found, rule, expected, js_mode)
+
+
+@pytest.mark.parametrize("body,rule,expected", [
+    ("return new NextResponse(null, { status: 302, headers: { Location: n } });", "JS-REDIR-001", "certain"),
+    ("return NextResponse.json({}, { headers: { 'Set-Cookie': n } });", "JS-INJ-006", "certain"),
+    ("const r = NextResponse.next();\nr.headers.set('Location', n);\nreturn r;", "JS-REDIR-001", "certain"),
+    ("return new NextResponse(n);", "JS-INJ-006", None),
+])
+def test_next_response_headers(tmp_path, js_mode, body, rule, expected):
+    route = ("import { NextResponse } from 'next/server';\nexport async function GET(request) {\n"
+             "const n = request.nextUrl.searchParams.get('n');\n" + body + "\n}\n")
+    found = _scan(tmp_path, {"app/a/route.ts": route, "package.json": '{"dependencies": {"next": "15.0.0"}}'},
+                  routes_nextjs.discover)
+    _expect(found, rule, expected, js_mode)

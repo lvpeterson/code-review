@@ -122,6 +122,15 @@ _HEADER_SINKS = [
     *_sinks(HEADER, "npm:fastify", "Reply.header", 0, 1),
     *_sinks(HEADER, "npm:fastify", "Reply.headers"),
     *_sinks(HEADER, "npm:hono", "Context.header", 0, 1),
+    # the headers of a Next response that already exists
+    *_sinks(HEADER, "npm:next/server", _each("NextResponse. NextResponse.json. NextResponse.next. "
+                                             "NextResponse.redirect. NextResponse.rewrite.",
+                                             "headers.set headers.append"), 0, 1),
+    # the headers given when a response is made: the rule reads them out of the argument
+    Sink("global:Response", (1,), HEADER, "JS-INJ-006"),
+    Sink("global:Response.json", (1,), HEADER, "JS-INJ-006"),
+    *_sinks(HEADER, "npm:next/server", "NextResponse NextResponse.json", 1),
+    *_sinks(HEADER, "npm:hono", "Context.body Context.text Context.json Context.html", 1, 2),
 ]
 
 PLACE_SINKS: tuple = tuple(_PATH_SINKS + _SSRF_SINKS + _REDIRECT_SINKS + _HEADER_SINKS)
