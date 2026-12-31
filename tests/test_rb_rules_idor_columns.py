@@ -133,6 +133,11 @@ def test_a_uuid_stays_an_id_lookup(tmp_path):
     assert len(found) == 1 and "as the id of a record" in found[0].description
 
 
+def test_sql_text_with_the_value_written_in_is_no_column_lookup(tmp_path):
+    assert lookups(put(tmp_path, f"    Post.where(\"slug = '#{{{SLUG}}}'\").first.destroy")) == []
+    review(put(tmp_path, f"    Post.where(\"lower(slug) = :s\", s: {SLUG}).first.destroy"))
+
+
 def test_a_fixed_secret_beside_a_slug_is_no_check(tmp_path):
     review(put(tmp_path, f"    Post.find_by(slug: {SLUG}, code: 'a').destroy"))
 

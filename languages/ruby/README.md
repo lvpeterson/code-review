@@ -597,7 +597,7 @@ Known limits (these stay quiet or unseen):
 ### Records found by another column
 
 A slug, a name or a user name can be guessed or read from a page, so `find_by` / `find_by!`, `find_by_<column>`,
-`where(column: value)` (also `"column = ?"` text), `destroy_by` / `delete_by` and `find_or_create_by` /
+`where(column: value)` (also `"column = ?"` or `= :name` text), `destroy_by` / `delete_by` and `find_or_create_by` /
 `find_or_initialize_by` with a request value are judged too. Always REVIEW.
 
 - Reported only when the record, or something reached from it, is changed or destroyed: `update*`, `save`, `destroy`,
@@ -615,7 +615,8 @@ A slug, a name or a user name can be guessed or read from a page, so `find_by` /
 Not seen (quiet although the record may be changed): a change made by a service or presenter whose name and method do
 not say so; a model method without `!` that writes through another object, or whose model is not under `models/`; an
 attribute set without `save`; a record passed on through an instance variable of another object; a lookup whose columns
-come as a whole hash (`find_by(params.permit(:slug))`). The change is followed by variable name without regard to order,
+come as a whole hash (`find_by(params.permit(:slug))`), or SQL text with the value written into it (that line is
+reported as SQL injection). The change is followed by variable name without regard to order,
 so it may name a line that runs on another path.
 
 ## Rules over the route list

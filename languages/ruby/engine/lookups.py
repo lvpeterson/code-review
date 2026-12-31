@@ -72,13 +72,16 @@ def lookup_keys(e: Expr) -> list:
 
 
 def _sql_columns(e: Expr) -> list:
-    """`where("slug = ?", x)`, `where("lower(name) = #{x}")`: the columns the text compares."""
-    text = str(e.value) if e.kind == "str" else " = ".join(str(p.value) for p in e.parts if p.kind == "str") \
-        if e.kind == "interp" else ""
+    """`where("slug = ?", x)`, `where("lower(name) = :n", n: x)`: the columns compared with a placeholder. Text with
+    the value written into it is SQL injection, reported as that."""
+    if e.kind != "str":
+        return []
+    text = str(e.value)
     for mark in ("(", ")", ".", '"', "`"):
         text = text.replace(mark, " ")
     words = text.replace("=", " = ").split()
-    return [w for i, w in enumerate(words[:-1]) if words[i + 1].lower() in ("=", "in") and w.isidentifier()]
+    return [w for i, w in enumerate(words[:-2]) if words[i + 1].lower() in ("=", "in") and w.isidentifier()
+            and (words[i + 2] == "?" or words[i + 2].startswith(":"))]
 
 
 def column_keys(e: Expr) -> list:
@@ -99,9 +102,8 @@ def column_keys(e: Expr) -> list:
         out = list(zip(name[len("find_by_"):].rstrip("!").split("_and_"), positional))
     else:
         out = [(k.lstrip(":").strip("\"'"), v) for k, v in kwargs.items()]
-        if name == "where" and positional and positional[0].kind in ("str", "interp"):
-            values = [*positional[1:], *kwargs.values(), *(p for p in positional[0].parts if p.kind != "str")]
-            out += [(c, v) for c in _sql_columns(positional[0]) for v in values]
+        if name == "where" and positional:
+            out += [(c, v) for c in _sql_columns(positional[0]) for v in (*positional[1:], *kwargs.values())]
     return [(k, v) for k, v in out if not _is_id_like(k)]
 
 
