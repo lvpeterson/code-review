@@ -660,9 +660,46 @@ def _middleware_types(model) -> bool:
     return cache["js_middleware_types"]
 
 
-def _response_type(model, flow, sink_expr: Optional[dict], root: str) -> tuple[Optional[str], bool]:
+_HOOKS = ("onRequest", "preParsing", "preValidation", "preHandler", "preSerialization", "onSend", "onError")
+
+
+def _hook_types(model) -> bool:
+    """Does a Fastify hook set a type that may be HTML?"""
+    cache = model.cache
+    if "js_hook_types" not in cache:
+        hooks = []
+        for rel, f in model.ir.items():
+            for fn in f.functions:
+                for d in iter_exprs(fn.body):
+                    if d.get("k") == "call" and (d.get("callee") or {}).get("prop") == "addHook":
+                        hooks += [(rel, fn, a) for a in (d.get("args") or [])[1:]]
+                    elif d.get("k") == "obj":
+                        hooks += [(rel, fn, p.get("value")) for p in d.get("props") or [] if p.get("key") in _HOOKS]
+
+        def sets(rel: str, fn, e) -> bool:
+            e = _strip(e)
+            if e.get("k") == "arr":
+                return any(sets(rel, fn, x) for x in e.get("items") or [])
+            if e.get("k") == "func":
+                hook = model.ir[rel].function(e.get("ref"))
+                found = (rel, hook) if hook else None
+            else:
+                found = resolve_function(model, rel, e, fn)
+            if not found:
+                return False
+            where, hook = found
+            roots = _ANSWER_NAMES | {p.name for p in hook.params[1:2] if p.name}
+            return any(x.kind != SAFE_TYPE for x in _settings(model, where, hook, roots))
+
+        cache["js_hook_types"] = any(sets(*h) for h in hooks)
+    return cache["js_hook_types"]
+
+
+def _response_type(model, flow, sink_expr: Optional[dict], root: str,
+                   plain: bool = False) -> tuple[Optional[str], bool]:
     """(the type set for the response at the sink, or None when none is set; whether middleware may set
-    another one)."""
+    another one). `plain`: a string without a type is sent as text, so HTML on some path only is not the
+    same as no type."""
     scope = Scope(model, flow.file, flow.line)
     chain = []
     for d in iter_exprs([(sink_expr or {}).get("callee") or {}]):
@@ -689,7 +726,7 @@ def _response_type(model, flow, sink_expr: Optional[dict], root: str) -> tuple[O
         kind = sure[-1]
         return (kind if all(m == kind for m in maybe) else UNKNOWN_TYPE), False
     if maybe:
-        return (None if all(m == HTML_TYPE for m in maybe) else UNKNOWN_TYPE), False
+        return (None if not plain and all(m == HTML_TYPE for m in maybe) else UNKNOWN_TYPE), False
     hidden: set = set()
     for inner, outer in zip(scope.functions, scope.functions[1:]):
         hidden |= {p.name for p in inner.params}
@@ -701,7 +738,7 @@ def _response_type(model, flow, sink_expr: Optional[dict], root: str) -> tuple[O
         sure = [x.kind for x in found if x.line <= flow.line and not x.path]
         if sure and all(x.kind == sure[-1] for x in found):
             return sure[-1], False
-        if any(x.kind != HTML_TYPE for x in found):
+        if plain or any(x.kind != HTML_TYPE for x in found):
             return UNKNOWN_TYPE, False
     callers = []
     for file, line, text in flow.steps:
@@ -710,6 +747,8 @@ def _response_type(model, flow, sink_expr: Optional[dict], root: str) -> tuple[O
                 callers += [x.kind for x in _settings(model, file, f, _ANSWER_NAMES) if x.line <= line]
     if callers:
         return (HTML_TYPE if all(c == HTML_TYPE for c in callers) else UNKNOWN_TYPE), False
+    if plain and _hook_types(model):
+        return UNKNOWN_TYPE, False
     return None, _middleware_types(model)
 
 
@@ -737,7 +776,8 @@ def _nest_type(model, flow, fn) -> tuple[bool, Optional[str]]:
     args = (header or {}).get("args") or []
     if len(args) == 2 and str(_constant(args[0])).lower() == "content-type":
         return True, _type_of_value(Scope(model, flow.file, flow.line), args[1])
-    kind, _ = _response_type(model, flow, None, "")
+    fastify = any(i.spec == "@nestjs/platform-fastify" for x in model.ir.values() for i in x.imports)
+    kind, _ = _response_type(model, flow, None, "", fastify)
     return True, kind
 
 
@@ -854,7 +894,7 @@ def _judge_one(model, flow, expr, value) -> Optional[list]:
         if kind is None and _middleware_types(model):
             doubts.append("middleware sets another content type, which may apply here")
     elif symbol == "return:fastify":
-        kind, other = _response_type(model, flow, None, "")
+        kind, other = _response_type(model, flow, None, "", True)
         if kind is None or not _texty(model, flow, scope, value):
             return None  # a string is sent as text/plain
     elif symbol in ("global:Response", "npm:next/server#NextResponse"):
@@ -881,7 +921,7 @@ def _judge_one(model, flow, expr, value) -> Optional[list]:
         if kind is None:
             return None
     else:
-        kind, other = _response_type(model, flow, expr, root)
+        kind, other = _response_type(model, flow, expr, root, symbol.startswith("npm:fastify#"))
         if other:
             doubts.append("middleware sets another content type, which may apply here")
     if kind == SAFE_TYPE:

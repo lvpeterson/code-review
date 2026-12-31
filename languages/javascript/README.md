@@ -538,7 +538,8 @@ The same data-flow analysis (`checks/jsengine/taint_tables_output.py`, `checks/j
 Server code only.
 
 - **JS-XSS-001** request data in an HTML response. HTML is: a type that says so, Express `res.send(string)`
-  with no type, a Koa body that starts with `<`, Hono `c.html`, a `Response` with an HTML header. JSON,
+  with no type (a Fastify string without one is text; HTML set on some path or in a
+  hook is `REVIEW`), a Koa body that starts with `<`, Hono `c.html`, a `Response` with an HTML header. JSON,
   `text/plain`, redirects, files and objects (literals, whole `req.body`/`req.query`, database lookups on a
   model or `prisma`) are not reported. `write`/`end` with no type, and a type that cannot be read, are
   `REVIEW`. JSX, Hono's `html` tag, `escape-html`, `he`, `lodash.escape`, `validator.escape`, DOMPurify,

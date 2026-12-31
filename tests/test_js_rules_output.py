@@ -508,3 +508,34 @@ def test_dsih_replace_escapers(tmp_path, js_mode, returned, expected):
             "  return <p dangerouslySetInnerHTML={{ __html: format(searchParams.q) }} />;\n}\n")
     files = {"app/a/page.tsx": page, "package.json": '{"dependencies": {"next": "15.0.0"}}'}
     _expect(_scan(tmp_path, files, routes_nextjs.discover), "JS-XSS-001", expected, js_mode)
+
+
+_HOOK = "fastify.addHook('onRequest', async (request, reply) => { reply.type('%s'); });\n"
+
+
+@pytest.mark.parametrize("head,body,expected", [
+    ("", "if (request.query.f) reply.type('text/html');\nreturn `<h1>${request.query.n}</h1>`;", "review"),
+    ("", "if (request.query.f) reply.type('text/html');\nreply.send(`<h1>${request.query.n}</h1>`);", "review"),
+    ("function asHtml(reply, f) { if (f) reply.type('text/html'); }\n",
+     "asHtml(reply, request.query.f);\nreturn `<h1>${request.query.n}</h1>`;", "review"),
+    (_HOOK % "text/html", "return `<h1>${request.query.n}</h1>`;", "review"),
+    (_HOOK % "text/html", "reply.send(`<h1>${request.query.n}</h1>`);", "review"),
+    ("async function asHtml(req, res) { res.header('content-type', 'text/html'); }\n"
+     "fastify.addHook('preHandler', asHtml);\n", "return `<h1>${request.query.n}</h1>`;", "review"),
+    (_HOOK % "application/json", "return `<h1>${request.query.n}</h1>`;", None),
+    (_HOOK % "text/html", "reply.type('text/plain');\nreturn `<h1>${request.query.n}</h1>`;", None),
+    ("", "if (request.query.f) { reply.type('text/html'); return '<p></p>'; }\n"
+         "return `<h1>${request.query.n}</h1>`;", None),
+])
+def test_fastify_html_on_some_path(tmp_path, js_mode, head, body, expected):
+    code = ("const fastify = require('fastify')();\n" + head
+            + "fastify.get('/a', async (request, reply) => {\n" + body + "\n});\n")
+    _expect(_scan(tmp_path, {"server.js": code}, routes_fastify.discover), "JS-XSS-001", expected, js_mode)
+
+
+def test_fastify_html_in_a_route_hook(tmp_path, js_mode):
+    code = ("const fastify = require('fastify')();\n"
+            "const asHtml = async (request, reply) => { reply.type('text/html'); };\n"
+            "fastify.get('/a', { preHandler: [asHtml] }, async (request, reply) => {\n"
+            "return `<h1>${request.query.n}</h1>`;\n});\n")
+    _expect(_scan(tmp_path, {"server.js": code}, routes_fastify.discover), "JS-XSS-001", "review", js_mode)
