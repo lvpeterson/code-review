@@ -28,6 +28,11 @@ _RULES = {
 
 def level(hit: Hit) -> str | None:
     """"certain", "review", "counted" (only in a note), "grouped" (one finding for a file) or None."""
+    found = _level(hit)
+    return "review" if found == "certain" and rules_uses.own_reply_only(hit) else found
+
+
+def _level(hit: Hit) -> str | None:
     if hit.use in tables.XSS_USES:
         return rules_xss.level(hit)
     if hit.use in rules_uses.RULES:
@@ -126,6 +131,10 @@ def _text(hit: Hit, found: str, rel: str, sources: list) -> str:
         more = f" (and {others} other source{'' if others == 1 else 's'})" if others else ""
         source = _near(sources[0], hit)
         return f"{origin_of} {source}{more}{way or _comma(source)} reaches {where} as {phrase}."
+    if rules_uses.own_reply_only(hit):
+        source = _near(sources[0], hit)
+        return (f"{origin_of} {source}{way or _comma(source)} reaches {where} as {phrase}. The app chose that server "
+                "itself; check what it may answer with.")
     tainted, soft = next(((leaf, soft) for leaf, soft in bad if leaf.state == TAINTED), (None, False))
     if tainted is not None:
         source = _near(at(tainted.source or "the request", rel), hit)

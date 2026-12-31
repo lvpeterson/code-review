@@ -8,6 +8,7 @@ import re
 from dataclasses import replace
 
 from checks.php import tables
+from checks.php.replies import Replies, is_own
 from checks.php.tables import Use
 from checks.php.values import PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN_STATE, Value, concat, is_number, join, judge, lit
 
@@ -63,11 +64,11 @@ def redirect_target(value: Value) -> Value | None:
     return concat([lit(start[found.end():]), *value.parts[1:]])
 
 
-class Sinks:
+class Sinks(Replies):
     """Methods of the walker."""
 
-    def reply(self, node, call: str) -> Value:
-        return self.source(node, f"{tables.REPLY}to {call}")
+    def reply(self, node, call: str, own: bool = False) -> Value:
+        return self.source(node, f"{tables.OWN_REPLY if own else tables.REPLY}to {call}")
 
     def _path(self, node, label: str, value: Value, mode: str) -> None:
         self.hit(Use.PATH_WRITE if mode == "w" else Use.PATH_READ, node, label, value)
@@ -87,6 +88,8 @@ class Sinks:
         """A function of PHP or of a framework, by its name. `arg(position)` is what it gets there."""
         label = f"{name}()"
         self._xml(node, label, values, nodes) if values else None
+        if name in ("curl_init", "curl_setopt", "curl_setopt_array"):
+            self.handle_call(name, node, values, nodes)
 
         def give(use: Use, position: int, kind: str = "") -> None:
             value = arg(position)
@@ -193,7 +196,9 @@ class Sinks:
                     address = concat([PLAIN_VALUE, lit("/"), address])
                 self.hit(Use.URL, node, label, address)
             if method != "baseurl":
-                return self.reply(node, label)
+                return self.reply(node, label, len(values) > url and not based and holder.state != TAINTED
+                                  and (lead(values[url]) is None or bool(tables.URL_START.match(lead(values[url]))))
+                                  and is_own(values[url]) and not self.unchecked_somewhere())
             if first is not None and first.state == PLAIN:
                 based = frozenset({"based"})
             return Value(marks=frozenset({"http"}) | based)

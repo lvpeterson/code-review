@@ -21,6 +21,7 @@ from checks.php import html_place, tables
 from checks.php.files import php_at_least_81
 from checks.php.parse import _preorder, node_text
 from checks.php.project import Target, _Type
+from checks.php.replies import is_own
 from checks.php.sinks import GENERATED, GUESSED, Sinks, lead
 from checks.php.tables import ALL_USES, NUMBER_SAFE, Use
 from checks.php.values import (LOST, MAX_PARTS, PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse,
@@ -46,6 +47,9 @@ _SKIP = frozenset({"comment", "php_tag", "php_end_tag", "function_definition",
                    "namespace_use_declaration", "const_declaration", "named_label_statement", "goto_statement",
                    "attribute_list", "variadic_placeholder"})
 _EXITS = frozenset({"exit", "die"})
+_ROW_READERS = frozenset({"fetcharray", "querysingle", "fetchcolumn"})
+_FORMATS = frozenset({"format", "formatcurrency"})      # of the classes in `tables.FORMATTERS`
+_SETS_TEXT = re.compile(rb"->\s*set(?:Pattern|Symbol|TextAttribute)\s*\([^;$]{0,200}\$", re.I)
 _NUMBER_NAMES = frozenset({"integer", "double", "boolean", "NULL"})     # what `gettype` says of no text
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "v": "\v", "e": "\x1b", "f": "\f"}
 _EQUALITY = frozenset({"===", "==", "!==", "!=", "<>"})
@@ -232,6 +236,9 @@ def made(values: list, lost: bool = False) -> Value:
     if any(v.maybe or v.parts for v in values):
         tainted = [soft_uses(v) for v in values if v.state == TAINTED and not is_number(v)]
         soft = frozenset.intersection(*tainted) if tainted else soft
+    # made only of what the app holds itself, so still that; what an unknown function gives may be anything
+    if not lost and any(v.state != PLAIN for v in values) and all(map(is_own, values)):
+        marks.add("setting")
     return Value(state, source, params=params, marks=frozenset(marks), maybe=soft)
 
 
@@ -240,7 +247,7 @@ def changed(value: Value) -> Value:
     stays one."""
     if value.state == PLAIN:
         return replace(PLAIN_VALUE, marks=value.marks & {"quotes"}) if value.const != "" else value
-    kept = value.marks & {"mixed", "lost", "quotes", "record", "guessed", "called"}
+    kept = value.marks & {"mixed", "lost", "quotes", "record", "guessed", "called", "setting"}
     return Value(value.state, value.source, params=value.params, marks=kept,
                  maybe=soft_uses(value) if value.maybe or value.parts else frozenset())
 
@@ -797,6 +804,7 @@ class _Walker(Sinks):
         self.assigns: set = set()               # (superglobal, key or "*") that this function assigns
         self.refilled: dict = {}                # start byte of `$a[$k] = ...` that fills `$a` again -> what it gets
         self.objects: set = set()               # variables whose properties were written here
+        self.handles: dict = {}                 # see `replies.Replies`
         self.chosen: dict = {}                  # see `_was_checked`
         self.elements: set = set()              # keys of superglobal elements that were written here
         self.aliased: set = set()
@@ -1269,11 +1277,17 @@ class _Walker(Sinks):
                 return self.read(f"\0{name}\0{first}")
         if name in tables.SERVER_ARRAYS:
             if first is None:
-                return UNKNOWN if keys else array_of(self.source(node))
+                if not keys:
+                    return array_of(self.source(node))
+                held = self.env.data.get(self.text(keys[0])[1:]) if keys[0] is not None \
+                    and keys[0].type == "variable_name" else None
+                key = held[0].const if held else None       # a name of the environment, as a caller gave it
+                named = key is not None and not tables.REQUEST_KEY.fullmatch(key)
+                return Value(marks=frozenset({"setting"})) if named else UNKNOWN
             return self.source(node) if tables.REQUEST_KEY.fullmatch(first) else UNKNOWN
         if name in tables.ENV_ARRAYS:
             if first is None:
-                return UNKNOWN
+                return Value(marks=frozenset({"setting"})) if keys else UNKNOWN
             return self.source(node) if tables.REQUEST_KEY.fullmatch(first) else PLAIN_VALUE
         if name == "_FILES" and len(keys) > 1 and self._key(keys[1]) in tables.UPLOAD_SERVER_KEYS:
             return UNKNOWN
@@ -3200,7 +3214,10 @@ class _Walker(Sinks):
             return self.source(node, "php://input")
         if trusted and (name in tables.REPLY_FUNCTIONS
                         or name in tables.FETCHERS and tables.URL_START.match(lead(first) or "")):
-            return self.reply(node, f"{name}()")
+            if name == "curl_exec":
+                return self.reply(node, f"{name}()", self.own_handle(nodes))
+            return self.reply(node, f"{name}()", name in tables.FETCHERS and is_own(first)
+                              and not self.unchecked_somewhere())
         if name == "realpath" and trusted and all(
                 "base" in leaf.marks for leaf, _ in judge(first, Use.PATH_READ) if leaf.state == TAINTED):
             out = changed(first)        # not on the list, but the path stayed in its folder
@@ -3386,7 +3403,7 @@ class _Walker(Sinks):
     def environment(self, node: Node, name: str, values: list) -> Value:
         key = values[0].const if values else None
         if key is None:
-            out = UNKNOWN
+            out = Value(marks=frozenset({"setting"}))   # which one is not known, so it is not surely plain
         elif tables.REQUEST_KEY.fullmatch(key):
             out = self.source(node, f"{name}('{key}')")
         else:
@@ -3654,11 +3671,22 @@ class _Walker(Sinks):
                 return PLAIN_VALUE
         out = made(everything, target.kind != "builtin" or not cls)
         # a date or a number format that is made from request data gives back no such text
-        if "foreign" in holder.marks and not any(v.state == TAINTED and not is_number(v) for v in values):
+        # only what formats a number or a date: a text of the client's among the arguments may be printed as it is
+        if ("foreign" in holder.marks and method in _FORMATS
+                and not any(v.state == TAINTED and not is_number(v) for v in values) and not self._texts_set()):
             out = _soft(out)
         if method in tables.RECORD_METHODS and holder.state != TAINTED:
             out = _fetched(out)     # its state stays: only paths ask about its fields
+        elif method in _ROW_READERS and holder.state != TAINTED:
+            out = replace(out, marks=out.marks | {"setting"})       # the app's own database, for `replies.is_own`
         return replace(out, marks=out.marks | {"doctrine"}) if "doctrine" in holder.marks else out
+
+    def _texts_set(self) -> bool:
+        """Whether anything but written text is given to a formatter as its pattern, symbol or text."""
+        cache = self.project._flow
+        if "texts_set" not in cache:
+            cache["texts_set"] = any(_SETS_TEXT.search(f.tree.text) for f in self.project.files.values())
+        return cache["texts_set"]
 
     def on_object_creation_expression(self, node):
         what = next((c for c in _named(node) if c.type not in ("arguments", "attribute_list")), None)

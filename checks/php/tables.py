@@ -331,6 +331,7 @@ HTTP_REQUESTS = frozenset({"request", "requestasync", "send"})      # the URL is
 REPLY_NUMBERS = frozenset({"getstatuscode", "status", "successful", "ok", "failed"})
 REPLY_FUNCTIONS = frozenset({"curl_exec", "curl_multi_getcontent"})
 REPLY = "the reply "        # starts the label of what an outbound call answered
+OWN_REPLY = REPLY + "of a fixed or configured server "       # an address the app chose, see `replies.py`
 
 LOG_METHODS = frozenset({"emergency", "alert", "critical", "error", "warning", "notice", "info", "debug", "log"})
 LOG_RECEIVERS = re.compile(r"(?:^|>|\$)(?:log|logger)(?:\(\))?$", re.I)

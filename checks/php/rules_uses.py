@@ -12,7 +12,7 @@ from checks.php.flow import Hit
 from checks.php.parse import _preorder
 from checks.php.project import _CLASSES, _INCLUDES, Project
 from checks.php.sinks import lead
-from checks.php.tables import REPLY, SUPERGLOBALS, XML_FLAGS, Use
+from checks.php.tables import OWN_REPLY, REPLY, SUPERGLOBALS, XML_FLAGS, Use
 from checks.php.values import PLAIN, TAINTED, const_text, is_built, judge, safe_for
 from core.models import Finding
 
@@ -54,6 +54,12 @@ def reply_only(hit: Hit) -> bool:
     bad = [(leaf, soft) for leaf, soft in judge(hit.value, hit.use) if leaf.state == TAINTED]
     certain = [leaf for leaf, soft in bad if not soft] or [leaf for leaf, _ in bad]
     return bool(certain) and all((leaf.source or "").startswith(REPLY) for leaf in certain)
+
+
+def own_reply_only(hit: Hit) -> bool:
+    """Whether what certainly reaches the call is only what servers of the app's own choice replied."""
+    certain = [leaf for leaf, soft in judge(hit.value, hit.use) if leaf.state == TAINTED and not soft]
+    return bool(certain) and all((leaf.source or "").startswith(OWN_REPLY) for leaf in certain)
 
 
 def _based(value) -> bool:

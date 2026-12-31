@@ -9,8 +9,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
-from checks.php.tables import (ALL_USES, CODE_OPTIONS, OBJECT_MARKS, REPLY, SAFE_PROGRAMS, SHELL_CODE, SHELLS,
-                               SQL_TEXT, Use)
+from checks.php.tables import (ALL_USES, CODE_OPTIONS, OBJECT_MARKS, OWN_REPLY, REPLY, SAFE_PROGRAMS,
+                               SHELL_CODE, SHELLS, SQL_TEXT, Use)
 
 TAINTED, PLAIN, UNKNOWN_STATE = "tainted", "plain", "unknown"
 _RANK = {PLAIN: 0, UNKNOWN_STATE: 1, TAINTED: 2}
@@ -71,7 +71,10 @@ _NO_LINK = re.compile(r"php://input\b|\$_SERVER\['HTTP_(?!REFERER|HOST|COOKIE)")
 
 
 def reach(source: str | None) -> int:
-    """Who chooses what comes from a source: 0 any site that the user opens, 1 the client itself, 2 another server."""
+    """Who chooses what comes from a source: 0 any site that the user opens, 1 the client itself, 2 another server,
+    3 a server that the app chose."""
+    if (source or "").startswith(OWN_REPLY):
+        return 3
     return 2 if (source or "").startswith(REPLY) else 1 if _NO_LINK.match(source or "") else 0
 
 
@@ -236,6 +239,9 @@ def collapse(value: Value) -> Value:
     inputs = [leaf for leaf in leaves if leaf.state == TAINTED and "num" not in leaf.marks]
     if inputs and all("called" in leaf.marks for leaf in inputs):     # all of it came out of an unknown function
         marks |= {"called"}
+    held = [leaf for leaf in leaves if leaf.const is None and leaf.state != PLAIN]
+    if held and all(leaf.state == UNKNOWN_STATE and leaf.marks & {"record", "fetched", "setting"} for leaf in held):
+        marks |= {"setting"}        # all of it is still what the app holds itself, see `replies.is_own`
     built = not value.either or "built" in value.marks or any(c.parts and not c.either for c in value.parts)
     return Value(worst(rest), value.source, safe=safe, params=value.params, maybe=maybe,
                  marks=marks | {"folded"} | ({"built"} if built else set()), keys=value.keys, fields=value.fields,
