@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from core.fsutil import read_text_safe
-from languages.ruby.engine.ir import Expr, MethodIR, Stmt
+from languages.ruby.engine.ir import Expr, MethodIR, Stmt, kw_exprs, default_stmts
 from languages.ruby.engine.project import RubyProject
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -136,13 +136,13 @@ def request_param_names(method: MethodIR | None) -> list[str]:
         ex(e.receiver)
         for a in e.args:
             ex(a)
-        for a in e.kwargs.values():
+        for a in kw_exprs(e):
             ex(a)
         for a in e.parts:
             ex(a)
         ex(e.block_pass)
         if e.block is not None:
-            for s in e.block.body:
+            for s in default_stmts(e.block) + e.block.body:
                 st(s)
 
     def st(s: Stmt) -> None:
@@ -157,6 +157,6 @@ def request_param_names(method: MethodIR | None) -> list[str]:
         for x in s.ensure:
             st(x)
 
-    for s in method.body:
+    for s in default_stmts(method) + method.body:
         st(s)
     return out

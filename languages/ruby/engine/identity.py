@@ -28,7 +28,7 @@ from collections import deque
 
 from languages.ruby.engine.deny import (_assignments, _index, _LOOKUP_METHODS, _Run, expr_tree, stmt_exprs,
                                         walk_stmts)
-from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts, kw_exprs
 from languages.ruby.engine.outside import outside_methods, value_methods
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.session_user import certain, guarded_lookups, loose, session_lookup
@@ -553,7 +553,7 @@ class _Walker:
         elif k == "call":
             setter = "[]=" if t.name == "[]" else t.name + "="
             fake = Expr("call", t.line, receiver=t.receiver, name=setter, args=list(t.args), kwargs=dict(t.kwargs),
-                        safe_nav=t.safe_nav)
+                        safe_nav=t.safe_nav, dyn_keys=t.dyn_keys)
             self.call(fake, extra=[vk])
         else:
             self.use(vk, "a handle is assigned to an unrecognised target", line)
@@ -641,7 +641,7 @@ class _Walker:
             h = _handle_const(self.project, str(e.value))
             return frozenset(h) if h else EMPTY
         if k in ("array", "hash", "interp"):
-            for x in e.args + e.parts + list(e.kwargs.values()):
+            for x in e.args + e.parts + kw_exprs(e):
                 kk = self.ev(x)
                 if kk:
                     self.bad(f"a handle is put into a container ({_desc(kk)})", e.line)
@@ -678,7 +678,7 @@ class _Walker:
     def unknown(self, e: Expr) -> frozenset:
         """A node kind the walker does not know: it taints when a handle appears anywhere inside, and its slots count
         as written."""
-        for x in [e.receiver, e.block_pass] + e.args + e.parts + list(e.kwargs.values()):
+        for x in [e.receiver, e.block_pass] + e.args + e.parts + kw_exprs(e):
             self.use(self.ev(x), f"a handle inside an unrecognised node ({e.kind}/{e.value})", e.line)
         if e.block is not None:
             self.block(e.block, EMPTY)
@@ -729,12 +729,15 @@ class _Walker:
         for a in args_e:
             pos.append(self.ev(a))
             splat = splat or (a.kind == "other" and a.value in ("splat", "hash_splat"))
+        keyk: frozenset = EMPTY                             # a handle used as a hash key is handed over too
+        for k in e.dyn_keys:
+            keyk = keyk | self.ev(k)
         for n, v in e.kwargs.items():
             kw[n] = self.ev(v)
             splat = splat or n.startswith("<")
         pos += list(extra)
         bp = self.ev(e.block_pass) if e.block_pass is not None else EMPTY
-        argk: frozenset = bp
+        argk: frozenset = bp | keyk
         for x in pos + list(kw.values()):
             argk = argk | x
         if name == "yield" and recv is None:

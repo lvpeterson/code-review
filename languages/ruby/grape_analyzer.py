@@ -14,6 +14,7 @@ from core.registry import register
 from languages.ruby._base import RubyAnalyzerBase, apply_auth, block_param_names, cached_rails_routes
 from languages.ruby.engine.auth import AuthInfo
 from languages.ruby.engine.auth_rack import resolve_grape_safe
+from languages.ruby.engine.entry_builders import record_grape
 from languages.ruby.engine.grape_routes import grape_routes
 from languages.ruby.engine.project import RubyProject
 
@@ -86,6 +87,7 @@ def build(project: RubyProject, running: list[str]) -> list[Route]:
                   "mount": _norm(mount["path"]) if mount else None, "api_surface": True},
         )
         apply_auth(route, auth)
+        record_grape(project, route, gr)
         routes.append(route)
     return routes
 

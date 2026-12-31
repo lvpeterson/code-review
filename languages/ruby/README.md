@@ -7,9 +7,10 @@ An appsec review analyzer for Ruby web apps: Rails (4.x to 8.x), Sinatra
 such a target, and every finding carries OWASP Web Top 10 2025 and 2021 tags
 plus an API Security Top 10 2023 tag where it applies. It covers routes,
 effective authentication and authorization evidence, the CSRF rules, rules
-over settings and secrets, rate limit and exposure hints over the route
-list, dependency rules and a list of non-HTTP entry points. Taint
-(injection, SSRF, file paths) and code rules arrive in later plans.
+over settings and secrets, code rules, rate limit and exposure hints over the
+route list, dependency rules, a list of non-HTTP entry points, and the flow of
+request input into dangerous calls (see "Taint findings"). ERB views arrive in
+a later plan.
 
 The overriding rule is **never a false safe**: anything the engine cannot
 evaluate becomes `unknown` / `REVIEW` plus an analysis gap, never `protected`
@@ -693,6 +694,87 @@ Sinatra `configure :development` / `:test` blocks are not read; another environm
 | RB-RES-001 | -- | an index action returns a whole table (a date window needs a lower bound) |
 | RB-RES-004 | -- | one finding per class listing outbound calls with no timeout. Request-controlled sizes are not traced |
 
+## Taint findings
+
+Each route is run in the framework's order (callbacks or filters, then the action), and request input is followed across
+assignments, project methods and objects. Code no route reaches is read on its own. View templates are not read yet.
+
+| Id | Severity | Trigger |
+|---|---|---|
+| RB-INJ-001 | high | request data in SQL text |
+| RB-INJ-002 | high | request data in a system command |
+| RB-INJ-003 | high | request data evaluated as code, or naming the method or class to use |
+| RB-INJ-004 | high | request data rendered as a template (`render inline:`, `ERB.new`, a Sinatra template string) |
+| RB-INJ-005 | high | request data in an LDAP filter; REVIEW in `Net::LDAP::Filter.eq` / `ne` / `ge` / `le`, which do not escape it |
+| RB-XSS-001 | high | `html_safe` / `raw` on request data outside views, or request data in a Sinatra response body |
+| RB-XSS-002 | medium | request data as the target of `link_to` and its relatives |
+| RB-XSS-004 | medium | request data in script output (a JSONP callback name) |
+| RB-PATH-001 | high | request data in a file path |
+| RB-REDIR-001 | medium | request data chooses a redirect target |
+| RB-SSRF-001 | high | request data chooses the address of an outbound request |
+| RB-DESER-001 | high | request data deserialized into objects |
+| RB-LOG-003 | low, REVIEW | request data written to the log |
+| RB-CONSUME-001 | medium, REVIEW | the response of another service in SQL, a command, code, `Marshal` / YAML, a redirect or HTML |
+
+There is one finding per rule, file and line; it names up to three of the routes that reach it and counts the rest.
+
+A finding **without** REVIEW needs all of this; anything else is REVIEW:
+
+- the value is a parameter, the body, a header or an unsigned cookie, as the client sends it;
+- the dangerous call is one the engine knows, with the value in the dangerous position;
+- a route reaches it, and every callback or filter of the route was read (a missing Devise `authenticate_*!` or
+  `verify_authenticity_token` callback is the one exception);
+- every step between is read: no call that could not be resolved, no filter or rewrite;
+- nothing may have rejected the value: no condition or early exit that asks about it (presence tests aside), no call that
+  takes it and whose result is thrown away, no callback that may not run, no route constraint that may read it. The same
+  holds where the result is kept (`r = reject_bad(params[:q])`) and the call is the project's or unknown: it counts
+  unless the method is read in full and provably neither raises, redirects, halts nor changes the value (known
+  libraries, view helpers and a model's own query methods are not checks);
+- `params` is not written, or handed to code that might write it.
+
+Always REVIEW, never certain: signed and encrypted cookies, stored data, log lines, code no route reaches, code after
+an unconditional `return` / `raise`, under `if false` or a development or test check, after a guard that leaves outside development
+and test (`return head(404) unless Rails.env.development?`, also as a `before_action`, and after a call of a method
+that holds such a guard), or behind a callback that always
+ends the request; a link whose text starts with `/`, `http:` or `https:` (it cannot be a script URL, but `/` followed by
+input may become `//host`); a URL helper given options that may name a host (`posts_url(opts)`, `url_for(record.url)`);
+raw SQL through Sequel, pg, mysql2 or sqlite3; `head location:` and a `Location` header set by hand;
+`response_body=`, `PTY.spawn`, `CSV.foreach` / `open` / `read`, `get` / `post` of a class that includes HTTParty,
+`sum` / `average` / `minimum` / `maximum` of a column from input; a value read back from `session`, `Current` or an
+interactor's `context` where some code writes a request value to that name; a Grape param under a validator or type that
+is not read. A raise that is rescued leaves the value unchecked. Data sent to jobs, channels and mailers by something
+outside the project is only counted in a note. A method called on a relation or association whose model cannot be told
+is followed into the one to four models that define it (REVIEW), and named in a gap when there are more.
+
+**Stored data.** A record or relation looked up by a request value (`find`, `find_by`, `where(..).first`, an association
+of it) is not the request: it carries a weaker mark, and so does every attribute read from a record. It is reported
+(REVIEW, "stored data from a record") at SQL, a command, code, a template, a file path, an outbound address, a redirect
+to a column, raw HTML, a link target and deserialization; not for a redirect or link to the record itself, or a log line.
+Columns that `db/schema.rb` declares as numbers, booleans or dates, and `id` / `*_id` without a schema entry, carry no
+text. A record built or changed with request attributes keeps the request's own mark. Inside a model's method,
+`self[:col]`, `read_attribute`, `attributes["col"]` and `super` are the column, the same as its bare name. Responses of
+HTTP clients are reported as RB-CONSUME-001.
+
+**Records in loops.** What walks a model or a collection of records (`each`, `find_each`, `find_in_batches`,
+`in_batches`, `for`, `map`, `each_slice`, `group_by`, after `to_a` / `sort_by` / `page`, through `policy_scope`,
+`Rails.cache.fetch`, a helper that returns a relation, `[User.first, User.last]`) is given records of that model: they
+carry the stored mark, their text columns and computed methods are followed, and the limits above apply. A collection
+that request data was also put into is not treated as quiet records. `current_user`, `current_account` and so on are a
+record of the model of that name.
+
+**Kept addresses.** `session.delete(:return_to)` and `session[:return_to]` are reported where the project writes the
+referer, a parameter or the request URL there; keeping only `request.path` or `request.fullpath` is not.
+
+Not reported: integers (`to_i`, `Integer()`, `%d` in a format, numeric route constraints, typed Grape params), values
+checked against a fixed list (also a readable Grape `values:` or anchored `regexp:`), `url_from`, `only_path: true`,
+redirects and links to the project's route helpers (and to a project method proven to return only what route helpers
+give), to a record or association (also the record of `if x.save` / `if x.update(..)`), or, for a link, starting with a
+fixed path (`/a...`) or a fixed host followed by `/`,
+`render` of an object made on the spot (`Component.new`), names for `send` / `constantize` from literals, Arel nodes and
+symbols in SQL calls, a relation or record of a known model in a SQL call, `raw t(".key")` with a written key (also
+through a project `t` that only gives back a translation), `html_safe` inside a body that is not HTML, a `File.basename` in a fixed folder, and ActiveRecord
+hash or placeholder conditions.
+
 ## Analysis gaps
 
 Everything the engine could not evaluate is recorded as an analysis gap
@@ -714,7 +796,10 @@ the first Ruby result. The engine records gaps for, among others:
 - a controller that is not a project class (CSRF not verified);
 - a Grape API mounted in Rails when the grape analyzer does not run;
 - Gemfile statements that cannot be followed, a lockfile or rake file that
-  cannot be read, and an unreadable advisory table.
+  cannot be read, and an unreadable advisory table;
+- taint: a route or method whose analysis failed or ran out of time, callbacks and templates that are not followed,
+  request data written to `session`, `Current` or `context` in a way that is not followed, and an inline login check
+  looked for only in the first 120 statements of a very long method.
 
 ## Known limits
 
@@ -734,12 +819,13 @@ the first Ruby result. The engine records gaps for, among others:
   `module_function` / `protected` sym are handled conservatively; a gem
   concern that is not in the repository makes the route `unknown` when its name is auth-like, and is assumed not to
   authenticate otherwise (callback rule).
-- Heredocs that are nested or paired out of order are not tracked (matters for later taint rules).
+- A heredoc opened inside another heredoc's interpolation, whose body lies inside that outer heredoc, is not read by the
+  parser; its value is unknown, and its text counts as part of the outer heredoc.
 - Default values of optional and keyword parameters of methods, blocks and lambdas are kept (`MethodIR.defaults` and
   `Block.defaults`) and the callback rule checks them: a default counts as assigned to its parameter, its text is
   tested wherever the method body's text is, and a call, skip or authenticator that appears only in a default is seen
   by the callback walkers, so it can only move a route towards `unknown`, never to `protected` or `anonymous`. The
-  taint rules of a later plan will use the same fields.
+  taint rules use the same fields.
   A default that is neither a literal nor a pure read (anything but `page = 1`, `q = params[:q]`, `opts = {}`; a call
   such as `Time.now` is not one, because the class may be redefined) runs
   before the body: an action method or route block with one is `unknown` instead of `unprotected`, a guard behind it
@@ -796,18 +882,30 @@ the first Ruby result. The engine records gaps for, among others:
   route resolved from then on is `unknown` with the reason "identity analysis stopped at the solver limit" and an
   analysis gap. The memory limit is applied on Linux and Windows only: where the memory cannot be read (any other
   system, or an error), there is no memory limit.
+- Taint: nothing links a write to the database with a later read; job arguments are followed only from calls in the
+  project; a Sinatra response array (`[status, headers, body]`) is REVIEW; a Sinatra body that starts with a record lookup
+  or write on a constant (`Note.get(...)`) is not reported as HTML; a halt inside a method that a callback calls is not
+  seen.
+- Taint: a link that starts with `request.path` is not reported although a path may begin with `//`; a `has_many` name of
+  any model makes `x.name` count as a relation when `x` carries no request data; a method of a record found without
+  its model is matched by name only; `html_safe` assigned to a variable and then sent as plain text is still reported.
+- Taint: `x.name` (also `slug`, `title`, `key`, `value`, `type`, `label`) is followed into a model's reader as REVIEW
+  unless `x` is provably something else: an Arel node, `x.class`, a model class's columns or reflections, a `job`, an `event`
+  in a subscriber, an object of another known class. This is noisy where `x` is an unrelated object. In a controller a
+  call without a receiver does not reach a method of an unrelated class (a reopened `Object` / `Kernel`, a module and
+  `def_delegators` are reached).
+- Taint: `where("a = %s", x)` and `where(["a = %s", x])` are not reported, although a `%s` outside quotes is not safe there.
+- Taint: a `render` of a new object is quiet even if its class is a `String`; `to_model` overrides are not read.
 - The detector reads every `.rb` file in full, and some project lookups scan
   the whole tree: large monorepos cost time.
 
 ## What still needs a human
 
-- Taint: injection (SQL, command, deserialization, template), SSRF, open
-  redirect and file-path rules are not in this plan; they arrive in a later
-  plan (taint engine and sinks).
 - Configuration: what a proxy, the environment or the encrypted credentials
   set in production (TLS, allowed hosts, headers, secret values).
 - Dependencies: the bundled list is short; run `--sca`. Whether an affected
   gem's vulnerable feature is used is not traced.
+- Taint: every REVIEW flow, and views (not read yet).
 - Authorization quality: whether a policy or ability actually restricts the
   right users, and whether a lookup is scoped to the current user (the
   IDOR-001 candidate list is a starting point, not a verdict).

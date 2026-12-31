@@ -10,7 +10,7 @@ from languages.ruby.engine.deny import (_index, _is_deny_status, _is_store_read,
                                         _trusted_store_read, expr_tree, stmt_exprs, walk_stmts)
 from languages.ruby.engine.identity import LIMIT_REASON, engine
 from languages.ruby.engine.identity_sources import _irs
-from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts, kw_exprs
 from languages.ruby.engine.outside import (ANY_NAME, RUBY_CORE, class_code, eval_methods, in_page_cache, outside_methods,
                                            reaches_request, with_owner)
 from languages.ruby.engine.project import RubyProject
@@ -44,8 +44,9 @@ def _declared_names(project: RubyProject) -> frozenset:
     return hit
 
 
-def _declared_in(stmts: list[Stmt]) -> set[str]:
-    return {str(a.value).lstrip(":@") for st in walk_stmts(stmts) for e in stmt_exprs(st) for x in expr_tree(e)
+def _declared_in(stmts: list[Stmt], keys: bool = True) -> set[str]:
+    return {str(a.value).lstrip(":@") for st in walk_stmts(stmts, keys) for e in stmt_exprs(st, keys)
+            for x in expr_tree(e, keys)
             if x.kind == "call" and x.name in _DECLARERS for a in x.args if a.kind in ("sym", "str")}
 
 
@@ -64,8 +65,8 @@ def _no_args(e: Expr) -> bool:
 
 
 def _literal_args(e: Expr) -> bool:
-    vals = [x for a in e.args for x in (list(a.kwargs.values()) if a.kind == "hash" else [a])]
-    return all(a.kind in _LITERALS for a in vals + list(e.kwargs.values()))
+    vals = [x for a in e.args for x in (kw_exprs(a) if a.kind == "hash" else [a])]
+    return all(a.kind in _LITERALS for a in vals + kw_exprs(e))
 
 
 def _options(e: Expr) -> dict:
@@ -639,7 +640,7 @@ def _class_run(stmts: list[Stmt], nested: bool = True):
             return                          # a `def`, a lambda: runs later
         if e.kind == "call":
             yield e
-        for x in (e.receiver, *e.args, *e.parts, *e.kwargs.values(), e.block_pass):
+        for x in (e.receiver, *e.args, *e.parts, *kw_exprs(e), e.block_pass):
             yield from ex(x)
         if e.block is not None and not (_self_call(e) and (e.name in _DEFERRED or _CALLBACK_MACRO.match(e.name))):
             yield from st(e.block.body)
@@ -1138,7 +1139,7 @@ class Forms:
             name, args = _sent(e)
             where = f"{name} ({file}:{e.line})"
             if name not in _MIXINS and not name.endswith("?") and any(
-                    a.kind == "self" for a in [*args, *e.kwargs.values()]):
+                    a.kind == "self" for a in [*args, *kw_exprs(e)]):
                 return f"{where} is given the controller class and may set the user"
             if not _self_call(e):
                 continue
@@ -1230,7 +1231,7 @@ class Forms:
             for a in self.project.ancestors(self.cls):
                 info = self.project.classes.get(a)
                 for d in info.defs if info is not None else ():
-                    hit |= _declared_in(d.body + d.concern_included)
+                    hit |= _declared_in(d.body + d.concern_included, False)     # this makes a name known
         return hit
 
     def _unread_method(self, m: MethodIR, todo: list) -> str:

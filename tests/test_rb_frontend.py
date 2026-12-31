@@ -316,3 +316,56 @@ def test_keyword_shorthand_carries_its_binder():
     pat = m.body[0].then[0].cond.args[0]
     kws = [x for x in pat.args if x.value == "keyword_pattern"]
     assert [[c.kind for c in k.args] for k in kws] == [["sym", "lvar"], ["sym", "lvar"]]
+
+
+def test_parameter_defaults_are_kept():
+    m = parse_source("class C\n def a(x, y = params[:z], k: cookies[:c], **o)\n end\nend\n").classes[0].methods[0]
+    assert m.params == ["x", "y", "k:", "**o"]
+    assert m.defaults["y"].name == "[]" and m.defaults["k"].receiver.name == "cookies" and set(m.defaults) == {"y", "k"}
+
+
+def test_block_and_lambda_defaults_are_kept():
+    f = parse_source("foo { |a, b = params[:x]| a }\ng = ->(a = params[:x]) {}\n")
+    assert f.top[0].expr.block.defaults["b"].name == "[]"
+    assert f.top[1].expr.block.defaults["a"].name == "[]"
+
+
+def test_dynamic_hash_keys_are_kept():
+    e = parse_source("User.where(params[:c] => v, name: 1)\n").top[0].expr
+    assert [k.name for k in e.dyn_keys] == ["[]"] and "name" in e.kwargs and len(e.kwargs) == 2
+    h = parse_source('x = { a => 1, b() => 2, "s" => 3, :t => 4, u: 5, K => 6, A::B => 7, **o }\n').top[0].expr
+    assert [(k.kind, k.name) for k in h.dyn_keys] == [("call", "a"), ("call", "b")]
+
+
+def test_interpolated_string_key_is_dynamic():
+    e = parse_source('x = { "a#{y}" => 1, :"b#{y}" => 2 }\n').top[0].expr
+    assert [k.kind for k in e.dyn_keys] == ["interp", "interp"]
+
+
+def test_two_heredocs_on_one_line_pair_in_order():
+    e = parse_source("foo(<<~A, <<~B)\n  one\nA\n  two\nB\n").top[0].expr
+    assert [a.value.strip() for a in e.args] == ["one", "two"]
+
+
+def test_heredoc_nested_in_interpolation_pairs():
+    # the parser reads the inner body as code, so only the outer bodies exist: they keep their own starts
+    src = "foo(<<~A, <<~B)\n  outer #{bar(<<~C)\n    inner\n  C\n  } tail\nA\n  second\nB\n"
+    a, b = parse_source(src).top[0].expr.args
+    assert b.kind == "str" and b.value.strip() == "second"
+    assert a.kind == "interp" and a.parts[1].kind == "other"       # the interpolation's statements
+    call = a.parts[1].args[0]
+    assert call.name == "bar" and call.args[0].kind == "other" and call.args[0].value == "heredoc"
+
+
+def test_heredoc_whose_body_the_parser_cannot_read_is_not_an_empty_string():
+    src = "foo(<<~A)\n  #{bar(<<~C)}\n  inner\n  C\nA\n"
+    inner = parse_source(src).top[0].expr.args[0].parts
+    call = next(p for p in inner if p.kind == "call")
+    assert call.args[0].kind == "other" and call.args[0].value == "heredoc"
+
+
+def test_request_param_names_sees_defaults():
+    from languages.ruby.engine.rails_actions import request_param_names
+    m = parse_source("class C\n def show(id = params[:order_id])\n  [1].each { |n, k = params[:kind_id]| n }\n"
+                     "  find(params[:a] => params[:b_id])\n end\nend\n").classes[0].methods[0]
+    assert request_param_names(m) == ["order_id", "kind_id", "a", "b_id"]

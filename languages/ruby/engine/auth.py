@@ -41,7 +41,7 @@ from languages.ruby.engine.explain import why_unknown
 from languages.ruby.engine.identity import (Running, check_taint, block_summary, engine, exprs_summary, guard_defaults_summary,
                                             method_summary, slots_of, stmts_summary)
 from languages.ruby.engine.identity_sources import hook_taint, middleware_running, rails_middleware_names
-from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts, kw_exprs
 from languages.ruby.engine.outside import _sent, class_code, in_page_cache, other_hook, with_owner
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.proven import Forms, entry_gate, gate
@@ -244,7 +244,7 @@ def _parse(e: Expr, file: str) -> _Ev | None:
             names.append(s)
     # everything the callback rule must judge: positional arguments, option keys and values, block-pass and the
     # blocks themselves (wrapped in a call so their statements are read)
-    argexprs = (list(e.args) + [Expr("hash", e.line, kwargs=dict(e.kwargs))] + ([e.block_pass] if e.block_pass else [])
+    argexprs = (list(e.args) + [Expr("hash", e.line, kwargs=dict(e.kwargs), dyn_keys=e.dyn_keys)] + ([e.block_pass] if e.block_pass else [])
                 + [Expr("call", b.line, block=b) for b in blocks])
     optnames = _option_names(kw)
     cond = any(k in kw for k in ("if", "unless")) or any(k.startswith("<") for k in kw)
@@ -834,10 +834,17 @@ def _has_effect(s: Stmt) -> bool:
     return False
 
 
+MAX_INLINE = 120            # statements of a method in which an inline login check is looked for
+
+
 def _inline(project: RubyProject, cls: str | None, m: MethodIR) -> tuple[str, int, int] | None:
     """(file, line, index) of the statement after which every absent-user path has denied."""
     stmts = m.body
     for j in range(1, len(stmts) + 1):
+        if j > MAX_INLINE:      # each prefix is read whole: a very long body would take minutes
+            project.gap(m.file, m.line, f"an inline login check was looked for only in the first {MAX_INLINE} "
+                                        f"statements of {m.name}")
+            return None
         v, rs = classify_block(project, cls, stmts[:j], file=m.file)
         if v == DENIES:
             if is_weak(rs):
@@ -955,7 +962,7 @@ def _local_roots(stmts: list[Stmt], params: set[str]) -> set[str]:
 def _hands_over(e: Expr, roots: set[str]) -> bool:
     """A call the engine does not follow that may be given the request: an argument that is not constant data, a
     block or `&x`. Methods of the request itself (and of literals) may take values read from it."""
-    values = e.args + list(e.kwargs.values())
+    values = e.args + kw_exprs(e)
     symbol_pass = e.block_pass is None or e.block_pass.kind == "sym"
     if (symbol_pass and e.block is None and all(map(_constant_data, values))
             and not any(k.startswith("<expr:") for k in e.kwargs)):
@@ -1122,7 +1129,7 @@ def _route_context(route, project: RubyProject | None = None) -> tuple[list[str]
 
 # -- authorization ---------------------------------------------------------
 def _role_pred_in(cond: Expr | None) -> str | None:
-    for e in expr_tree(cond):
+    for e in expr_tree(cond, False):
         if e.kind != "call":
             continue
         if e.name in _ROLE_PREDS:
@@ -1134,14 +1141,14 @@ def _role_pred_in(cond: Expr | None) -> str | None:
 
 
 def _walk_expr_calls(e: Expr):
-    return [x for x in expr_tree(e) if x.kind == "call"]
+    return [x for x in expr_tree(e, False) if x.kind == "call"]
 
 
 def _body_authz(project: RubyProject, cls: str | None, stmts: list[Stmt], file: str) -> list[str]:
     out: list[str] = []
     for s in stmts:
         if s.kind in ("expr", "assign", "opassign"):
-            for e in expr_tree(s.expr):
+            for e in expr_tree(s.expr, False):
                 if e.kind == "call" and e.name in KNOWN_AUTHORIZERS and (e.receiver is None or e.receiver.kind == "self"):
                     out.append(f"authorizer {e.name} ({file}:{e.line})")
         elif s.kind == "if":

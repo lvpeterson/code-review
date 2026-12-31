@@ -12,6 +12,7 @@ from core.models import Route
 from core.registry import register
 from languages.ruby._base import RubyAnalyzerBase, apply_auth, cached_rails_routes, unique
 from languages.ruby.engine.auth import AuthInfo, class_events, replay, rails_auth_note, resolve_rails_safe
+from languages.ruby.engine.entry_builders import record_rails
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.rails_actions import ResolvedAction, request_param_names, resolve_action
 from languages.ruby.engine.rails_routes import RailsRoute
@@ -75,6 +76,7 @@ def _route(project: RubyProject, rr: RailsRoute) -> Route:
     if getattr(action, "framework", None) == "devise":
         route.meta["devise_stock"] = True
     apply_auth(route, auth)
+    record_rails(project, route, rr, action)
     return route
 
 

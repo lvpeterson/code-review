@@ -408,7 +408,7 @@ class _Walker:
         for a in c.args:
             entries.extend(self.constraint_entries(a, env, file))
         if c.kwargs:
-            hs = Expr("hash", c.line, kwargs=c.kwargs)
+            hs = Expr("hash", c.line, kwargs=c.kwargs, dyn_keys=c.dyn_keys)
             entries.extend(self.constraint_entries(hs, env, file))
         self.body(c, replace(scope, ctx=_push(scope.ctx, constraint=entries)), env, file)
 
