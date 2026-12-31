@@ -1014,7 +1014,7 @@ def _idor(p: _Project, handlers: list) -> list:
                 f"{worst.text}, which {did} the object, and no check that it belongs to the current user was "
                 "found on the way. Check that one user cannot reach another user's object.")
         if state in ("public", "unprotected"):
-            text += " The route needs no login."
+            text += " The scan found no login requirement on the route."
         if r.notes:
             text += " " + "; ".join(list(r.notes)[:3]) + "."
         out.append(java_finding("JAVA-AUTHZ-004", severity,
