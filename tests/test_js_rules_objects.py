@@ -1,6 +1,7 @@
 """JS-PROTO-001, JS-RES-004, JS-DESER-001 and JS-XXE-001 from the source text. Both frontends; the
 degraded one gives REVIEW only."""
 import json
+import time
 
 import pytest
 
@@ -473,3 +474,24 @@ def test_merges_that_write_in_other_ways(tmp_path, js_mode, write, expected):
             "    else {\n      " + write + "\n    }\n  }\n}\n")
     # a release of lodash that is free of it: only the merge itself is left
     _expect(_handler(tmp_path, "merge(store, req.body);", head, _NEW), "JS-PROTO-001", expected, js_mode)
+
+
+# -- judging time grows with the size of a file, not with its square -------------------
+
+def test_judging_one_large_file_is_quick(tmp_path):
+    head = _EXPRESS + "const { XMLParser } = require('fast-xml-parser');\nconst shared = new XMLParser();\n"
+    one = ("app.post('/r%d', (req, res) => {\n  store[req.body.a][req.body.b] = req.body.v;\n"
+           "  _.merge(store, req.body);\n  new RegExp(req.query.q);\n  /^(a+)+$/.test(req.body.v);\n"
+           "  yaml.load(req.body.y);\n  shared.parse(req.body.x);\n});\n")
+    code = head + "".join(one % i for i in range(300))
+    for rel, text in {**_LODASH_OLD, "server.js": code}.items():
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    model = project.get_model(tmp_path)
+    routes, _ = routes_express.discover(model)
+    solver = rules_objects._Solver(model, routes)
+    solver.solve()
+    started = time.process_time()
+    found = rules_objects.findings_of(model, routes, solver)
+    spent = time.process_time() - started
+    assert len(found) == 1500
+    assert spent < 6, f"{spent:.1f}s of processor time"

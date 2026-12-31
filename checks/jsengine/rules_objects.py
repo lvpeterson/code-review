@@ -1233,30 +1233,63 @@ class _Solver(taint.Solver):
 
 # -- reading what is around a sink ------------------------------------------------------
 
+class _Index(NamedTuple):
+    """What judging looks up in one file, read from it once: judging takes one look for each flow."""
+    around: dict  # line -> the functions that hold it, the innermost first
+    top: list
+    calls: dict  # line -> [call]
+    excluded: set  # lines where fixed text that no dangerous name holds is put around a value
+    escapes: set  # lines where an escape for patterns is written out
+    cuts: set  # lines where a text is cut to a constant length
+
+
+def _index(model, rel: str) -> _Index:
+    cache = model.cache.setdefault("js_object_index", {})
+    if rel not in cache:
+        f = model.ir[rel]
+        out = cache[rel] = _Index({}, [fn for fn in f.functions if fn.id == f.top], {}, set(), set(), set())
+        inner = [fn for fn in f.functions if fn.id != f.top]
+        for fn in sorted(inner, key=lambda fn: (fn.end_line or fn.line) - fn.line):
+            for line in range(fn.line, (fn.end_line or fn.line) + 1):
+                out.around.setdefault(line, []).append(fn)
+        for fn in f.functions:
+            for d in _walk(fn.body):
+                if _excluded(d):
+                    out.excluded.add(d.get("line"))
+            for c in iter_calls(fn):
+                out.calls.setdefault(c.get("line"), []).append(c)
+                if _escapes(model, rel, c):
+                    out.escapes.add(c.get("line"))
+    return cache[rel]
+
+
+def _escapes(model, rel: str, c: dict) -> bool:
+    """An escape written out: `s.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')`."""
+    args = c.get("args") or []
+    if (c.get("callee") or {}).get("prop") not in ("replace", "replaceAll") or len(args) != 2 \
+            or args[1].get("v") != "\\$&":
+        return False
+    pattern = _pattern_of(model, rel, args[0]) or ""
+    return pattern.startswith("/[") and "g" in pattern.rsplit("/", 1)[-1] and all(x in pattern for x in "*+?()|")
+
+
 def _around(model, rel: str, line: int) -> list:
     """The functions that hold the line, the innermost first; the module body only when no other does."""
-    f = model.ir[rel]
-    found = [fn for fn in f.functions if fn.id != f.top and fn.line <= line <= (fn.end_line or fn.line)]
-    found.sort(key=lambda fn: (fn.end_line or fn.line) - fn.line)
-    return found or [fn for fn in f.functions if fn.id == f.top]
+    index = _index(model, rel)
+    return index.around.get(line) or index.top
 
 
 def _calls_named(model, flow) -> list:
-    f = model.ir[flow.file]
     name = flow.sink.symbol.rsplit("#", 1)[-1].rsplit(".", 1)[-1]
-    on_line = [c for fn in f.functions for c in iter_calls(fn) if c.get("line") == flow.line]
+    on_line = _index(model, flow.file).calls.get(flow.line, [])
     named = [c for c in on_line if name in ((c.get("callee") or {}).get("prop"), (c.get("callee") or {}).get("id"))]
     return named or [c for c in on_line if c.get("args")]
 
 
 def _composed_on_the_way(model, flow) -> bool:
     """Was fixed text that no dangerous name holds put around the value before it got to the write?"""
-    for file, line, _ in flow.steps:
-        if file in model.ir and (file, line) != (flow.file, flow.line):
-            for fn in model.ir[file].functions:
-                if any(d.get("line") == line and _excluded(d) for d in _walk(fn.body)):
-                    return True
-    return False
+    return any(file in model.ir and (file, line) != (flow.file, flow.line) and line in _index(model, file).excluded
+               for file, line, _ in flow.steps)
 
 
 def _judge_key(model, solver, flow) -> Optional[list]:
@@ -1318,19 +1351,9 @@ def _judge_merge(model, solver, flow) -> Optional[tuple]:
 
 
 def _judge_regex(model, flow) -> Optional[list]:
-    """An escape written out: `s.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')`."""
-    for file, line, _ in flow.steps:
-        if file not in model.ir:
-            continue
-        for fn in model.ir[file].functions:
-            for c in iter_calls(fn):
-                args = c.get("args") or []
-                if c.get("line") != line or (c.get("callee") or {}).get("prop") not in ("replace", "replaceAll") \
-                        or len(args) != 2 or args[1].get("v") != "\\$&":
-                    continue
-                pattern = _pattern_of(model, file, args[0]) or ""
-                if pattern.startswith("/[") and "g" in pattern.rsplit("/", 1)[-1] and all(x in pattern for x in "*+?()|"):
-                    return None
+    """None when an escape is written out on the way."""
+    if any(file in model.ir and line in _index(model, file).escapes for file, line, _ in flow.steps):
+        return None
     return []
 
 
@@ -1406,13 +1429,18 @@ def _judge_entities(model, flow) -> Optional[list]:
         if not any(_expands(_options(model, flow.file, p, 0)[0]) for p in parsers):
             return None
         return ["how far entities expand depends on the installed release and its limits"]
-    for rel, f in model.ir.items():
-        for fn in f.functions:
-            for c in iter_calls(fn):
-                if c.get("k") == "new" and render(c.get("callee")).endswith("XMLParser") \
-                        and _expands(_options(model, rel, c, 0)[0]):
-                    return ["a parser with entity processing is made in this code; whether it is this one is not traced"]
+    if _expanding_parser(model):
+        return ["a parser with entity processing is made in this code; whether it is this one is not traced"]
     return None
+
+
+def _expanding_parser(model) -> bool:
+    if "js_expanding_parser" not in model.cache:
+        model.cache["js_expanding_parser"] = any(
+            c.get("k") == "new" and render(c.get("callee")).endswith("XMLParser")
+            and _expands(_options(model, rel, c, 0)[0])
+            for rel, f in model.ir.items() for fn in f.functions for c in iter_calls(fn))
+    return model.cache["js_expanding_parser"]
 
 
 # -- the findings ------------------------------------------------------------------
