@@ -140,9 +140,13 @@ def _drop_repeated_php(results: list[ScanResult]) -> None:
     noted = {n for r in code for n in r.notes}
     seen = {(f.check_id, f.file, f.line) for r in code
             for f in r.findings if f.check_id.startswith("SECRET-")}
+    tls = {(f.file, f.line): f.confidence for r in code for f in r.findings if f.check_id == "PHP-012"}
     for r in results:
         if (r.language, r.framework) == ("crypto", "php"):
-            r.findings = [f for f in r.findings if (f.check_id, f.file, f.line) not in seen]
+            r.findings = [f for f in r.findings if (f.check_id, f.file, f.line) not in seen
+                          # a certain one is not given up for one that is for review
+                          and not (f.check_id == "PHP-012" and (f.file, f.line) in tls
+                                   and (tls[f.file, f.line] is None or f.confidence is not None))]
             r.notes = [n for n in r.notes if n not in noted]
 
 
