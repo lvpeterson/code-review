@@ -45,6 +45,14 @@ python main.py <target_path> --allow-degraded   # continue without the Roslyn (.
 python main.py <target_path> --sca              # + known-vulnerable dependencies via osv-scanner (on PATH)
 ```
 
+The HTML report hides the secrets it can tell (a long value keeps its first four characters), in code, texts and the
+downloaded SARIF; the file, line and name stay, and findings never change.
+Not every secret can be told: one in a route path or a message topic (the other outputs show it too), a plain word where no name, call
+or rule marks it (`client.auth("...")`, a password handed to a project's own method, a key compared with a header that was
+read into a variable with another name), a header key compared through a helper (`Objects.equals(...)`,
+`hmac.compare_digest(...)`) or looked up by a constant (`getHeader(Constants.API_KEY)`), and a password in a C# dictionary whose key is a constant (`{ Keys.Password, "..." }`) or in Java's `Map.of("password", "...")`
+can stay readable. Treat reports as sensitive.
+
 C# / .NET targets (ASP.NET Core and .NET Framework) need the Roslyn helper in `tools/roslyn-ir`. It
 is built automatically on first use if the .NET 8 SDK is installed (Windows:
 `winget install Microsoft.DotNet.SDK.8`; Linux: `apt install dotnet-sdk-8.0`,
