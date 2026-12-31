@@ -12,7 +12,7 @@ from checks.jsengine.findings import js_finding
 from checks.jsengine.ir import _walk, iter_calls
 from checks.jsengine.taint_tables_records import OWNERSHIP_RULE, READS
 from checks.jsengine.rules_records_checks import (_passes, _ensures, _exempt, _waited, _user_side, _same_record,
-                                                  _traced, _SENDS)
+                                                  _traced, _anchors, _SENDS)
 from checks.jsengine.rules_records_common import (_GUARD_WORDS, _PERMISSION_CALL, _ID_KEY, _LISTED, _ROLE_FIELD,
                                                   _method, _links, _OWNER_FIELD, Code, Where, Access, _chain_of,
                                                   _access, _is_record, Schemas, _state, _name, Entry, _root_of)
@@ -252,7 +252,7 @@ def _decides(way: Way, fn, s, matches: bool) -> bool:
                                  for c, at in way.where.callers.get(fn.id, ()))
 
 
-def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way) -> Ties:
+def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way, anchors: set) -> Ties:
     tied, role, unread, hidden, user_seen, unclear = [], None, None, None, False, None
     # a login check reads the user too; only what the handler runs counts as looking at them
     own = {fn.id for fn in code.reach([where.handler])}
@@ -291,7 +291,7 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way) -> Ties:
                     if side == "role":
                         role = role or f"a check of the user at line {s.get('line')}"
                     elif kind in ("name", "member", "call", "unary"):
-                        verdict = _same_record(code, where, of, other, keys, side)
+                        verdict = _same_record(code, where, of, other, keys, side, anchors)
                         if verdict == "tie":
                             found.append(same)
                             ties[id(node)] = _comparisons(node)[0][2]
@@ -488,7 +488,7 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping, via=No
             op = later[0]
         write = later[1] if later else call if op != "read" else None  # None: it is only read
         way = Way(where, entry, fn, write, _names_of(fn, call))
-        ties = _ties(code, where, entry, {read for _, read in reads}, way)
+        ties = _ties(code, where, entry, {read for _, read in reads}, way, _anchors(code, where, access))
         if ties.tied:
             continue
         route = entry.route
@@ -498,7 +498,7 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping, via=No
         if role:
             notes.append(f"An admin or role check appears on the route ({role}); if it lets through only people "
                          "who may use every record, this is as intended")
-            group = ("role", route.file)
+            group = ("role",)
         if ties.unclear and not role:
             notes.append(f"A comparison with the user at line {ties.unclear} may be meant as the check, but it was "
                          "not shown to keep this record to its owner")

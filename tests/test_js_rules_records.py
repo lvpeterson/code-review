@@ -1198,3 +1198,33 @@ def test_a_fastify_response_schema(tmp_path, js_mode, response, expected):
             "const User = mongoose.model('User', new mongoose.Schema({ name: String, password: String }));\n"
             f"fastify.get('/users/:id', {schema}async (request) => User.findById(request.params.id));\n")
     _expect(_scan(tmp_path, {"server.js": code}, routes_fastify.discover), "JS-AUTHZ-006", expected, js_mode)
+
+
+_MEMBERS = ("const Project = mongoose.model('Project', new mongoose.Schema({ members: [String] }));\n"
+            "const Task = mongoose.model('Task', new mongoose.Schema({ project: String }));\n"
+            "async function member(req, res, next) {\n"
+            "  const project = await Project.findById(req.params.pid);\n"
+            "  if (!project.members.some((m) => m.equals(req.user._id))) return res.sendStatus(403);\n"
+            "  req.project = project;\n  next();\n}\n")
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("await Project.findByIdAndDelete(req.params.pid);", None),
+    ("await Task.deleteOne({ _id: req.params.id, project: req.project._id });", None),
+    # the membership says nothing about a task that is not of that project
+    ("await Task.deleteOne({ _id: req.params.id });", "review"),
+])
+def test_membership_checked_for_the_project_a_task_is_in(tmp_path, js_mode, body, expected):
+    code = _MEMBERS + _route(body + "\nres.end();", guard="login, member, ", path="/p/:pid/t/:id")
+    _expect(_express(tmp_path, code), "JS-AUTHZ-004", expected, js_mode)
+
+
+def test_role_checks_are_one_review_for_the_app(tmp_path, js_mode):
+    code = ("const r = require('./more');\napp.use(r);\n"
+            "function admin(req, res, next) { if (req.user.role !== 'admin') return res.sendStatus(403); next(); }\n"
+            + _route("await Order.findByIdAndDelete(req.params.id);", guard="login, admin, "))
+    more = ("const router = require('express').Router();\nconst { Order, login, admin } = require('./models');\n"
+            "router.delete('/more/:id', login, checkRole('admin'), async (req, res) => {\n"
+            "  await Order.findByIdAndDelete(req.params.id);\n});\nmodule.exports = router;\n")
+    found = [f for f in _express(tmp_path, code, {"more.js": more}) if f.check_id == "JS-AUTHZ-004"]
+    assert len(found) == 1 and found[0].severity == "low", [f.description for f in found]

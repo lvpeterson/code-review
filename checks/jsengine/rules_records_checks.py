@@ -135,7 +135,37 @@ def _traced(code: Code, where: Where, fn, e, keys: set, depth=0, seen=None) -> b
     return False
 
 
-def _same_record(code: Code, where: Where, fn, other, keys: set, side: str) -> str:
+def _walked(code: Code, where: Where, fn, e) -> tuple:
+    """(function, list) that a callback's own name is an element of: `members.some((m) => ..)`."""
+    found = (e or {}).get("k") == "name" and code.lookup(fn, e.get("id"))
+    if not found or found[0] != "param" or found[2][1] or where.arguments(found[1], found[2][0]):
+        return fn, e
+    for outer in code.chain(found[1])[1:2]:
+        for call in iter_calls(outer):
+            if any(a.get("k") == "func" and a.get("ref") == found[1].id for a in call.get("args") or []):
+                return outer, (call.get("callee") or {}).get("obj") or e
+    return fn, e
+
+
+def _anchors(code: Code, where: Where, access) -> set:
+    """The records whose fields are in the filter of what is used: a check of one of them is a check of the
+    record it leads to."""
+    out = set()
+    for _, value, f in () if access.alternative else access.keys:
+        value = _plain(value) or {}
+        if where.client_read(f, value) is None:
+            if value.get("k") == "member":
+                out.add(render(value.get("obj") or {}))
+            elif value.get("k") == "name":
+                out.add(value.get("id"))
+    for g in where.fns:
+        for d in _walk(g.body):
+            if d.get("k") in ("assign", "assignx") and render(d.get("target") or {}) in out:
+                out.add(render(d.get("value") or {}))
+    return out
+
+
+def _same_record(code: Code, where: Where, fn, other, keys: set, side: str, anchors=frozenset()) -> str:
     """What comparing the user with `other` says about the record: "tie", "unclear" or "no"."""
     if side == "other":
         return "no"
@@ -147,7 +177,10 @@ def _same_record(code: Code, where: Where, fn, other, keys: set, side: str) -> s
     if root in (None, "undefined", "process", "config") or not code.lookup(fn, root) \
             and root not in ("req", "request", "ctx", "res"):
         return "no"  # a constant, `Date`, a name that is not found
-    if not _traced(code, where, fn, other, keys):
+    fn, other = _walked(code, where, fn, other)
+    other = _plain(other) or {}
+    holder = render(other.get("obj") or {}) if other.get("k") == "member" else ""
+    if holder not in anchors and not _traced(code, where, fn, other, keys):
         return "unclear"
     field = _field(code, fn, other)
     if field is None:
