@@ -851,6 +851,8 @@ def _guarded(model, body, handed: set[str], held: set[str], reads: set[int]) -> 
 def _guarded_path(model, body, tokens: set[str], reads: set[int], depth: int = 0) -> bool:
     """`_guarded` here or in a caller that hands the request down."""
     handed, held = _origins(body, tokens)
+    if depth:
+        handed |= tokens            # what the caller passes down is itself where the token comes from
     if _guarded(model, body, handed, held, reads):
         return True
     at = [i for i, p in enumerate(body.m.params) if p.name in handed | tokens]
