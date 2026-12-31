@@ -379,3 +379,164 @@ def test_registered_and_mapped(tmp_path):
     assert any(name == "rules_errors" for name, _check, _missing in ea.RULE_MODULES)
     for rule in [f"JAVA-LOG-00{n}" for n in range(1, 5)] + [f"JAVA-ERR-00{n}" for n in range(1, 5)]:
         assert rule in RULES
+
+
+# ------------------------------------------------------------- review round 1
+
+def cls(name, body, head="", imports=""):
+    return f"package app;\n{IMPORTS}\n{imports}\n{head}\npublic class {name} {{\n{LOG}{body}\n}}\n".replace(
+        "getLogger(A.class)", f"getLogger({name}.class)")
+
+
+def prehandle(body):
+    return cls("I", "public boolean preHandle(HttpServletRequest request, HttpServletResponse response, "
+                    f"Object h) {{ {body} }}", "",
+               "").replace("public class I {", "public class I implements "
+                           "org.springframework.web.servlet.HandlerInterceptor {")
+
+
+@pytest.mark.parametrize("body", [
+    'try { request.setAttribute("l", parseLocale(request.getParameter("lang"))); } '
+    'catch (IllegalArgumentException e) { return true; } return true;',
+    'try { request.setAttribute("sid", request.getSession(false).getId()); } '
+    'catch (Exception e) { return true; } return true;',
+])
+def test_an_interceptor_that_never_refuses_is_no_access_check(tmp_path, body):
+    assert not run(tmp_path, {"I.java": prehandle(body)}, "JAVA-ERR-003")
+
+
+@pytest.mark.parametrize("body", [
+    'try { verifyToken(request); } catch (Exception e) { return true; } return true;',
+    'try { if (stale(request)) return false; } catch (Exception e) { return true; } return true;',
+])
+def test_an_interceptor_short_of_proof_is_review(tmp_path, body):
+    assert one(tmp_path, {"I.java": prehandle(body)}, "JAVA-ERR-003").confidence == "REVIEW"
+
+
+@pytest.mark.parametrize("method", ["checkToken", "checkTokenExpiration"])
+def test_a_name_alone_is_never_certain(tmp_path, method):
+    src = (f"package app; public class JwtUtil {{ public boolean {method}(String t) "
+           "{ try { return parseClaims(t); } catch (ExpiredJwtException e) { return true; } } }")
+    assert one(tmp_path, {"JwtUtil.java": src}, "JAVA-ERR-003").confidence == "REVIEW"
+
+
+@pytest.mark.parametrize("head", ['@org.springframework.stereotype.Component("docGuard")',
+                                  "@org.springframework.stereotype.Service"])
+def test_a_bean_used_in_preauthorize_is_a_guard_whatever_its_name(tmp_path, head):
+    bean = "docGuard" if "Component" in head else "documentGuard"
+    files = {"DocumentGuard.java": f"package app; {head} public class DocumentGuard {{ "
+             "public boolean canEdit(Long id) { try { return repo.checkOwner(id); } "
+             "catch (Exception e) { return true; } } }",
+             "A.java": java(f'@org.springframework.security.access.prepost.PreAuthorize("@{bean}.canEdit(#id)") '
+                            '@PostMapping("/d/{id}") public void d(@PathVariable Long id) {}')}
+    assert one(tmp_path, files, "JAVA-ERR-003").confidence is None
+
+
+@pytest.mark.parametrize("catch", ["chain.doFilter(req, res); return;", "return;"])
+def test_filter_catch_that_returns(tmp_path, catch):
+    src = FILTER.replace("BODY", 'if (req.getHeader("k") == null) { res.sendError(401); return; }\n'
+                                 f" try {{ verify(req); }} catch (Exception e) {{ {catch} }}\n"
+                                 " chain.doFilter(req, res);")
+    found = run(tmp_path, {"F.java": src}, "JAVA-ERR-003")
+    assert [f.confidence for f in found] == (["REVIEW"] if "doFilter" in catch else [])
+
+
+def test_webflux_filter_passing_from_the_catch_is_review(tmp_path):
+    src = ("package app; public class F implements org.springframework.web.server.WebFilter { "
+           "public Object filter(Object ex, org.springframework.web.server.WebFilterChain chain) { "
+           "if (none(ex)) { throw new SecurityException(); } "
+           "try { verifyToken(ex); } catch (Exception e) { return chain.filter(ex); } return chain.filter(ex); } }")
+    assert one(tmp_path, {"F.java": src}, "JAVA-ERR-003").confidence == "REVIEW"
+
+
+def test_a_filter_with_no_other_refusal_is_review(tmp_path):
+    src = FILTER.replace("BODY", 'try { verifier.verifySignature(req.getHeader("X-Sig")); }\n'
+                                 ' catch (Exception e) { logger.warn("bad", e); }\n chain.doFilter(req, res);')
+    assert one(tmp_path, {"F.java": src}, "JAVA-ERR-003").confidence == "REVIEW"
+    plain = src.replace("verifier.verifySignature", "metrics.record")
+    assert not run(tmp_path / "b", {"F.java": plain}, "JAVA-ERR-003")
+
+
+def test_an_anonymous_token_from_a_catch_is_review(tmp_path):
+    src = ("package app; public class P implements org.springframework.security.authentication."
+           "AuthenticationProvider { public Object authenticate(Object a) { try { return verify(a); } "
+           'catch (Exception e) { return new AnonymousAuthenticationToken("k", "anon", roles()); } } }')
+    assert one(tmp_path, {"P.java": src}, "JAVA-ERR-003").confidence == "REVIEW"
+
+
+@pytest.mark.parametrize("finally_", [
+    "try { if (in != null) in.close(); } catch (Exception e) {}",
+    "try { if (in != null) { in.close(); } if (out != null) out.close(); } catch (Exception e) {}",
+])
+def test_guarded_close_is_skipped(tmp_path, finally_):
+    body = f'@GetMapping("/a") public void a() {{ try {{ work(); }} finally {{ {finally_} }} }}'
+    assert not run(tmp_path, {"A.java": java(body)}, "JAVA-ERR-001")
+
+
+@pytest.mark.parametrize("body", [
+    'void f() { log.warn("missing field {}", Fields.PASSWORD); }',
+    'void f() { String pwd = System.getProperty("user.dir"); log.info("dir {}", pwd); }',
+    'void f(String user) { String password = "********"; log.info("{} {}", user, password); }',
+])
+def test_labels_directories_and_masks_are_not_secrets(tmp_path, body):
+    files = {"A.java": java(body), "Fields.java":
+             'package app; public class Fields { public static final String PASSWORD = "password"; }'}
+    assert not run(tmp_path, files, "JAVA-LOG-002")
+
+
+def test_a_password_from_a_system_property_is_still_reported(tmp_path):
+    body = 'void f() { String password = System.getProperty("db.password"); log.info("{}", password); }'
+    assert run(tmp_path, {"A.java": java(body)}, "JAVA-LOG-002")
+
+
+def caught(body):
+    return ('@GetMapping("/a") public ResponseEntity<?> a() { try { work(); return ResponseEntity.ok("y"); } '
+            f"catch (Exception e) {{ {body} }} }}")
+
+
+@pytest.mark.parametrize("body", [
+    'Map<String,String> m = new java.util.HashMap<>(); m.put("error", e.getMessage()); '
+    "return ResponseEntity.status(500).body(m);",
+    'ErrorDto d = new ErrorDto(); d.setMessage(e.getMessage()); return ResponseEntity.status(500).body(d);',
+    "ProblemDetail p = ProblemDetail.forStatus(500); p.setDetail(e.getMessage()); "
+    "return ResponseEntity.of(p).body(p);",
+])
+def test_details_stored_in_an_object_that_is_sent(tmp_path, body):
+    assert one(tmp_path, {"A.java": java(caught(body))}, "JAVA-ERR-002")
+
+
+def test_returned_problem_detail(tmp_path):
+    body = ("@ExceptionHandler(Exception.class) public ProblemDetail h(Exception e) { "
+            "ProblemDetail p = ProblemDetail.forStatus(500); p.setDetail(e.getMessage()); return p; }")
+    assert one(tmp_path, {"A.java": java(body)}, "JAVA-ERR-002").confidence is None
+
+
+@pytest.mark.parametrize("body", [
+    'boolean retry = e.getMessage().contains("deadlock"); '
+    'return ResponseEntity.status(500).body(Map.of("retryable", retry));',
+    'return ResponseEntity.status(e.getMessage().contains("timeout") ? 503 : 500)'
+    '.header("Retry", String.valueOf(e.getMessage().startsWith("x"))).body("Database error");',
+    'Map<String,Object> m = new java.util.HashMap<>(); m.put("n", e.getMessage().length()); '
+    "return ResponseEntity.status(500).body(m);",
+])
+def test_a_test_of_the_message_is_not_the_message(tmp_path, body):
+    assert not run(tmp_path, {"A.java": java(caught(body))}, "JAVA-ERR-002")
+
+
+ADVICE = ('@ExceptionHandler(Exception.class) public ResponseEntity<String> h(Exception e) '
+          '{ return ResponseEntity.status(500).body(e.getMessage()); }')
+
+
+@pytest.mark.parametrize("src", [
+    java(ADVICE, head='@org.springframework.context.annotation.Profile("dev") @RestControllerAdvice'),
+    java('@ExceptionHandler(Exception.class) public ResponseEntity<String> h(Exception e) { '
+         'if (env.acceptsProfiles(Profiles.of("dev"))) { return ResponseEntity.status(500).body(e.getMessage()); } '
+         'return ResponseEntity.status(500).body("Internal error"); }'),
+])
+def test_details_sent_only_outside_production_are_review(tmp_path, src):
+    assert one(tmp_path, {"A.java": src}, "JAVA-ERR-002").confidence == "REVIEW"
+
+
+def test_a_not_dev_profile_is_still_production(tmp_path):
+    src = java(ADVICE, head='@org.springframework.context.annotation.Profile("!dev") @RestControllerAdvice')
+    assert one(tmp_path, {"A.java": src}, "JAVA-ERR-002").confidence is None

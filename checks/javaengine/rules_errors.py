@@ -11,6 +11,7 @@ import posixpath
 import re
 
 from checks.javaengine import sites
+from checks.javaengine.config import _profile_matches
 from checks.javaengine.findings import java_finding
 from checks.javaengine.ir import iter_types
 from core.fsutil import read_text_safe
@@ -259,6 +260,19 @@ _USERISH = re.compile(r"(?i)user|account|credential|login|principal|auth|member|
 _HIDERS = re.compile(r"(?i)encode|encrypt|hash|mask|digest|redact|obfuscat|anonym")
 _AUTH_HEADERS = {"authorization", "proxy-authorization"}
 _STRING_OR_UNKNOWN = (None, "String", "java.lang.String", "char[]")
+_SECRET_KEY = re.compile(r"(?i)passw|pwd[._-]|[._-]pwd|secret|token|key|credential|auth")
+_MASK = re.compile(r"[*xX#.\-]{3,}")
+
+
+def _no_secret_value(init) -> bool:
+    """The initialiser proves the value is a mask or an ordinary system property such as user.dir."""
+    if _kind(init) == "lit":
+        return isinstance(init.get("v"), str) and bool(_MASK.fullmatch(init["v"]))
+    if _kind(init) == "call" and init["name"] in ("getProperty", "getenv") and _ident(init.get("obj")) == "System":
+        args = init.get("args") or []
+        key = sites.literal(args[0]) if args else None
+        return isinstance(key, str) and not _SECRET_KEY.search(key)
+    return False
 
 
 def _norm(name: str) -> str:
@@ -306,7 +320,7 @@ class _Secrets:
         if k == "name":
             if name in self.locals:
                 init = self.locals[name].get("init")
-                if _kind(init) == "call" and _HIDERS.search(init["name"]):
+                if _kind(init) == "call" and _HIDERS.search(init["name"]) or _no_secret_value(init):
                     return None
                 if _kind(init) == "lit" and init.get("v") is None:
                     init = None
@@ -321,6 +335,9 @@ class _Secrets:
                     return got
         if name in self.constants or (name.isupper() and name.endswith(("_KEY", "_HEADER", "_NAME", "_PARAM"))):
             return None
+        if name not in self.locals and name not in self.params \
+                and self.ctx.model.index.string_values(leaf, body.f, body.t, body.m) is not None:
+            return None         # a constant such as Fields.PASSWORD: a field name, not someone's password
         ty = body.type_of(leaf)
         if _norm(name) in _SECRETS or name == "token":
             if ty not in _STRING_OR_UNKNOWN:
@@ -618,6 +635,22 @@ def _stack_trace_only(c) -> bool:
                and not s["e"].get("args") for s in c["body"])
 
 
+def _only_closes(stmts: list) -> bool:
+    """The statements only close things, `if (x != null)` around them included."""
+    todo, found = list(stmts), False
+    while todo:
+        s = todo.pop()
+        if s.get("k") == "if":
+            todo += (s.get("then") or []) + (s.get("else") or [])
+        elif s.get("k") == "block":
+            todo += s.get("body") or []
+        elif s.get("k") == "expr" and _kind(s.get("e")) == "call" and s["e"]["name"] == "close":
+            found = True
+        else:
+            return False
+    return found
+
+
 def _swallowed(ctx, reported: set) -> list:
     out = []
     for body in sites.bodies(ctx.model):
@@ -645,9 +678,7 @@ def _swallowed(ctx, reported: set) -> list:
             types = set(c["types"])
             if id(c) in reported or (types and types <= _QUIET_EXCEPTIONS):
                 continue
-            calls = [s.get("e") for s in tried.get("body") or [] if s.get("k") == "expr"]
-            if len(calls) == len(tried.get("body") or []) and calls \
-                    and all(_kind(e) == "call" and e["name"] == "close" for e in calls):
+            if _only_closes(tried.get("body") or []):
                 continue
             explained = c.get("comment") or c["name"].lower().startswith(("ignore", "expected", "unused"))
             empty = not c["body"]
@@ -679,6 +710,32 @@ _BUILDER_CALLS = {"body", "entity", "ok", "bodyValue", "badRequest"}
 _RESPONSE_WORDS = re.compile(r"ResponseEntity|Response|ServerResponse|BodyBuilder|ResponseBuilder")
 _WRITES = {"print", "println", "write", "printf", "format", "append"}
 _CONTAINERS = {"of", "singletonMap", "entry", "asList", "singletonList"}
+# what these return says something about the text, it is not the text
+_PREDICATES = {"contains", "equals", "equalsIgnoreCase", "startsWith", "endsWith", "isEmpty", "isBlank", "length",
+               "indexOf", "lastIndexOf", "matches", "compareTo", "compareToIgnoreCase", "hashCode", "isInstance",
+               "containsKey", "containsValue", "anyMatch", "allMatch", "noneMatch"}
+_PLAIN_HOLDERS = {"Map", "HashMap", "LinkedHashMap", "TreeMap", "List", "ArrayList", "LinkedList", "Set", "HashSet",
+                  "ProblemDetail", "StringBuilder", "StringBuffer", "ObjectNode", "ArrayNode", "JSONObject"}
+_PROFILE_CALLS = {"acceptsProfiles", "matchesProfiles", "getActiveProfiles", "isProfileActive"}
+_DEV_FLAG = re.compile(r"(?i)^(?:is|get)?_?(?:dev|development|debug)(?:_?(?:mode|enabled|profile|env))?$")
+
+
+def _outside_production(ctx, body) -> bool:
+    """The method may only run, or only answer this way, outside production: a dev-only @Profile, or a
+    test of the active profile or of a dev/debug flag."""
+    for a in list(body.t.annotations) + list(body.m.annotations):
+        if _short(a.name) == "Profile" and "value" in a.args:
+            names = ctx.model.index.string_values(a.args["value"], body.f, body.t)
+            if names and not any(_profile_matches(n) for n in names):
+                return True
+    for n in sites.walk(body.m.body):
+        if n.get("k") == "call" and n["name"] in _PROFILE_CALLS:
+            return True
+        if n.get("k") in ("if", "cond") and any(
+                _DEV_FLAG.match(x.get("id") or x.get("name") or "")
+                for x in sites.walk(n.get("c")) if x.get("k") in ("name", "field", "call")):
+            return True
+    return False
 
 
 class _Exposure:
@@ -689,6 +746,8 @@ class _Exposure:
         self.names = {name}
         self.exception = name
         self.stack: set[str] = set()          # locals holding a stack trace
+        self.weak: set[str] = set()           # objects that were handed the details and may not show them
+        self.locals: set[str] = set()         # the local variables of the method
         self.writers = writers                # locals writing into the response
         self.handler, self.rest_like = handler, rest_like
         self.hits: list[tuple[int, str, bool, bool]] = []   # line, how, direct, stack trace
@@ -730,11 +789,13 @@ class _Exposure:
             k = _kind(x)
             hit = None
             if k == "name" and x["id"] in self.names:
-                hit = (direct, x["id"] in self.stack)
+                hit = (direct and x["id"] not in self.weak, x["id"] in self.stack)
             elif k == "call" and x["name"] in _DETAILS and x.get("obj") is not None and self._root(x["obj"]):
                 hit = (direct, x["name"] == "getStackTrace")
             elif k == "call" and x["name"] in _TRACE_HELPERS and any(self._root(a) for a in x.get("args") or []):
                 hit = (direct, "StackTrace" in x["name"])
+            elif k == "call" and x["name"] in _PREDICATES:
+                continue
             elif k == "bin":
                 if x["op"] == "+":
                     todo += [(x["l"], direct), (x["r"], direct)]
@@ -813,6 +874,15 @@ class _Exposure:
         if not hits:
             return
         got = max(hits)
+        if _kind(obj) == "name" and obj["id"] in self.locals and obj["id"] not in self.writers \
+                and (name in ("put", "putIfAbsent", "append") or name.startswith(("set", "add", "with"))):
+            holder = obj["id"]          # sent later, the object takes the details with it
+            if holder not in self.names and (not got[0] or sites.simple(self.body.type_of(obj))
+                                             not in _PLAIN_HOLDERS):
+                self.weak.add(holder)
+            self.names.add(holder)
+            if got[1]:
+                self.stack.add(holder)
         if name in _WRITES and obj is not None and self._response_writer(obj):
             self.add(line, "writes it to the response", (True, got[1]))
         elif name == "sendError" and self._response(obj):
@@ -852,7 +922,7 @@ def _exposed(ctx) -> list:
             or bool(re.search(r"ResponseEntity|Response\b|^Map\b", m.return_type or "")) \
             or (route is not None and bool(route.meta.get("api_surface"))) \
             or "ExceptionMapper" in ctx.supers(t) or "ServerExceptionMapper" in anns
-        writers = None
+        writers = local_names = None
         for name, types, stmts, handler in _regions(body, ctx):
             if not name or not stmts:
                 continue
@@ -860,6 +930,8 @@ def _exposed(ctx) -> list:
             if writers is None:
                 exposure.find_writers()
                 writers = exposure.writers
+                local_names = {n["name"] for n in sites.walk(m.body) if n.get("k") == "local" and "name" in n}
+            exposure.locals = local_names
             exposure.statements(stmts)
             if not exposure.hits:
                 continue
@@ -872,10 +944,14 @@ def _exposed(ctx) -> list:
             line, how, direct, trace = max(hits, key=lambda h: (h[2] and (h[3] or bool(set(simple) & _TECHNICAL)),
                                                                -h[0]))
             certain = direct and (trace or bool(set(simple) & _TECHNICAL))
+            hidden = certain and _outside_production(ctx, body)
+            certain = certain and not hidden
             if (body.f.path, line) in seen:
                 continue
             seen.add((body.f.path, line))
-            more = "" if certain else (" Check what this message can contain and that it reaches the client.")
+            more = "" if certain else (" It may only happen outside production; check which profiles and "
+                                       "flags production runs with." if hidden else
+                                       " Check what this message can contain and that it reaches the client.")
             out.append(java_finding(
                 "JAVA-ERR-002", "medium", "Exception details returned to the client",
                 f"{t.name}.{m.name} takes {'the stack trace' if trace else 'details'} of "
@@ -936,6 +1012,14 @@ _SECURITY_EXCEPTION = re.compile(r"(?i)jwt|auth|security|access|token|signature|
                                  r"IllegalArgument|claim")
 _GRANTED = {"ACCESS_GRANTED", "GRANTED", "ALLOW", "ALLOWED", "PERMIT"}
 _BOOLEAN = ("boolean", "Boolean")
+# a call that looks at a credential or a right; `parse`, `session` and `check` alone do not
+_CREDENTIAL = re.compile(r"(?i)verif|auth(?!or(?!i[sz]))|token|jwt|permi|credential|password|signature|api_?key|"
+                         r"role|access|grant|owner|claim|log(?:ged)?in|admin|csrf|captcha|otp")
+_SPEL_BEAN = re.compile(r"(!\s*)?@(\w+)\.(\w+)\s*\(")
+_STEREOTYPES = {"Component", "Service", "Repository", "Controller", "RestController", "Configuration", "Named"}
+
+
+_ANONYMOUS = "AnonymousAuthenticationToken"
 
 
 def _grants(e) -> bool:
@@ -951,39 +1035,76 @@ def _grants(e) -> bool:
         args = e.get("args") or []
         if kind in ("AuthorizationDecision", "AuthorizationResult"):
             return bool(args) and sites.literal(args[0]) is True
-        return kind.endswith("AuthenticationToken") and len(args) >= 3
+        return kind.endswith("AuthenticationToken") and kind != _ANONYMOUS and len(args) >= 3
     if k == "call" and e["name"] in ("just",) and e.get("args"):
         return _grants(e["args"][0])
     return False
 
 
-def _denies_here(node) -> bool:
-    """The statements refuse or leave: they throw, return or send an error."""
-    for n in sites.walk(node):
-        if n.get("k") in ("throw", "return"):
-            return True
-        if n.get("k") == "call" and n["name"] in ("sendError", "abortWith", "sendRedirect"):
-            return True
-        if n.get("k") == "call" and n["name"] == "setStatus" and n.get("args"):
-            a = n["args"][0]
-            if sites.literal(a) in (401, 403) or _ident(a) in ("SC_UNAUTHORIZED", "SC_FORBIDDEN"):
-                return True
+def _refusal(n: dict) -> bool:
+    """A statement or call that turns the request away."""
+    if n.get("k") == "throw" or n.get("k") == "call" and n["name"] in ("sendError", "abortWith"):
+        return True
+    if n.get("k") == "call" and n["name"] in ("setStatus", "setStatusCode") and n.get("args"):
+        a = n["args"][0]
+        return sites.literal(a) in (401, 403) \
+            or _ident(a) in ("SC_UNAUTHORIZED", "SC_FORBIDDEN", "UNAUTHORIZED", "FORBIDDEN")
     return False
 
 
-def _top(stmts: list, target: dict) -> list | None:
-    """The statements that run after the try statement `target`, through the blocks around it."""
-    for i, s in enumerate(stmts):
-        if s is target:
-            return stmts[i + 1:]
-        if any(x is target for x in sites.walk(s)):
-            for value in s.values():
-                if isinstance(value, list):
-                    got = _top(value, target)
-                    if got is not None:
-                        return got + stmts[i + 1:]
-            return stmts[i + 1:]
-    return None
+def _denies_here(node, returns: bool = True) -> bool:
+    """The statements refuse or leave: they throw, send an error or (with `returns`) return."""
+    return any(_refusal(n) or returns and n.get("k") == "return"
+               or n.get("k") == "call" and n["name"] == "sendRedirect" for n in sites.walk(node))
+
+
+def _passes_on(node, chains: set) -> bool:
+    """The statements hand the request to the next filter."""
+    return any(n.get("k") == "call" and (n["name"] == "doFilter"
+                                         or n["name"] == "filter" and _ident(n.get("obj")) in chains)
+               for n in sites.walk(node))
+
+
+def _after(stmts: list, wanted) -> dict[int, bool]:
+    """id(try statement) -> whether something that runs after it satisfies `wanted`. One pass."""
+    out: dict[int, bool] = {}
+    todo = [(stmts, False)]
+    while todo:
+        items, later = todo.pop()
+        for s in reversed(items):
+            if isinstance(s, dict):
+                if s.get("k") == "try":
+                    out[id(s)] = later
+                for v in s.values():
+                    if isinstance(v, (dict, list)):
+                        todo.append((v if isinstance(v, list) else [v], later))
+            later = later or wanted(s)
+    return out
+
+
+def _preauthorize_guards(model) -> set[tuple[int, str]]:
+    """(id(type), method name) of the bean methods a security expression calls: `@bean.method(..)`.
+    A negated use is left out: there, `true` refuses."""
+    beans: dict[str, list] = {}
+    uses: set[tuple[str, str]] = set()
+    for f in model.files:
+        for t in iter_types(f):
+            for a in t.annotations:
+                if _short(a.name) in _STEREOTYPES:
+                    named = model.index.string_values(a.args["value"], f, t) if "value" in a.args else None
+                    default = t.name if t.name[:2].isupper() else t.name[:1].lower() + t.name[1:]
+                    beans.setdefault(named[0] if named else default, []).append(t)
+            for m in t.methods:
+                if "Bean" in _annotations(m) and m.return_type:
+                    target = model.index.resolve_type(m.return_type.split("<", 1)[0], f)
+                    if target is not None:
+                        beans.setdefault(m.name, []).append(target)
+            for a in list(t.annotations) + [a for m in t.methods for a in m.annotations]:
+                if _short(a.name) in ("PreAuthorize", "PostAuthorize", "PreFilter", "PostFilter") \
+                        and "value" in a.args:
+                    for text in model.index.string_values(a.args["value"], f, t) or ():
+                        uses.update((bean, name) for no, bean, name in _SPEL_BEAN.findall(text) if not no)
+    return {(id(t), name) for bean, name in uses for t in beans.get(bean, ())}
 
 
 def _guard_method(ctx, body) -> tuple[str, bool] | None:
@@ -997,6 +1118,8 @@ def _guard_method(ctx, body) -> tuple[str, bool] | None:
             supers & _FILTERS or "FilterChain" in params or "ContainerRequestContext" in params):
         return "filter", True
     if m.name == "preHandle" and supers & _INTERCEPTORS:
+        return "interceptor", True
+    if (id(t), m.name) in ctx.preauthorize:
         return "check", True
     if m.name == "hasPermission" and "PermissionEvaluator" in supers \
             or m.name in ("check", "authorize") and supers & {"AuthorizationManager", "ReactiveAuthorizationManager"} \
@@ -1005,13 +1128,28 @@ def _guard_method(ctx, body) -> tuple[str, bool] | None:
         return "check", True
     if m.return_type not in _BOOLEAN or not _CHECK_NAME.match(m.name) or _NEGATIVE_NAME.search(m.name):
         return None
-    if _SECURITY_NAME.search(t.name) or "Access" in t.name or "Role" in t.name:
-        return "check", True
-    return ("check", False) if _STRONG_NAME.search(m.name) else None
+    # a name alone says what the method may be for, never that a request depends on it
+    if _SECURITY_NAME.search(t.name) or "Access" in t.name or "Role" in t.name or _STRONG_NAME.search(m.name):
+        return "check", False
+    return None
+
+
+def _credential_call(node) -> bool:
+    return any(n.get("k") in ("call", "new") and _CREDENTIAL.search(n.get("name") or n.get("type") or "")
+               for n in sites.walk(node))
+
+
+def _can_refuse(stmts: list, catches: list) -> bool:
+    """Outside its catch blocks an interceptor can say no: a refusal, or a return that is not `true`."""
+    skip = {id(x) for _t, c in catches for x in sites.walk(c["body"])}
+    return any(id(n) not in skip and (_refusal(n) or n.get("k") == "return" and n.get("e") is not None
+                                      and sites.literal(n["e"]) is not True)
+               for n in sites.walk(stmts))
 
 
 def _fail_open(ctx, reported: set) -> list:
     out = []
+    ctx.preauthorize = _preauthorize_guards(ctx.model)
     for body in sites.bodies(ctx.model):
         found = list(_catches(body))
         if not found:
@@ -1022,7 +1160,14 @@ def _fail_open(ctx, reported: set) -> list:
         kind, proven = got
         m, t = body.m, body.t
         calls = _call_names(m.body)
+        chains = {p.name for p in m.params if p.type.split("<", 1)[0].endswith("Chain")}
+        # a JAX-RS request filter has no chain: the request goes on unless it is aborted
+        container = not chains and len(m.params) == 1 and m.params[0].type.endswith("ContainerRequestContext")
         refuses = kind == "filter" and _denies_here_outside(m.body, found)
+        can_refuse = kind == "interceptor" and _can_refuse(m.body, found)
+        grants_after = _after(m.body, lambda s: any(n.get("k") == "return" and _grants(n.get("e"))
+                                                    for n in sites.walk(s)))
+        passes_after = _after(m.body, lambda s: _passes_on(s, chains)) if kind == "filter" else {}
         for tried, c in found:
             stmts = c["body"]
             granting = next((n for n in sites.walk(stmts) if n.get("k") == "return" and _grants(n.get("e"))), None)
@@ -1030,25 +1175,40 @@ def _fail_open(ctx, reported: set) -> list:
             checks = any(n.get("k") == "throw" or n.get("k") == "return" and sites.literal(n.get("e")) is False
                          or n.get("k") in ("call", "new") and _CHECK_CALL.search(n.get("name") or n.get("type") or "")
                          for n in sites.walk(tries))
-            after = _top(m.body, tried) or []
+            credential = _credential_call(tries)
+            if kind == "interceptor" and not can_refuse and not credential:
+                continue        # it lets every request through anyway: no access check
             why = None
             certain = False
             line = c.get("line") or tried.get("line") or m.line
             if granting is not None:
                 broad = any(x in _BROAD or _SECURITY_EXCEPTION.search(x) for x in c["types"])
-                certain = proven and checks and broad
+                if kind == "interceptor":
+                    certain = can_refuse and credential and broad
+                else:
+                    certain = proven and checks and broad
                 line = granting.get("line") or line
                 why = "the catch grants access"
+            elif any(n.get("k") == "return" and _kind(n.get("e")) == "new"
+                     and sites.simple(n["e"].get("type")) == _ANONYMOUS for n in sites.walk(stmts)):
+                why = "the catch returns an anonymous authentication"
+            elif kind == "filter":
+                if _denies_here(stmts, returns=False):
+                    continue
+                if _passes_on(stmts, chains):
+                    passes = True
+                elif any(n.get("k") == "return" for n in sites.walk(stmts)):
+                    passes = container
+                else:
+                    passes = container or passes_after.get(id(tried), False)
+                if passes and "setAuthentication" not in calls and (checks if refuses else credential):
+                    why = "after the catch the request goes on" + (
+                        ", although this filter refuses requests elsewhere" if refuses else "")
             elif _denies_here(stmts):
                 continue
-            elif kind == "filter":
-                passes = "doFilter" in _call_names(stmts) or "doFilter" in _call_names(after)
-                if passes and checks and refuses and "setAuthentication" not in calls:
-                    why = "after the catch the request goes on down the filter chain, although this filter " \
-                          "refuses requests elsewhere"
             elif any(n.get("k") == "assign" and sites.literal(n.get("value")) is True for n in sites.walk(stmts)):
                 why = "the catch sets the result to true"
-            elif checks and any(n.get("k") == "return" and _grants(n.get("e")) for n in after):
+            elif checks and grants_after.get(id(tried), False):
                 why = "after the catch the method goes on and grants access"
             if why is None:
                 continue
@@ -1064,16 +1224,7 @@ def _fail_open(ctx, reported: set) -> list:
 def _denies_here_outside(stmts: list, catches: list) -> bool:
     """The method refuses requests somewhere that is not a catch block."""
     skip = {id(x) for _t, c in catches for x in sites.walk(c["body"])}
-    for n in sites.walk(stmts):
-        if id(n) in skip:
-            continue
-        if n.get("k") == "throw" or n.get("k") == "call" and n["name"] in ("sendError", "abortWith"):
-            return True
-        if n.get("k") == "call" and n["name"] == "setStatus" and n.get("args") and (
-                sites.literal(n["args"][0]) in (401, 403)
-                or _ident(n["args"][0]) in ("SC_UNAUTHORIZED", "SC_FORBIDDEN")):
-            return True
-    return False
+    return any(id(n) not in skip and _refusal(n) for n in sites.walk(stmts))
 
 
 # ------------------------------------------------------------------ ERR-004
