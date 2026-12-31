@@ -1,6 +1,12 @@
 {
   "findings": [
     [
+      "RB-RES-001",
+      "app/controllers/admin/users_controller.rb",
+      5,
+      "REVIEW"
+    ],
+    [
       "RB-CFG-003",
       "config/application.rb",
       1,

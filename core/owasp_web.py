@@ -445,6 +445,16 @@ _add(["RB-INV-001", "RB-INV-002"], "A02", "A05", "API9", "always")
 _add(["RB-SCA-001"], "A03", "A06", None)
 _add(["RB-SCA-002"], "A03", "A06", "API9", "always")
 _add(["RB-SCA-003", "RB-SCA-004", "RB-SCA-005"], "A03", "A08", None)
+_add(["RB-XXE-001"], "A02", "A05", "API8")
+_add(["RB-CRY-001", "RB-CRY-002", "RB-CRY-003"], "A04", "A02", None)
+_add(["RB-AUTH-002", "RB-AUTH-004", "RB-AUTH-005"], "A07", "A07", "API2")
+_add(["RB-INT-001", "RB-INT-003"], "A08", "A08", None)
+_add(["RB-INT-002"], "A08", "A08", "API10", "always")
+_add(["RB-LOG-002", "RB-LOG-004"], "A09", "A09", None)
+_add(["RB-ERR-001", "RB-ERR-003", "RB-ERR-004"], "A10", "A04", None)
+_add(["RB-ERR-002"], "A10", "A05", "API8")
+_add(["RB-MASS-001", "RB-MASS-002"], "A06", "A04", "API3")
+_add(["RB-RES-001", "RB-RES-004"], "A06", "A04", "API4")
 
 # ---------------------------------------------------------------------------
 # Java engine (checks/javaengine). Each row is added by the task that first

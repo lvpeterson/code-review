@@ -36,6 +36,7 @@ from languages.ruby.engine.project import RubyProject, get_project
 from languages.ruby.engine.rails_actions import request_param_names
 from languages.ruby.engine.rails_routes import RailsRoute, rails_routes
 from languages.ruby.engine.rules_auth import auth_findings, csrf_findings
+from languages.ruby.engine.rules_code import code_findings, code_notes
 from languages.ruby.engine.rules_inventory import inventory_findings
 from languages.ruby.engine.rules_routes import route_rule_findings
 from languages.ruby.engine.sinatra_routes import SinatraApp, SinatraRoute, sinatra_apps
@@ -125,6 +126,15 @@ def _compute(project: RubyProject, caller: str) -> Engine:
             eng.findings[f.route.meta.get("framework", st["first"])].append(f)
     if "config" in running:                  # before the gaps are taken: these rules add their own
         eng.findings["config"], eng.own_notes["config"] = config_analyzer.build(project), list(config_analyzer.NOTES)
+    try:                                     # a finding about one route goes with it, any other one to `config`
+        for f in code_findings(project, everything):
+            if f.route is not None:
+                eng.findings[f.route.meta.get("framework", st["first"])].append(f)
+            else:
+                eng.findings["config"].append(f) if "config" in running else eng.routeless.append(f)
+    except Exception as e:  # noqa: BLE001 -- a failed rule is a gap, never a clean result
+        project.gap(".", 1, f"ruby code rules failed: {type(e).__name__}: {e}")
+    (eng.own_notes["config"] if "config" in running else eng.notes).extend(code_notes(project))
     if "deps" in running:
         eng.findings["deps"], eng.own_notes["deps"] = deps_analyzer.build(project)
     try:
