@@ -501,7 +501,8 @@ class _Lowerer:
             params = n.child_by_field_name("parameters")
             return Expr("lambda", ln, block=self.block(blk, params) if blk is not None else Block([], [], ln, _end_line(n)))
         if t == "range":
-            return Expr("range", ln, args=[self.expr(c) for c in (n.child_by_field_name("begin"), n.child_by_field_name("end")) if c is not None])
+            return Expr("range", ln, value="beginless" if n.child_by_field_name("begin") is None else None,
+                        args=[self.expr(c) for c in (n.child_by_field_name("begin"), n.child_by_field_name("end")) if c is not None])
         if t in ("method", "singleton_method"):
             return self.nested_def(n)
         if t == "parenthesized_statements":

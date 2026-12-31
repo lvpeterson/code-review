@@ -26,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from checks.jsengine import inventory
 from checks.jsengine import auth, classes, objuse, once
 from checks.jsengine.auth_tables import (FASTIFY_AUTH_PLUGINS, FASTIFY_PLAIN_PLUGINS, FASTIFY_SEND_CHANGERS)
-from checks.jsengine.bindings import export_names, export_origins, origins, resolve_function, resolve_objects, \
+from checks.jsengine.bindings import export_names, export_origins, origins, resolve_function, resolve_objects, same_import, \
     resolve_value
 from checks.jsengine.common import request_fields, route_gap, text_of, unrun
 from checks.jsengine.exprs import is_name, literal_bool, nodes, pattern_names, unwrap_await
@@ -1267,8 +1267,12 @@ class _Walker:
         if e.get("k") == "call" and is_name(callee, "import") and (e.get("args") or [{}])[0].get("k") == "str":
             spec = e["args"][0]["v"]
             imp = next((i for i in self.model.ir[rel].imports if i.spec == spec), None)
-            if imp is not None and imp.resolved in self.model.ir:
-                return self._origins(export_origins(self.model, imp.resolved, "default"), depth)
+            files = [i.resolved for i in same_import(self.model.ir[rel], imp)] if imp is not None else []
+            if len(files) > 1:
+                return [p for r in files for p in (self._origins(export_origins(self.model, r, "default"), depth)
+                                                   if r in self.model.ir else [("unread",)])]
+            if files and files[0] in self.model.ir:
+                return self._origins(export_origins(self.model, files[0], "default"), depth)
             return [("npm", spec)] if not spec.startswith((".", "/")) else [("unread",)]
         return self._origins(origins(self.model, rel, e, fn), depth)
 

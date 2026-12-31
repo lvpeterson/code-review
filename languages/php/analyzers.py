@@ -3,7 +3,7 @@ within and across functions to dangerous calls, the pages of plain PHP and their
 was not checked."""
 from __future__ import annotations
 
-from checks.php import coverage, credentials, plain_login, rules_taint, rules_uses
+from checks.php import coverage, credentials, frameworks, page_list, plain_login, rules_taint, rules_uses
 from checks.php.failed import Failed
 from checks.php.files import collect
 from checks.php.project import build
@@ -30,6 +30,8 @@ class PhpCodeAnalyzer(BaseFrameworkAnalyzer):
         self._too_deep: list[str] = []
         self._failed = Failed()
         self._pages: list = []
+        self._frameworks: list = []
+        self._page_routes: list = []
         self._project = None
         try:
             self._project = build(self.target_path)
@@ -37,8 +39,16 @@ class PhpCodeAnalyzer(BaseFrameworkAnalyzer):
             self._failed.add("reading the PHP files", "all of it but the stored credentials", ex, deep=True)
             return []
         self._failed = self._project.failed
-        self._pages = self._made("the pages and their login", lambda: plain_login.judged(self._project), [])
-        return self._made("the list of pages", lambda: plain_login.routes(self._pages), [])
+        self._pages = self._made("the pages and their login", lambda: plain_login.judged(self._project), None)
+        made = None if self._pages is None else \
+            self._made("the list of pages", lambda: plain_login.routes(self._pages), None)
+        if made is None:        # the list of pages is never lost: without a judgement, each of them is unknown
+            self._pages = self._made("the files that may be pages", lambda: plain_login.unjudged(self._project), [])
+            made = self._made("the files that may be pages",
+                              lambda: page_list.bare([item.page for item in self._pages]), [])
+        self._page_routes = made
+        self._frameworks = self._made("the routes of frameworks", lambda: frameworks.found(self._project), [])
+        return self._page_routes + [r for f in self._frameworks for r in f.routes]
 
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
         project = self._project
@@ -46,7 +56,8 @@ class PhpCodeAnalyzer(BaseFrameworkAnalyzer):
         findings, self._cut = self._made("stored credentials", lambda: credentials.scan(
             self.target_path, self._found, self._failed), ([], []))
         self._notes = []
-        first = [coverage.finding(self.target_path, self._found)] + dedupe(findings)
+        first = [coverage.finding(self.target_path, self._found,
+                                  [f.name for f in self._frameworks])] + dedupe(findings)
         if project is None:
             return first
         followed, self._notes = self._made("request data in dangerous calls and output",
@@ -55,9 +66,11 @@ class PhpCodeAnalyzer(BaseFrameworkAnalyzer):
         followed = self._made("putting findings of one line together", lambda: rules_uses.merged(followed, used),
                               followed + used)
         login, notes = self._made("findings about the login", lambda: plain_login.findings(
-            project, self._pages, routes, followed), ([], []))
-        self._notes += notes
-        return first + followed + login
+            project, self._pages, self._page_routes, followed), ([], []))
+        self._notes += notes + [n for f in self._frameworks for n in f.notes]
+        opened = self._made("open routes that lead to other findings",
+                            lambda: frameworks.reached(self._frameworks, first + followed), [])
+        return first + followed + login + [x for f in self._frameworks for x in f.findings] + opened
 
     def analyze(self) -> ScanResult:
         result = super().analyze()

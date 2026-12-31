@@ -18,6 +18,9 @@ def _gem(names: str) -> tuple[re.Pattern, re.Pattern]:
             re.compile(rf"^ {{4}}(?:{names}) \(", re.M))
 
 
+# Results without routes, added for every Ruby project. A project with only these had none of its code analysed.
+ROUTELESS = ("config", "deps")
+
 _RAILS = _gem("rails|railties")
 _SINATRA = _gem("sinatra")
 _GRAPE = _gem("grape")
@@ -30,8 +33,8 @@ def _names(pats: tuple[re.Pattern, re.Pattern], gemfile: str, lock: str) -> bool
 
 
 def detect_frameworks(target_path: Path) -> list[str]:
-    """Frameworks present, in the order rails, sinatra, grape. `config` and
-    `deps` are added by the plans that introduce those analyzers."""
+    """Frameworks present, in the order rails, sinatra, grape, then the results that have no routes (`ROUTELESS`,
+    there with any Ruby code, web app or not)."""
     gemfile = read_text_safe(target_path / "Gemfile")
     lock = read_text_safe(target_path / "Gemfile.lock")
     rails = _names(_RAILS, gemfile, lock) or any_file_exists(target_path, "config/routes.rb", "config/application.rb")
@@ -44,4 +47,5 @@ def detect_frameworks(target_path: Path) -> list[str]:
             grape = grape or bool(_GRAPE_SRC.search(text))
             if sinatra and grape:
                 break
-    return [name for name, hit in (("rails", rails), ("sinatra", sinatra), ("grape", grape)) if hit]
+    web = [name for name, hit in (("rails", rails), ("sinatra", sinatra), ("grape", grape)) if hit]
+    return web + list(ROUTELESS)

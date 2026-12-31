@@ -5,10 +5,11 @@
 An appsec review analyzer for Ruby web apps: Rails (4.x to 8.x), Sinatra
 (classic and modular) and Grape. It runs automatically when `main.py` detects
 such a target, and every finding carries OWASP Web Top 10 2025 and 2021 tags
-plus an API Security Top 10 2023 tag where it applies. This first plan covers
-routes, effective authentication and authorization evidence, and the CSRF
-rules. Taint (injection, SSRF, file paths), configuration and dependency rules
-arrive in later plans.
+plus an API Security Top 10 2023 tag where it applies. It covers routes,
+effective authentication and authorization evidence, the CSRF rules, rules
+over settings and secrets, rate limit and exposure hints over the route
+list, dependency rules and a list of non-HTTP entry points. Taint
+(injection, SSRF, file paths) and code rules arrive in later plans.
 
 The overriding rule is **never a false safe**: anything the engine cannot
 evaluate becomes `unknown` / `REVIEW` plus an analysis gap, never `protected`
@@ -36,10 +37,14 @@ or `railties`, or `config/routes.rb` / `config/application.rb` exists;
 `sinatra` when either names `sinatra` or a `.rb` file contains
 `Sinatra::Base` / `require 'sinatra'`; `grape` when either names `grape` or a
 `.rb` file contains `< Grape::API`. More than one can match, and each match is
-its own result. Versions of `rails`, `sinatra` and `grape` come from
+its own result. A further `config` result (no routes) is there whenever Ruby
+code is found, with or without a web framework. Versions of `rails`, `sinatra` and `grape` come from
 Gemfile.lock (else the Gemfile) and feed `framework_version`; `load_defaults`
 from `config/application.rb` is used for version-dependent defaults such as
 CSRF.
+
+`deps` is added for every Ruby project. It has no routes. A project where only
+`deps` matches still gets `LANG-COV-001`: none of its code was analysed.
 
 ## Frameworks reported as separate results
 
@@ -503,9 +508,190 @@ and role checks guarding a deny.
 | RB-CSRF-001 | low to medium, REVIEW | no `protect_from_forgery` where the Rails version does not default it on (before 5.2), or `ActionController::API` with the forgery module; `skip_forgery_protection` / `skip_before_action :verify_authenticity_token` on a state-changing action; conditional `protect_from_forgery`; `with: :null_session` on a session-authenticated controller; a routed controller that is not a project class; a state-changing-looking action reachable by GET; a Sinatra app with sessions and no token-based protection |
 | IDOR-001 | info | shared check: a route taking an object identifier in the path or body. Ownership checks are not traced, so a properly scoped lookup is still listed |
 
+## Rules over the route list
+
+Hints read off the finished routes (`engine/limits.py`, `engine/rules_routes.py`,
+`engine/rules_inventory.py`). Route names are matched as whole words of the
+controller, action or a path segment. One finding per cause, listing the routes
+(the first 10, then a count). They read the auth verdict and never change it.
+
+| Id | Reported | Not reported |
+|---|---|---|
+| RB-AUTH-003 | REVIEW, per controller: a login, token or second-factor POST route with no limit that covers it. A POST action that reads a password and checks it (`authenticate`, `valid_password?`, `authenticate_by`, `sign_in`) is a login under any name; a code or second-factor check is reported behind a login too | a login or token route that needs a login already; OAuth / SAML callbacks, sign-out, token refresh; a limit in one of the five forms below |
+| RB-RES-003 | REVIEW, once per project: API routes and no limiting anywhere | a Rack::Attack throttle in one of the forms below (for any path), a `Rack::Throttle` / `Rack::Ratelimit` middleware, a `rate_limit` without a condition anywhere, or no API route |
+| RB-DES-001 | REVIEW, once per kind: sign-up (also `users#create` open to visitors), password reset, invitation, voucher redemption, checkout or payment, code verification (POST / PUT / PATCH) | admin, webhook and settings routes; a flow covered by a limit or a captcha check; a route already listed by RB-AUTH-003 |
+| RB-INV-001 | always REVIEW: `web-console`, `better_errors`, `binding_of_caller` or `letter_opener_web` that may be reachable outside development, with what was found (the gem's groups, the line that mounts or switches it on, its condition, a `Rack::Auth` that may not cover it) and what the tool does by itself; GraphiQL / Swagger UI mounted without a login. Something set up only in `staging.rb` is reported as staging | the code surely limits it to development and test (`if Rails.env.development?`, also around `draw`, a `return unless` guard, `case Rails.env`), a development or test group with no such mount outside it, or a login that is unconditional and covers the mount (an `authenticate` block, the engine's own `Rack::Auth`, Swagger UI basic auth) |
+| RB-INV-002 | REVIEW: the same path in two API versions, the older one needing no login and the newer one needing it | equal states, a stricter older one, or a newer one that is unknown |
+
+A route is left out as limited only when the limit has one of these forms, read
+completely (`engine/limits.py`, `engine/throttle_forms.py`,
+`engine/limit_evidence.py`). Nothing is run.
+
+1. `rate_limit` with literal `only:` / `except:` or none, no `if:` / `unless:`,
+   under no condition, in the controller or an ancestor.
+2. A Rack::Attack `throttle` that production runs, whose block is one of:
+   - the client address alone: `req.ip` or `req.remote_ip`;
+   - that key under one condition of path and method comparisons with literals,
+     joined by `&&`, that holds for the route;
+   - that key under one call that gets a list of `{ controller:, action: }` pairs
+     with the route's pair, plus the request, its path or method. The list is
+     literals, or a constant or local set once and never changed, or `+` of
+     such. The called method must be in the project and have the plain form:
+     `recognize_path` with the request's method, then `list.any?` comparing
+     controller and action (or `list.include?` of the pair).
+3. A `Rack::Throttle` or `Rack::Ratelimit` middleware used without a condition:
+   `config.middleware.use`, `use` in `config.ru` outside `map`, or `use` in the
+   Sinatra or Grape app that serves the route.
+4. `verify_recaptcha` as the condition of an `if` / `unless` / `&&` around or
+   before the action's work, in the action or a callback, directly or through one
+   helper that returns it; or `invisible_captcha` covering the action.
+5. Devise `lockable`, with a lock strategy, on the model the route signs in.
+
+Anything else that looks like a limit gives the REVIEW "no limit could be
+confirmed" with the place and the reason: among others a negation, `else`, a
+ternary, `next` or a second condition; a key the client chooses or may leave out
+(`req.params`, `req.env`); a `track` or a fail-to-ban `blocklist`; another
+captcha method, or a captcha answer that is stored; a Sinatra app without
+`use Rack::Attack`; `Rack::Attack.enabled` not certainly true. When throttle
+blocks are not one of the forms, the routes left over make one finding per rule
+for the project. Limits in a proxy, a firewall or a gateway are not visible.
+
+## Dependencies
+
+The `deps` result (`deps_analyzer.py`, `engine/deps.py`, `engine/rules_sca.py`)
+reads the Gemfile (or `gems.rb`), the lockfile (or `gems.locked`) and
+`.ruby-version` of each application: every folder with a Gemfile or lockfile of
+its own, except test, spec, example, sample, template, fixture, dummy and vendor
+folders and folders of in-repo gems (a `.gemspec`). Nothing is run or fetched.
+
+| Id | Severity | Certain | REVIEW |
+|---|---|---|---|
+| RB-SCA-001 | medium / high | the lockfile version of a gem is in an affected range of a bundled advisory | no lockfile and every version the requirement allows is affected; gem used only by development / test; gem from git or a path; lockfile out of step; the advisory depends on a setting, a mitigating gem or an unknown Ruby version |
+| RB-SCA-002 | medium | Rails (lockfile) or Ruby (lockfile, `.ruby-version`, exact `ruby` line) series past its published end of life | known only from a requirement whose every version has ended; the project states different Ruby versions |
+| RB-SCA-003 | medium / low | `http://` or `git://` source or remote | the same on a development-only or conditional gem; a git gem without `ref:` / `tag:` and no revision in a lockfile |
+| RB-SCA-004 | medium / low | -- | application without a lockfile, or a Gemfile gem missing from it. Gem libraries (gemspec) are not reported |
+| RB-SCA-005 | medium | two global `source` lines | two sources under conditions |
+
+One finding per gem and locked version lists all its advisories.
+
+**The advisory list is short.** `engine/data/rb_advisories.json` holds 25
+well-known advisories, each checked on its rubysec page, and the end-of-life
+dates of Ruby (ruby-lang.org) and Rails (rubyonrails.org), dated in the file
+(`as_of`). It is never updated at scan time, so anything newer or less known is
+missing. `--sca` (osv-scanner, its own `SCA-001` result) does the full
+matching; with it, a gem in this list can appear in both places. Every `deps`
+result says in its notes how far known vulnerabilities were checked, or that
+they were not and why. Sinatra and Grape publish no end-of-life dates, so their
+versions are not judged. JRuby and TruffleRuby versions are not judged either.
+
+A Gemfile is read, not run. A statement that could add gems and cannot be
+followed (a loop, a helper call, a computed name or version) is an analysis gap,
+and a gem whose group could then not be told is REVIEW.
+
+## Non-HTTP entry points
+
+`engine/entry_points.py` lists ActiveJob and Sidekiq `perform`, Resque
+`self.perform`, rake tasks, ActionCable channel actions, ActionMailbox
+`process` and the fields of GraphQL root types, with no finding and no taint
+followed into them. `whenever` / `sidekiq-cron` schedules are not read.
+
 The old name-based AUTH-001 check is gone. Severity is `high | medium | low |
 info`; `confidence` is `REVIEW` whenever the verdict depends on something the
 engine could not resolve.
+
+## Settings and secrets (the `config` result)
+
+`engine/config.py` reads settings in the order Rails applies them:
+`config/application.rb`, `config/environments/production.rb`,
+`config/initializers/**/*.rb` by name, then `after_initialize` and `on_load`
+blocks; Sinatra `set` / `enable` / `disable` / `configure` per app, `config.ru`
+included. A hash of cookie options held in a variable or constant is read when
+it is a literal assigned once, else it is a gap. Of `secure_headers` only the
+literal `csp`, `csp_report_only` and `x_frame_options` of
+`Configuration.default` are read (REVIEW). Nothing is
+executed, and YAML is read line by line. Development and test settings, and
+the settings files of engines and gems, do not count.
+
+A finding without REVIEW needs all of these: a literal value (or a constant
+assigned once to one); a line that runs on every production start (no
+condition the environment does not decide, loop, rescue, `&&` or method around
+it); no later write that changes it; and a claim that is a weakness by itself.
+
+| Id | Certain | REVIEW |
+|---|---|---|
+| RB-CFG-001 | `consider_all_requests_local = true`; Sinatra `show_exceptions` on | an `ENV` default that turns it on; Sinatra environment set to development |
+| RB-CFG-002 | allowed hosts cleared (or `/.*/` added) after some were set; Sinatra protection off | the same behind a condition. `config.hosts` never set is not reported: Rails sets none in production |
+| RB-CFG-003 | `X-Frame-Options` removed without a CSP `frame-ancestors`; CSP with `unsafe-inline` scripts and no nonce | no CSP at all (not for API-only apps or with `secure_headers`); report-only; headers replaced in an initializer |
+| RB-CFG-004 | rack-cors echoing every origin (`/.*/`, a block that only returns true) with `credentials: true` | `origins '*'` (also as an `ENV` default), a block that is not a comparison with fixed hosts, or any origin on a path that does not look public |
+| RB-CFG-005 | `permit_all_parameters = true` | behind a condition |
+| RB-CRY-004 | `force_ssl = false` in production and no `ssl_options` | not set or read at run time (one finding, not also RB-SESS-001); `assume_ssl`, a controller `force_ssl`, an `ENV` default or the SSL middleware taken out of the stack (`delete` / `swap`) |
+| RB-LOG-001 | a written filter list that does not cover `password` | no filter list; a list with entries that cannot be read |
+| RB-LOG-005 | -- | a written `:debug` log level |
+| RB-SESS-001 | `httponly: false`; `same_site: :none` with `secure: false` while TLS is not forced | `secure` not set while `force_ssl` is off; `ssl_options` that turns `secure_cookies` off, switches the redirect off (`redirect: false` or an `exclude` that is always true: cookies lose the Secure flag too) or cannot be read |
+| RB-AUTH-001 | Devise `password_length` minimum below 6; `stretches` below 10 | a minimum of 6 or 7 (6 is what the generator writes); `paranoid = false`, `lock_strategy :none`, long `reset_password_within`, per-model overrides |
+| RB-SEC-001 | a value of a real key shape or a private key in a file production uses; a literal password of `http_basic_authenticate_with`, or one an HTTP basic block compares its password parameter with; `master.key` or a production key tracked by git | other literals under secret-sounding names, `ENV` fallbacks included; other comparisons with a literal in those blocks; any literal under a name that ends in password, passwd, pwd, passphrase or secret. Names that describe a secret, and other plain words in `app/`, are left out |
+| RB-XSS-004 | `escape_html_entities_in_json = false` | the same through `config` in an initializer |
+| RB-DESER-001 | `cookies_serializer = :marshal` | `:hybrid`; no serializer set on a version that defaults to Marshal; `use_yaml_unsafe_load` |
+
+RB-SEC-001 also reads the key argument of `JWT.encode` / `JWT.decode`,
+`OpenSSL::HMAC` and Rails' message verifier and encryptor. It does not report
+a password literal with spaces (`'correct horse battery staple'` reads like a
+label), except in `http_basic_authenticate_with`; every `config` result says
+so in its notes. A value that starts with `/` counts as a path only when all
+its parts look like words.
+
+RB-CRY-001 needs no telling argument name when the digest goes to, or is
+compared with, a password column. RB-MASS-002 reads the secret columns from
+`db/schema.rb`. A model whose table is not there (`db/structure.sql` is not
+read) is reported only for `has_secure_password`; any other one that is sent as
+a whole record is named in the notes. The notes also list what RB-INT-003,
+RB-ERR-003, RB-RES-001 and RB-AUTH-002 can miss.
+
+RB-SEC-001 never holds the secret's value. The HTML report quotes no lines for
+any finding of the `config` result: settings files hold secrets, so the file
+and line are all it shows. A tracked key file that the infra `repo_files` check
+also lists is reported once, here. The secret rule reads its YAML files with a
+small reader; a value under a secret-sounding name that it cannot follow is an
+analysis gap.
+
+Limits: a setting written by a method, a gem, `config.send` or a file that is
+`require`d from the config files is not seen; a value from `ENV`, credentials or
+a method is unknown and is reported only when a literal it can fall back to is
+dangerous; `staging` and other environments are not judged.
+
+## Code rules
+
+These read the code itself and need no request flow. They never read test, spec, seed, `db/`, `vendor/` or generated
+files, development and test settings, or a branch that `Rails.env` rules out in production. RB-INT-003 and RB-RES-001
+go with their route's framework result; the others are in the `config` result.
+
+Only RB-XXE-001, RB-CRY-001, RB-INT-002 and RB-MASS-001 are ever certain.
+A certain finding is also unconditional: no `if`, `case`, ternary, `&&` or `||` around it, no earlier guard
+clause, not in a `rescue` and not in a method that nothing calls. Anything else is REVIEW.
+Sinatra `configure :development` / `:test` blocks are not read; another environment's block is a condition.
+
+| Id | Certain | REVIEW |
+|---|---|---|
+| RB-XXE-001 | a Nokogiri / LibXML parse call with `NOENT` | `DTDLOAD`, `default_substitute_entities = true`, raised REXML limits, `NOENT` outside a parse call |
+| RB-CRY-001 | the plain MD5 / SHA1 / unsalted SHA2 of a password, with nothing around it, written to or compared with a record's password or digest attribute | other password hashing, a token made with MD5 / SHA1 |
+| RB-CRY-002 | -- | DES, RC4, RC2, ECB, triple DES, a fixed or missing IV (key wrapping and file formats force these) |
+| RB-CRY-003 | -- | `rand` / `sample` for a token, code, password or salt |
+| RB-AUTH-002 | -- | request value or method parameter compared (`==`, `!=`, `eql?`, `casecmp?`) with a secret by name (attribute, constant, setting, ENV or credentials, also inside interpolation or `+`); a secret-named request value against a literal of 8+ characters; a plain `password` column |
+| RB-AUTH-004 | -- | unverified or `none` decode; algorithm from the token. The text says where a verified decode was seen. A missing `algorithm:` is not reported: the gem pins HS256 |
+| RB-AUTH-005 | -- | user id written into the session with no unconditional reset in the method, callback or helper |
+| RB-ERR-001 | -- | dropped error around a check call, `nil` / `false` answers in a callback included |
+| RB-ERR-002 | -- | broad or unrecognised rescue, `rescue_from`, Sinatra `error` sends the exception or its text |
+| RB-ERR-003 | -- | a callback, `authorize*`, predicate or validation method goes on after it raises |
+| RB-ERR-004 | -- | `rescue_from StandardError` / `Exception` answering with a success status |
+| RB-INT-001 | -- | a third-party script or stylesheet without `integrity` in a `.rb` file. **ERB, Haml and Slim templates are not read yet** |
+| RB-INT-002 | `VERIFY_NONE` / `verify: false` on a Net::HTTP, Faraday, HTTParty, RestClient, Excon, Redis or OpenSSL client connection | unknown receiver, other libraries, mail settings. A server's verify mode is not reported |
+| RB-INT-003 | -- | webhook route where nothing compares or verifies the request (followed into methods); a check that cannot be read is named |
+| RB-LOG-002 | -- | `params`, `request.headers`, `request.env` or a secret-sounding value written to the log |
+| RB-LOG-004 | -- | one finding listing `rescue_from` handlers of auth errors that do not log |
+| RB-MASS-001 | `permit!`, raw `to_unsafe_h` / `to_h` or a permit list of all columns reaching a record write, directly, through one local, one `*_params` method or `expose`, with no callback or `params` override that may change `params` | not proven to reach a record; a filter callback or `params` override that may change `params`; privilege key in `permit` (not in admin-only controllers) |
+| RB-MASS-002 | -- | a whole model rendered as JSON while its table has secret columns, unless its own JSON is proven to leave them out |
+| RB-RES-001 | -- | an index action returns a whole table (a date window needs a lower bound) |
+| RB-RES-004 | -- | one finding per class listing outbound calls with no timeout. Request-controlled sizes are not traced |
 
 ## Analysis gaps
 
@@ -526,7 +712,9 @@ the first Ruby result. The engine records gaps for, among others:
 - auth: every route whose state is `unknown` (the first reason), and a
   resolver that raised;
 - a controller that is not a project class (CSRF not verified);
-- a Grape API mounted in Rails when the grape analyzer does not run.
+- a Grape API mounted in Rails when the grape analyzer does not run;
+- Gemfile statements that cannot be followed, a lockfile or rake file that
+  cannot be read, and an unreadable advisory table.
 
 ## Known limits
 
@@ -616,10 +804,10 @@ the first Ruby result. The engine records gaps for, among others:
 - Taint: injection (SQL, command, deserialization, template), SSRF, open
   redirect and file-path rules are not in this plan; they arrive in a later
   plan (taint engine and sinks).
-- Configuration: Rails / Devise / session / cookie / CORS / host settings,
-  secrets in `secrets.yml` or `config/`, and production flags are not
-  checked yet (a later plan).
-- Dependencies: no advisory matching of `Gemfile.lock` yet (a later plan).
+- Configuration: what a proxy, the environment or the encrypted credentials
+  set in production (TLS, allowed hosts, headers, secret values).
+- Dependencies: the bundled list is short; run `--sca`. Whether an affected
+  gem's vulnerable feature is used is not traced.
 - Authorization quality: whether a policy or ability actually restricts the
   right users, and whether a lookup is scoped to the current user (the
   IDOR-001 candidate list is a starting point, not a verdict).
