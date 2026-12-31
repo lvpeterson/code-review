@@ -12,7 +12,7 @@ from checks.jsengine.findings import js_finding
 from checks.jsengine.ir import _walk, iter_calls
 from checks.jsengine.taint_tables_records import OWNERSHIP_RULE, READS
 from checks.jsengine.rules_records_checks import (_passes, _ensures, _exempt, _waited, _user_side, _same_record,
-                                                  _traced, _anchors, _SENDS)
+                                                  _traced, _anchors, _on_every_path, _SENDS)
 from checks.jsengine.rules_records_common import (_GUARD_WORDS, _PERMISSION_CALL, _ID_KEY, _LISTED, _ROLE_FIELD,
                                                   _method, _links, _OWNER_FIELD, Code, Where, Access, _chain_of,
                                                   _access, _is_record, Schemas, _state, _name, Entry, _root_of)
@@ -120,6 +120,39 @@ def _exits(body, front=False) -> Optional[str]:
 
 
 _ANY_LINE = 10 ** 9
+_ANSWERS = _SENDS | {"render", "end", "write", "sendFile", "format"}
+_REPLIES = {"res", "reply", "response"}
+
+
+def _answers(call) -> bool:
+    """Can the call put something into the response?"""
+    root = re.split(r"[.(]", render(call.get("callee") or {}))[0]
+    return _method(call) in _ANSWERS or root in _REPLIES or any(a.get("id") in _REPLIES for a in call.get("args") or [])
+
+
+def _mentions(e, names: set) -> bool:
+    return any(x.get("k") == "name" and x.get("id") in names for x in _walk(e or {}))
+
+
+def _built_from(fn, names: set) -> set:
+    """The names, and every name that is given something of them: copies, parts, objects that hold them."""
+    out = set(names)
+    for _ in range(6):
+        before = len(out)
+        for d in _walk(fn.body):
+            k = d.get("k")
+            if k == "var" and _mentions(d.get("init"), out):
+                out |= {d.get("name")} | {n.get("id") for n, _, _ in pattern_names(d.get("pattern"))}
+            elif k in ("assign", "assignx") and _mentions(d.get("value"), out):
+                out.add(_root_of(d.get("target")))
+            elif k == "call" and _method(d) in ("push", "unshift", "set", "add", "assign") \
+                    and any(_mentions(a, out) for a in d.get("args") or []):
+                out.add(_root_of((d.get("callee") or {}).get("obj")))
+                out |= {a.get("id") for a in (d.get("args") or [])[:1]}
+        out -= {None, *_REPLIES}
+        if len(out) == before:
+            break
+    return out
 
 
 class Way:
@@ -165,14 +198,20 @@ class Way:
             return True
         return self.in_front(fn) and any(_method(d) == "next" and not d.get("args") for d in calls)
 
-    def _sends(self, body) -> set:
-        """The places in `body` that send or return the record that was read."""
+    def _sends(self, body, built: set) -> set:
+        """The places in `body` that send or return something built from the record that was read."""
         out = set()
         for d in _walk(body or []):
-            given = d.get("args") if d.get("k") == "call" and _method(d) in _SENDS else \
-                [d.get("e")] if d.get("k") == "return" else None
-            if given and any(x.get("k") == "name" and x.get("id") in self.records
-                             for a in given if a for x in _walk(a)):
+            k = d.get("k")
+            if k == "call" and _answers(d):
+                given = d.get("args") or []
+            elif k == "return":
+                given = [d.get("e")]
+            elif k == "assign" and render(d.get("target") or {}) in ("ctx.body", "ctx.response.body"):
+                given = [d.get("value")]
+            else:
+                continue
+            if any(_mentions(a, built) for a in given):
                 out.add(id(d))
         return out
 
@@ -181,8 +220,9 @@ class Way:
         is reached either way or that cannot be told."""
         then, other = s.get("then"), s.get("else")
         if self.records:
-            yes, no = self._sends(then), self._sends(other)
-            if bool(yes) != bool(no) and not self._sends(fn.body) - yes - no:
+            built = _built_from(fn, self.records)
+            yes, no = self._sends(then, built), self._sends(other, built)
+            if bool(yes) != bool(no) and not self._sends(fn.body, built) - yes - no:
                 return bool(yes)
         inside, outside = self._has(then, fn), self._has(other, fn)
         if inside != outside:
@@ -252,7 +292,7 @@ def _decides(way: Way, fn, s, matches: bool) -> bool:
                                  for c, at in way.where.callers.get(fn.id, ()))
 
 
-def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way, anchors: set) -> Ties:
+def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way, anchors: set, target) -> Ties:
     tied, role, unread, hidden, user_seen, unclear = [], None, None, None, False, None
     # a login check reads the user too; only what the handler runs counts as looking at them
     own = {fn.id for fn in code.reach([where.handler])}
@@ -302,7 +342,10 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way, anchors: 
                 if need is None or _ensures(cond, need, lambda leaf, value: ties.get(id(leaf)) == value
                                             or _exempt(code, where, way, fn, leaf, value, keys)):
                     if any(_decides(way, fn, s, same) for same in found):
-                        tied.append((fn, s.get("line", 0)))
+                        if _on_every_path(code, where, way, fn, s, keys, target):
+                            tied.append((fn, s.get("line", 0)))
+                        else:
+                            unclear = unclear or s.get("line", 0)
                 else:
                     unclear = unclear or s.get("line", 0)
         for c in iter_calls(fn):
@@ -325,7 +368,7 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way, anchors: 
                 if access and not access.alternative and any(where.is_user(f, v) for _, v, f in access.keys) \
                         and any(not where.is_user(f, v) and (v or {}).get("k") in ("member", "name", "unary", "call")
                                 and _traced(code, where, f, v, keys) for _, v, f in access.keys) \
-                        and way.controls(fn, c):
+                        and way.controls(fn, c) and _on_every_path(code, where, way, fn, c, keys, target):
                     tied.append((fn, c.get("line", 0)))
     return Ties(tied, role, unread, user_seen, hidden, unclear)
 
@@ -488,7 +531,8 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping, via=No
             op = later[0]
         write = later[1] if later else call if op != "read" else None  # None: it is only read
         way = Way(where, entry, fn, write, _names_of(fn, call))
-        ties = _ties(code, where, entry, {read for _, read in reads}, way, _anchors(code, where, access))
+        ties = _ties(code, where, entry, {read for _, read in reads}, way, _anchors(code, where, access),
+                     write or call)
         if ties.tied:
             continue
         route = entry.route

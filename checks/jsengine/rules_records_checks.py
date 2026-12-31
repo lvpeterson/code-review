@@ -4,14 +4,15 @@ others through, and that a helper which refuses is waited for.
 """
 from __future__ import annotations
 
+import copy
 import re
 from typing import Optional
 
 from checks.jsengine.exprs import text as render
 from checks.jsengine.ir import _walk, iter_calls
 from checks.jsengine.taint_tables_records import READS
-from checks.jsengine.rules_records_common import (_GUARD_WORDS, _PERMISSION_CALL, _ROLE_FIELD, _OWNER_FIELD, _method,
-                                                  _access, _root_of, _state, Code, Where)
+from checks.jsengine.rules_records_common import (_GUARD_WORDS, _PERMISSION_CALL, _ROLE_FIELD, _OWNER_FIELD, _ID_KEY,
+                                                  _method, _access, _root_of, _state, Code, Where)
 
 _SENDS = {"json", "send", "jsonp"}
 # what a user belongs to, or is, beside the names the schemas of owners go by
@@ -23,6 +24,9 @@ _WHO = re.compile(r"^(?i:_?id|sub|uid|email|username|name|login|phone|handle|wal
 _WHOSE = re.compile(r"^(?i:_?id|sub|uid|email|username|by|sender|recipient|receiver|assignee|assigned_?to|reviewer|"
                     r"patient|student|doctor|teacher|vendor|host|guest|participants?|driver|rider|client|manager|"
                     r"employee|reporter)s?$|[a-z0-9](Id|ID|Ids|By)$|_(ids?|by)$")
+# a field of a record that says, as a whole word, that someone owns it: not `membersOnly`
+_OWNER_WHOLE = re.compile(r"(?i)^(user|owner|tenant|account|organi[sz]ation|org|author|creator|created_?by|member|"
+                          r"customer|workspace|team|seller|buyer|uid)s?(_?ids?)?$")
 _CONVERSIONS = {"toString", "valueOf", "toHexString", "str"}
 _WRAPPERS = {"String", "Number", "parseInt", "ObjectId"}
 
@@ -88,7 +92,14 @@ def _user_side(code: Code, fn, e) -> str:
     return "who" if _WHO.search(field) or _OWNER_FIELD.search(field) or _PARTY.search(field) else "other"
 
 
-def _traced(code: Code, where: Where, fn, e, keys: set, depth=0, seen=None) -> bool:
+def _called_by(where: Where, helper, caller, call) -> Where:
+    """The route as seen from one call: the helper's parameters are what this call gives it, and no other."""
+    out = copy.copy(where)
+    out.seen, out.callers = {}, {**where.callers, helper.id: [(caller, call)]}
+    return out
+
+
+def _traced(code: Code, where: Where, fn, e, keys: set, depth=0, seen=None, via=0) -> bool:
     """Is `e` the key the request names, or read from a record loaded by it, or by a field of such a record?"""
     seen = set() if seen is None else seen
     if not isinstance(e, dict) or depth > 8:
@@ -107,33 +118,34 @@ def _traced(code: Code, where: Where, fn, e, keys: set, depth=0, seen=None) -> b
                     if x.get("k") in ("assign", "assignx") and render(x.get("target") or {}) == path \
                             and (g.id, path) not in seen:
                         seen.add((g.id, path))
-                        if _traced(code, where, g, x.get("value"), keys, depth + 1, seen):
+                        if _traced(code, where, g, x.get("value"), keys, depth + 1, seen, via):
                             return True
         elif k == "call":
             for t in code.called(fn, d):
-                if (t.id, "return") not in seen:
-                    seen.add((t.id, "return"))
-                    if any(_traced(code, where, t, r.get("e"), keys, depth + 1, seen)
+                if (t.id, "return", id(d)) not in seen:
+                    seen.add((t.id, "return", id(d)))
+                    inside = _called_by(where, t, fn, d)
+                    if any(_traced(code, inside, t, r.get("e"), keys, depth + 1, seen, id(d))
                            for r in _walk(t.body) if r.get("k") == "return"):
                         return True
         elif k == "name" and d.get("id") not in ("req", "request", "res", "next", "ctx"):
             found = code.lookup(fn, d.get("id"))
-            if not found or (found[1].id, d.get("id")) in seen:
+            if not found or (found[1].id, d.get("id"), via) in seen:
                 continue
-            seen.add((found[1].id, d.get("id")))
+            seen.add((found[1].id, d.get("id"), via))
             what, owner, got = found
             if what == "var":
-                if any(_traced(code, where, owner, value, keys, depth + 1, seen) for value, _ in got):
+                if any(_traced(code, where, owner, value, keys, depth + 1, seen, via) for value, _ in got):
                     return True
                 continue
             given = where.arguments(owner, got[0])
-            if any(_traced(code, where, c, a, keys, depth + 1, seen) for c, a in given):
+            if any(_traced(code, where, c, a, keys, depth + 1, seen, via) for c, a in given):
                 return True
             if not given:  # a callback is given what the call it is written in answers
                 for outer in code.chain(owner)[1:2]:
                     for c in iter_calls(outer):
                         if any(a.get("k") == "func" and a.get("ref") == owner.id for a in c.get("args") or []) \
-                                and _traced(code, where, outer, c, keys, depth + 1, seen):
+                                and _traced(code, where, outer, c, keys, depth + 1, seen, via):
                             return True
     return False
 
@@ -151,14 +163,17 @@ def _walked(code: Code, where: Where, fn, e) -> tuple:
 
 
 def _anchors(code: Code, where: Where, access) -> set:
-    """The records whose fields are in the filter of what is used: a check of one of them is a check of the
-    record it leads to."""
+    """The records the filter of what is used leads to or from: by their `id`, or by a field of theirs that is
+    the id picked. A check of one of them is a check of the record used; a shared field such as a category
+    is no link."""
     out = set()
-    for _, value, f in () if access.alternative else access.keys:
+    for column, value, f in () if access.alternative else access.keys:
         value = _plain(value) or {}
         if where.client_read(f, value) is None:
             if value.get("k") == "member":
-                out.add(render(value.get("obj") or {}))
+                prop = value.get("prop") or ""
+                if prop in ("id", "_id") or column in ("", "id", "_id", "pk") and _ID_KEY.search(prop):
+                    out.add(render(value.get("obj") or {}))
             elif value.get("k") == "name":
                 out.add(value.get("id"))
     for g in where.fns:
@@ -237,16 +252,58 @@ def _exempt(code: Code, where: Where, way, fn, leaf, value: bool, keys: set) -> 
                 for c in _walk(made or {}):
                     if c.get("k") == "call" and _method(c) in READS:
                         access = _access(code, found[1], c)
-                        if access and any(where.is_user(f, v) for _, v, f in access.keys):
+                        # a membership counts for the record it was looked up with, not one the client picks
+                        if access and any(where.is_user(f, v) for _, v, f in access.keys) and any(
+                                not where.is_user(f, v) and _traced(code, where, f, v, keys)
+                                for _, v, f in access.keys):
                             return True
         return False
     if leaf.get("k") not in ("name", "member"):
         return False
     if where.is_user(fn, leaf):
         return _state(way.entry.route) == "protected" and _field(code, fn, leaf) in (None, "user")
-    if leaf.get("k") == "member" and not _OWNER_FIELD.search(leaf.get("prop") or ""):
+    if leaf.get("k") == "member" and not _OWNER_WHOLE.search(leaf.get("prop") or ""):
         return False
     return _traced(code, where, fn, leaf, keys)
+
+
+def _around(body, node, path=()) -> Optional[tuple]:
+    """(`if` statement, its branch) of every `if` that the statement holding `node` is written in."""
+    for s in body or []:
+        if not isinstance(s, dict) or not any(x is node for x in _walk(s)):
+            continue
+        inner = [(k, s.get(k)) for k in ("then", "else", "body", "catch", "finally")]
+        inner += [("case", c.get("body")) for c in s.get("cases") or []]
+        for key, block in inner:
+            if isinstance(block, list):
+                got = _around(block, node, path + (((s, key),) if s.get("k") == "if" else ()))
+                if got is not None:
+                    return got
+        return path
+    return None
+
+
+def _on_every_path(code: Code, where: Where, way, fn, node, keys: set, target, depth=0) -> bool:
+    """Is the check at `node` run on every path that reaches `target`? An `if` around it, or around the call of
+    the helper that holds it, lets a path past: that is well only when the write is skipped with it, or when
+    those who pass it by are let through anyway."""
+    for s, branch in _around(fn.body, node) or ():
+        other = s.get("else" if branch == "then" else "then")
+
+        def has(body):
+            return way._has(body, fn) or any(x is target for x in _walk(body or []))
+        if has(s.get(branch)):
+            if has(other):
+                return False
+            continue
+        if not _ensures(s.get("cond"), branch != "then",
+                        lambda leaf, value: _exempt(code, where, way, fn, leaf, value, keys)):
+            return False
+    if fn.id in way.lines or way.in_front(fn):
+        return True
+    callers = where.callers.get(fn.id, ())
+    return not callers or depth < 3 and any(
+        _on_every_path(code, where, way, c, at, keys, target, depth + 1) for c, at in callers)
 
 
 def _waited(helper, caller, call) -> bool:

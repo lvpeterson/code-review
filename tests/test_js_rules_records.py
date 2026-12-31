@@ -1327,3 +1327,65 @@ def test_a_removal_that_is_not_plain_is_review(tmp_path, js_mode, body, expected
 def test_a_helper_that_takes_the_field_out(tmp_path, js_mode, helper, expected):
     code = f"function strip(u) {{ {helper} }}\n" + _route(_LEAN + "strip(u);\nres.json(u);", "get", path="/me")
     _expect(_express(tmp_path, code), "JS-AUTHZ-006", expected, js_mode)
+
+
+# -- a shared loader, other ways out, checks under a condition -------------------
+
+_LOADER = "const getOrder = async (id) => Order.findById(id);\n"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("const o = await getOrder(req.params.id);\nif (o.owner !== req.user.id) return res.sendStatus(403);\n"
+     "await Order.findByIdAndUpdate(req.params.id, { total: 0 });", None),
+    ("const from = await getOrder(req.params.id);\nconst to = await getOrder(req.body.toId);\n"
+     "if (to.owner !== req.user.id) return res.sendStatus(403);\n"
+     "await Order.findByIdAndUpdate(req.params.id, { total: 0 });", "review"),
+])
+def test_a_shared_loader_is_followed_for_its_own_call(tmp_path, js_mode, body, expected):
+    _expect(_express(tmp_path, _LOADER + _route(body + "\nres.end();", "put")), "JS-AUTHZ-004", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("if (o.owner === req.user.id) return res.json({ order: o, canEdit: true });\nres.sendStatus(403);", None),
+    ("if (o.owner === req.user.id) return res.render('edit', { o });\nres.status(403).json({ error: 'no' });", None),
+    ("if (o.owner === req.user.id) return res.json({ order: o });\n"
+     "const { __v, ...rest } = o.toObject();\nres.json({ order: rest });", "review"),
+    ("if (o.owner === req.user.id) return res.render('edit', { o });\nres.render('show', { o });", "review"),
+    ("if (o.owner === req.user.id) return res.json(o);\nconst copy = o.toObject();\n"
+     "res.end(JSON.stringify(copy));", "review"),
+])
+def test_a_record_that_also_goes_to_others_in_another_form(tmp_path, js_mode, body, expected):
+    _expect(_express(tmp_path, _route(_LOAD + body, "get")), "JS-AUTHZ-004", expected, js_mode)
+
+
+_NOT_MINE = "if (o.owner !== req.user.id) return res.sendStatus(403);"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("if (o) {\n  " + _NOT_MINE + "\n}\n", None),
+    ("if (!req.user.isAdmin) {\n  " + _NOT_MINE + "\n}\n", None),
+    ("if (o.status === 'locked') {\n  " + _NOT_MINE + "\n}\n", "review"),
+    ("if (req.query.strict) assertOwner(o, req.user);\n", "review"),
+    ("if (o) assertOwner(o, req.user);\n", None),
+    # whole-word owner fields, and a membership of this record
+    ("if (o.membersOnly && o.owner !== req.user.id) return res.sendStatus(403);\n", "review"),
+    ("if (o.ownerId && o.owner !== req.user.id) return res.sendStatus(403);\n", None),
+    ("const m = await Order.findOne({ owner: req.user.id, org: req.body.orgId });\n"
+     "if (o.owner !== req.user.id && !m) return res.sendStatus(403);\n", "review"),
+    ("const m = await Order.findOne({ owner: req.user.id, org: o.org });\n"
+     "if (o.owner !== req.user.id && !m) return res.sendStatus(403);\n", None),
+])
+def test_a_check_stands_on_every_path(tmp_path, js_mode, body, expected):
+    code = _OWN + _route(_LOAD + body + _AFTER)
+    _expect(_express(tmp_path, code), "JS-AUTHZ-004", expected, js_mode)
+
+
+@pytest.mark.parametrize("filter_,expected", [
+    ("{ _id: req.params.id, product: p._id }", None),
+    ("{ _id: req.params.id, category: p.category }", "review"),
+])
+def test_only_a_link_of_ids_takes_a_check_to_another_record(tmp_path, js_mode, filter_, expected):
+    body = ("const p = await Product.findById(req.body.pid);\n"
+            "if (p.owner !== req.user.id) return res.sendStatus(403);\n"
+            f"await Order.findOneAndDelete({filter_});\nres.end();")
+    _expect(_express(tmp_path, _route(body)), "JS-AUTHZ-004", expected, js_mode)
