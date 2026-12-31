@@ -31,6 +31,8 @@ _ANY_HOST = re.compile(r"(?:[a-z]+|\*)://\*(?::(?:\*|\d+|\[\*\]))?")
 _SENSITIVE = ("env", "heapdump", "threaddump", "configprops", "beans", "mappings", "loggers", "httptrace",
               "httpexchanges", "shutdown", "jolokia", "gateway", "logfile", "sessions")
 _SEVERE = {"env", "heapdump", "shutdown", "jolokia", "gateway", "*"}
+_OTHER_SECURITY = ("shiro", "sa-token", "keycloak", "pac4j", "apereo", "cas-client")
+_BOOT_1 = re.compile(r"spring-boot-starter-parent</artifactId>\s*<version>1\.|springBootVersion\s*=\s*['\"]1\.")
 _VERSION = re.compile(r"v(\d{1,3})")
 _DEBUG_NAME = re.compile(r"Debug|^Test[A-Z]|Test(?:Controller|Resource|Servlet|Api|Endpoint)$")
 
@@ -106,6 +108,12 @@ def _scope(model, body) -> str:
     return state
 
 
+def _where(body) -> str:
+    """`Type.method`; an anonymous class has no name of its own."""
+    name = body.t.name
+    return body.m.name if name.startswith("$") else f"{name}.{body.m.name}"
+
+
 def _branches(body) -> set[int]:
     """ids of the nodes that run only on some paths (inside an if, switch, loop or ?:)."""
     cache = getattr(body, "_branches", None)
@@ -171,8 +179,10 @@ def _on_http(site, depth: int = 0) -> bool:
         return True
     for i, node in enumerate(site.inside):
         if node.get("k") == "lambda" and root["id"] in (node.get("params") or []):
-            outer = next((s for s in site.body.calls if i + 1 < len(site.inside)
-                          and s.node is site.inside[i + 1]), None)
+            by_node = getattr(site.body, "_by_node", None)
+            if by_node is None:
+                by_node = site.body._by_node = {id(s.node): s for s in site.body.calls}
+            outer = by_node.get(id(site.inside[i + 1])) if i + 1 < len(site.inside) else None
             return outer is not None and _on_http(outer, depth + 1)
     return False
 
@@ -225,7 +235,10 @@ def _reach(model, mod) -> list:
 
 
 def _artifacts(model, mod) -> set[str]:
-    return {a for m in _reach(model, mod) for _, a, _ in m.effective_dependencies}
+    cache = model.cache.setdefault("config_artifacts", {})
+    if mod.dir not in cache:
+        cache[mod.dir] = {a for m in _reach(model, mod) for _, a, _ in m.effective_dependencies}
+    return cache[mod.dir]
 
 
 def _any_rel(mod) -> str:
@@ -266,8 +279,14 @@ def _items(config, key: str) -> tuple[list[str], bool, object]:
 
 
 def _module_files(model, mod, *suffixes) -> list[str]:
-    return [r for r in model.all_files if r.lower().endswith(suffixes) and model.module_of(r).dir == mod.dir
-            and not _is_test_path(r[len(mod.dir) + 1:] if mod.dir else r)]
+    by_module = model.cache.get("config_files")
+    if by_module is None:
+        by_module = model.cache["config_files"] = {}
+        for r in model.all_files:
+            where = model.module_of(r).dir
+            if not _is_test_path(r[len(where) + 1:] if where else r):
+                by_module.setdefault(where, []).append(r)
+    return [r for r in by_module.get(mod.dir, ()) if r.lower().endswith(suffixes)]
 
 
 def _xml(model) -> list[tuple[str, list]]:
@@ -333,7 +352,10 @@ def _access(model, mod, path: str) -> str:
             route = Route(path, ["GET"], "<framework endpoint>", rel, 1,
                           meta={"kind": "webflux" if reactive else "spring"})
             state = auth.resolve(model, sec, route).state
-            cache[key] = state if state in ("protected", "unknown") else "public"
+            state = state if state in ("protected", "unknown") else "public"
+            if state == "public" and any(x in a for a in _artifacts(model, mod) for x in _OTHER_SECURITY):
+                state = "unknown"       # a library the security model does not read may guard it
+            cache[key] = state
         except Exception as exc:  # noqa: BLE001
             _failed(model, "configuration check (access)", exc)
             cache[key] = "unknown"
@@ -387,7 +409,10 @@ def _expr_origins(model, site, expr) -> tuple[list[str], bool, bool]:
     body = site.body
     env = security_spring._local_env(body.m)
     expr = security_spring._normalize(expr, env)
-    if isinstance(expr, dict) and expr.get("k") == "call" and expr["name"] in ("singletonList", "singleton"):
+    if isinstance(expr, dict) and expr.get("k") == "call" and (
+            expr["name"] in ("singletonList", "singleton")
+            or (expr.get("obj") is None and expr["name"] in ("asList", "of")
+                and any(i.rsplit(".", 1)[-1] in (expr["name"], "*") for i in body.f.static_imports))):
         expr = {"k": "array", "items": expr.get("args") or []}
     if isinstance(expr, dict) and expr.get("k") == "array":
         out, unread, literal = [], False, True
@@ -484,7 +509,7 @@ def _cors_code(model) -> list:
             continue
         severity, certain, what = verdict
         certain = certain and sure and _cors_proven(first)
-        out.append(_finding("JAVA-CFG-001", severity, _CORS_TITLE, f"In {body.t.name}.{body.m.name}, {what}.",
+        out.append(_finding("JAVA-CFG-001", severity, _CORS_TITLE, f"In {_where(body)}, {what}.",
                             body.f.path, _at(model, body.f.path, first.line, first.name), certain))
     return out
 
@@ -801,6 +826,14 @@ def _csrf(model, routes) -> list:
     title = "CSRF protection is off"
     for s in sites.sites(model, "csrf"):
         done = _applied(s)
+        custom = next((n for name, n in done if name == "requireCsrfProtectionMatcher"), None)
+        if custom is not None and _on_http(s) and _enabled(s.body, *_COOKIE_LOGIN) \
+                and _sure(model, s.body, custom) is not None:
+            out.append(_finding("JAVA-CSRF-001", "medium", "CSRF protection depends on a custom matcher",
+                                f"{s.body.t.name}.{s.body.m.name} limits CSRF checks to what its own matcher "
+                                "accepts. Check that it covers every state-changing request and no setting "
+                                "turns it all off.", s.file, _at(model, s.file, s.line, "requireCsrfProtectionMatcher"),
+                                False))
         off = next((n for name, n in done if name == "disable"), None)
         if off is None:
             off = next((n for name, n in done if name in ("ignoringRequestMatchers", "ignoringAntMatchers")
@@ -878,6 +911,13 @@ def _no_csrf_at_all(model, routes) -> list:
 # -- headers, HSTS, TLS ---------------------------------------------------------
 
 def _serves_html(model, mod) -> bool:
+    cache = model.cache.setdefault("config_html", {})
+    if mod.dir not in cache:
+        cache[mod.dir] = _has_pages(model, mod)
+    return cache[mod.dir]
+
+
+def _has_pages(model, mod) -> bool:
     for m in _reach(model, mod):
         if any(re.search(r"(?:^|/)(?:templates|static|webapp|META-INF/resources)/", r)
                for r in _module_files(model, m, ".html", ".ftl", ".ftlh", ".mustache", ".jsp", ".xhtml")):
@@ -889,6 +929,12 @@ def _serves_html(model, mod) -> bool:
 
 
 def _has_login(model) -> bool:
+    if "config_login" not in model.cache:
+        model.cache["config_login"] = _find_login(model)
+    return model.cache["config_login"]
+
+
+def _find_login(model) -> bool:
     return any(_enabled(b, *_COOKIE_LOGIN, "httpBasic", "oauth2ResourceServer", "x509")
                for b in _http_bodies(model)) or any(
         {k[1] for k in kids} & {"form-login", "http-basic", "oauth2-login", "x509"}
@@ -1037,6 +1083,7 @@ def _actuator(model, routes) -> list:
         if cv is None and written:
             cv = written[0]
         health, health_literal, health_cv = _setting(config, "management.endpoint.health.show-details")
+        out += _actuator_boot1(model, mod, config)
         if cv is None and health_cv is None:
             continue
         present = bool(_ACTUATOR & _artifacts(model, mod))
@@ -1093,6 +1140,28 @@ def _actuator(model, routes) -> list:
                                     health_cv.file, health_cv.line,
                                     state == "public" and present and health_literal and not separate))
     return out
+
+
+def _actuator_boot1(model, mod, config) -> list:
+    """Spring Boot 1.x serves env, heapdump and the rest by default; this setting removes their own login."""
+    off, literal, cv = _setting(config, "management.security.enabled")
+    if off != "false":
+        return []
+    base = config.get("management.context-path")
+    base = "/" + base.value.strip().strip("/") if base and "${" not in base.value else ""
+    state = _worst(_access(model, mod, f"{base.rstrip('/')}/{n}") for n in ("env", "heapdump"))
+    if state == "protected":
+        return []
+    builds = {m.build_file for m in (mod, units.modules_by_dir(model).get("")) if m and m.build_file}
+    boot1 = any(_BOOT_1.search(_text(model, b)) for b in builds)
+    present = bool(_ACTUATOR & _artifacts(model, mod))
+    what = "management.security.enabled=false removes the login of the Spring Boot 1 actuator endpoints (env, " \
+           "heapdump and others)" + (", which can be called without logging in." if state == "public" else
+                                     "; it could not be told whether the application still requires one.")
+    if not (boot1 and present):
+        what += " Check that this is Spring Boot 1 with the actuator."
+    return [_finding("JAVA-CFG-003", "high", "Actuator security is turned off", what, cv.file, cv.line,
+                     state == "public" and literal and boot1 and present and not config.get("management.port"))]
 
 
 # -- dev features ------------------------------------------------------------------
@@ -1230,9 +1299,12 @@ def _api_docs(model) -> list:
                         or sites.sites(model, "newNoIntrospectionGraphqlFieldVisibility"):
                     continue
                 on = value == "true" and literal
+                console = " DGS also serves GraphiQL unless dgs.graphql.graphiql.enabled is false." \
+                    if "dgs" in graph and _setting(config, "dgs.graphql.graphiql.enabled")[0] != "false" else ""
                 _exposed(out, _access(model, unit, path), on, "GraphQL introspection enabled",
                          "The GraphQL schema can be read through introspection" +
-                         ("" if on else ", which is on by default and no production setting turns it off") + ".",
+                         ("" if on else ", which is on by default and no production setting turns it off") + "."
+                         + console,
                          (cv.file, cv.line) if on else build)
     for mod in model.modules:
         config = _config(model, mod)

@@ -276,6 +276,33 @@ def test_cors_config(tmp_path, config, want):
     assert levels(run(tmp_path, {**app(WEB), RES: config}), "JAVA-CFG-001") == want
 
 
+def test_cors_static_import_and_shared_names(tmp_path):
+    src = mvc('registry.addMapping("/**").allowedOriginPatterns(asList("*")).allowCredentials(true);')
+    src = src.replace("import java.util.*;", "import static java.util.Arrays.asList;")
+    assert levels(run(tmp_path, {**app(WEB), SRC + "W.java": src}), "JAVA-CFG-001") == ["CERTAIN"]
+
+
+def test_csrf_custom_matcher_with_form_login_is_review(tmp_path):
+    body = "http.csrf().requireCsrfProtectionMatcher(matcher());\nhttp.formLogin();"
+    out = run(tmp_path, {**app(WEB, SECURITY), SRC + "Sec.java": chain(body)})
+    assert levels(out, "JAVA-CSRF-001") == ["REVIEW"]
+
+
+@pytest.mark.parametrize("parent,want", [("1.5.1.RELEASE", ["CERTAIN"]), ("2.7.0", ["REVIEW"])])
+def test_boot_1_actuator_without_its_login(tmp_path, parent, want):
+    parent = ("<parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId>"
+              f"<version>{parent}</version></parent>")
+    out = run(tmp_path, {**app(WEB, ACTUATOR), "pom.xml": pom(WEB, ACTUATOR, parent=parent),
+                         RES: "management.security.enabled=false\n"})
+    assert levels(out, "JAVA-CFG-003") == want
+
+
+def test_another_security_library_keeps_access_unknown(tmp_path):
+    out = run(tmp_path, {**app(WEB, DOC, "org.apache.shiro:shiro-spring"),
+                         RES: "springdoc.swagger-ui.enabled=true\n"})
+    assert levels(out, "JAVA-INV-001") == ["REVIEW"]
+
+
 # -- headers and HSTS ---------------------------------------------------------
 
 LOGIN = "http.formLogin(f -> {});\n"
