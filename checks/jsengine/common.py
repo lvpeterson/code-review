@@ -86,7 +86,7 @@ def call_sites(model, rel: str, fid: str) -> list:
 def _loaded_default(model, rel: str, callee: dict):
     """(rel, function) for `require('./x').default` and `(await import('./x')).default`: the default
     export of a file that is loaded where it is called."""
-    from checks.jsengine.bindings import export_origins
+    from checks.jsengine.bindings import export_origins, same_import
 
     obj = callee.get("obj") or {}
     while obj.get("k") == "await":
@@ -96,7 +96,7 @@ def _loaded_default(model, rel: str, callee: dict):
             or not (is_name(load, "require") or is_name(load, "import")) or not args or args[0].get("k") != "str":
         return None
     imp = next((i for i in model.ir[rel].imports if i.spec == args[0]["v"] and i.resolved), None)
-    found = export_origins(model, imp.resolved, "default") if imp else None
+    found = export_origins(model, imp.resolved, "default") if imp and len(same_import(model.ir[rel], imp)) == 1 else None
     if not found or len(found) != 1 or found[0].kind != "func" or found[0].file not in model.ir:
         return None
     f = model.ir[found[0].file].function(found[0].key)
@@ -325,6 +325,25 @@ def unrun(model, rel: str, named_as_test=None) -> bool:
     """Is `rel` a test file that the app does not load? `named_as_test` is the naming rule that
     applies, by default the wide one of `exprs.is_test_file`."""
     return (named_as_test or exprs_is_test_file)(rel) and not is_loaded(model, rel)
+
+
+def mark_test_routes(model, routes: list) -> None:
+    """Set `meta["test_code"]` on the routes that only test code makes: those written in a test file that
+    the app does not load, and those of an app made in one when the same line is also a route of another
+    app. In doubt a route is the app's own."""
+    def is_test(rel: str) -> bool:
+        kind = load_kind(model, rel)
+        return kind is None and exprs_is_test_file(rel) or kind == "doubt" and is_test_file(rel)
+
+    def made_in(route) -> str:
+        root = str(route.meta.get("router") or "").split(">")[0]
+        return next((r for r in (root.rsplit(":", n)[0] for n in range(1, root.count(":") + 1)) if r in model.ir), route.file)
+
+    own = {(r.file, r.line) for r in routes if not r.meta.get("router_unresolved")
+           and not is_test(r.file) and not is_test(made_in(r))}
+    for r in routes:
+        if is_test(r.file) or is_test(made_in(r)) and (r.file, r.line) in own:
+            r.meta["test_code"] = True
 
 
 def route_gap(model, rel: str, line: int, why: str) -> None:

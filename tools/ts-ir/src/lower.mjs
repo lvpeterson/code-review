@@ -29,7 +29,8 @@ export function lowerFile(ts, S, entry, rel) {
       ? nm.text : null;
 
   function addImport(node, spec, names) {
-    imports.push({ spec, resolved: S.resolveSpec(group, spec, rel).resolved, line: line(node), names });
+    // one record per file: tsconfigs that share this file may give an alias to different files
+    for (const resolved of S.resolveAll(group, spec, rel)) imports.push({ spec, resolved, line: line(node), names });
   }
 
   // Bind a require()/import() result to declared names; returns the import `names`.
