@@ -15,7 +15,7 @@ from checks.php.wordpress_access import Code
 AJAX, AJAX_OPEN, POST, POST_OPEN = "wp_ajax_", "wp_ajax_nopriv_", "admin_post_", "admin_post_nopriv_"
 # hooks that run on every request of their kind, in whose handlers the request may be acted on
 EARLY = ("admin_init", "init", "template_redirect", "wp_loaded", "parse_request", "shutdown", "plugins_loaded",
-         "setup_theme", "after_setup_theme", "wp", "send_headers", "parse_query")
+         "setup_theme", "after_setup_theme", "wp", "send_headers", "parse_query", "widgets_init")
 # filters by which a REST request can be refused before its route is run
 _REST_FILTERS = ("rest_authentication_errors", "rest_pre_dispatch", "rest_request_before_callbacks")
 _HOOKS = (AJAX_OPEN, AJAX, POST_OPEN, POST)

@@ -386,5 +386,20 @@ def test_the_texts_say_that_wordpress_own_escaping_is_not_known(tmp_path):
                                       "$wpdb->query($wpdb->prepare('DELETE FROM t WHERE id = %d', $_GET['id']));"))
     note = " ".join(result.notes)
     assert "$wpdb->prepare()" in note and "stays reported" in note
+    assert "get_results()" in note
     text = next(f.description for f in result.findings if f.check_id == "LANG-COV-001")
     assert "The routes of WordPress were listed" in text and "none is called protected" in text
+
+
+@pytest.mark.parametrize("handler_", ["function () { register_widget('W'); }", "'h'"])
+def test_a_widget_that_acts_on_the_request_when_it_is_made(tmp_path, handler_):
+    result = plugin(tmp_path, f"add_action('widgets_init', {handler_});\nfunction h() {{ register_widget(W::class); }}\n"
+                              "class W extends WP_Widget { function __construct() {"
+                              " if (isset($_POST['x'])) update_option('a', $_POST['x']); } }\n")
+    path = "hook:widgets_init"
+    assert state(result, path) == "unknown" and finding(result, path) == "review"
+
+
+def test_a_widgets_init_handler_that_surely_does_not_read_the_request_is_left_out(tmp_path):
+    result = plugin(tmp_path, "add_action('widgets_init', function () { register_sidebar(['id' => 'a']); });\n")
+    assert not [r for r in result.routes if r.path == "hook:widgets_init"]
