@@ -561,5 +561,5 @@ def test_many_functions(tmp_path, ts_helper):
     found = taint.flows(model, routes, SINKS, sanitizers=(), models=())
     took = time.perf_counter() - start
     print(f"2000 functions: {took:.1f}s, {len(found)} flows, {len(taint.gaps(model))} gaps")
-    assert took < 60 and [f.file for f in found] == ["m19.js"] and found[0].source
+    assert took < 60 and [f.file for f in found] == ["m19.js"] and found[0].source and not taint.gaps(model)
     project.reset_cache()

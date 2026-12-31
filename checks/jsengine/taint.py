@@ -10,7 +10,7 @@ says why; a sink whose value is neither constant nor traced is reported without 
 """
 from __future__ import annotations
 
-from collections import deque
+from heapq import heappop, heappush
 
 from checks.jsengine import project
 from checks.jsengine import taint_values as V
@@ -21,7 +21,7 @@ from checks.jsengine.taint_types import Flow, Model, Sanitizer, Sink
 from checks.jsengine.taint_guards import narrow, path_of
 from checks.jsengine.ir import _walk
 
-MAX_WALKS = 12  # walks of one function before the fixed point gives up on it
+MAX_WALKS = 40  # walks of one function before the fixed point gives up on it
 NODE_BUDGET = 4_000_000  # expressions and statements evaluated for one project
 MAX_EXPR_DEPTH = 120
 MAX_FLOWS_PER_SITE = 20
@@ -101,24 +101,30 @@ class Solver:
         self.gaps: dict = {}
         self.collect = False
         self.nodes = 0
-        self.queue: deque = deque()
+        self.queue: list = []  # positions in `order`
         self.queued: set = set()
+        self.order = self.program.order()
+        self.position = {fid: i for i, fid in enumerate(self.order)}
 
     # -- the fixed point ------------------------------------------------------
 
     def queue_up(self, fid):
         if fid not in self.queued and fid in self.program.functions:
             self.queued.add(fid)
-            self.queue.append(fid)
+            heappush(self.queue, self.position[fid])
 
     def solve(self):
-        order = self.program.order()
-        for fid in order:
-            self.queue_up(fid)
+        order = self.order
         walks: dict = {}
         try:
+            # module bodies once first, for the names they set up
+            for rel in sorted(self.model.ir):
+                if self.program.top(rel) in self.program.functions:
+                    self.walk(self.program.top(rel))
+            for fid in order:
+                self.queue_up(fid)
             while self.queue:
-                fid = self.queue.popleft()
+                fid = order[heappop(self.queue)]
                 self.queued.discard(fid)
                 walks[fid] = walks.get(fid, 0) + 1
                 if walks[fid] > MAX_WALKS:

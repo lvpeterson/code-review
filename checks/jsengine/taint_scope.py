@@ -68,12 +68,22 @@ class Program:
         return self.model.ir[rel].top
 
     def order(self) -> list:
-        """Module bodies first, for the names they set up, then inner functions before outer ones."""
-        out, tops = [], []
-        for rel in sorted(self.model.ir):
-            for fn in reversed(self.model.ir[rel].functions):
-                (tops if fn.id == self.top(rel) else out).append(fn.id)
-        return tops + out
+        """Inner functions before outer ones, imported files before those that import them, module
+        bodies last."""
+        files, seen = [], set()
+        for root in sorted(self.model.ir):
+            stack = [(root, False)]
+            while stack:
+                rel, done = stack.pop()
+                if done:
+                    files.append(rel)
+                elif rel not in seen:
+                    seen.add(rel)
+                    stack.append((rel, True))
+                    stack += [(i.resolved, False) for i in reversed(self.model.ir[rel].imports)
+                              if i.resolved in self.model.ir and i.resolved not in seen]
+        out = [fn.id for rel in files for fn in reversed(self.model.ir[rel].functions) if fn.id != self.top(rel)]
+        return out + [self.top(rel) for rel in files]
 
     def _declare(self, fid, rel, fn):
         syms, names = set(), {}
