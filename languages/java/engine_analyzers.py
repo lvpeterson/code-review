@@ -17,7 +17,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from checks.javaengine import (entry_points, frameworks, project, routes_jaxrs, routes_servlet,
-                               routes_spring, rules_auth, rules_coverage, rules_taint)
+                               routes_spring, rules_auth, rules_coverage, rules_session,
+                               rules_taint)
 from checks.javaengine.findings import java_finding
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
@@ -31,6 +32,7 @@ _NOT_SPRING = ("Only routes, authentication and injection (SQL, command, path, S
 
 # Rule modules without a flow of their own: (name, check(model, routes) -> findings, what is missing if it crashes).
 RULE_MODULES: tuple = (
+    ("rules_session", rules_session.check, "cookie, session, token and password storage checks are missing"),
 )
 
 

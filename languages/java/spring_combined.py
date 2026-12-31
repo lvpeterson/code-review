@@ -12,13 +12,14 @@ from core.registry import register
 from . import engine_analyzers, spring_analyzer
 
 # The older rules the engine does itself: AUTH-001 (JAVA-AUTHZ-001) and AUTH-002 (JAVA-AUTHZ-003).
-# CSRF, actuator and cookie flags (AUTH-003..006) have no engine rule, so they stay.
+# CSRF and actuator findings (AUTH-003..005) have no engine rule, so they stay. Cookie flags (AUTH-006) are
+# dropped only where JAVA-SESS-001 is on the same line (below).
 REPLACED = {"AUTH-001", "AUTH-002"}
 
 # The older presence checks and the engine rule that follows the flow. An older finding is dropped only
 # where the engine reports the same kind of flaw on the same line; every other one stays.
 SAME_FLAW = {"CMD-001": "JAVA-INJ-003", "PATH-001": "JAVA-PATH-001", "SSRF-001": "JAVA-SSRF-001",
-             "SQLI-001": "JAVA-INJ-001"}
+             "SQLI-001": "JAVA-INJ-001", "AUTH-006": "JAVA-SESS-001"}
 
 _PARSER_CHECKS = (
     "IDOR (IDOR-001), request validation (VALID-001/002), mass assignment (MASS-001), sort field "
