@@ -25,6 +25,7 @@ from checks.jsengine.ir import _walk
 
 MAX_WALKS = 40  # walks of one function before the fixed point gives up on it
 NODE_BUDGET = 4_000_000  # expressions and statements evaluated for one project
+JOIN_BUDGET = 40_000_000  # traces joined, whatever the number of nodes
 MAX_EXPR_DEPTH = 120
 MAX_FLOWS_PER_SITE = 20
 _TURNS = {1: 6, 2: 2}  # walks of a loop body, by how deeply it is nested
@@ -109,6 +110,7 @@ class Solver:
         self.gaps: dict = {}
         self.collect = False
         self.nodes = 0
+        self.join_limit = V.Work.done + JOIN_BUDGET
         self.queue: list = []  # positions in `order`
         self.queued: set = set()
         self.order = self.program.order()
@@ -158,6 +160,7 @@ class Solver:
             if not self.collect:  # what is known so far is still reported
                 self.collect = True
                 self.nodes = -NODE_BUDGET // 4
+                self.join_limit = V.Work.done + JOIN_BUDGET // 4
                 try:
                     for fid in order:
                         self.walk(fid)
@@ -171,7 +174,7 @@ class Solver:
 
     def tick(self, n=1):
         self.nodes += n
-        if self.nodes > NODE_BUDGET:
+        if self.nodes > NODE_BUDGET or V.Work.done > self.join_limit:
             raise _Budget()
 
     def read_cell(self, frame, key) -> V.Val:

@@ -853,3 +853,35 @@ def test_nest_response_is_a_sink_receiver(tmp_path, js_mode, kind, package):
     model = _model(tmp_path, files)
     found = taint.flows(model, routes_nestjs.discover(model)[0], ANSWER_SINKS, sanitizers=(), models=())
     assert found and found[0].source and found[0].certain == (js_mode == "helper"), found
+
+
+def _constraints(cases, sink=""):
+    """A loop around a large `switch` that fills one object from many parts of another, with calls to itself."""
+    body = "".join(
+        f"      case '$c{i}': {{\n        const s = constraint[key];\n        if (s && s.p{i}) {{ answer[key] = s.p{i}.q; "
+        f"answer.k{i} = {{ a: s.p{i}, b: [s.x, answer.k{i - 1}] }}; }} else {{ answer.j{i} = conv(s, field); }}\n"
+        f"        break;\n      }}\n" for i in range(1, cases))
+    return HEAD + ("function conv(constraint, field) {\n  const answer = {};\n  for (const key in constraint) {\n"
+                   "    switch (key) {\n" + body + "    }\n  }\n" + sink + "  return answer;\n}\n"
+                   "app.post('/a', (req, res) => { const r = conv(req.body, req.query.f); exec(r.k3.a); });\n")
+
+
+def test_a_large_switch_that_fills_one_object_is_read_quickly(tmp_path, js_mode):
+    start = time.process_time()
+    found = _flows(tmp_path, _constraints(60))
+    assert time.process_time() - start < 15
+    assert _verdict(found) == "review"
+
+
+def test_merged_values_keep_what_reaches_a_sink(tmp_path, js_mode):
+    assert _verdict(_flows(tmp_path / "in", _constraints(40, "  exec(answer.k7.b);\n"))) in ("certain", "review")
+    # what is stored beside the many values can still be used
+    kept = "const h = { run: exec, n: 1 };\n" + "".join(f"h.v{i} = req.body.a{i}.b{i};\n" for i in range(200))
+    assert _verdict(_flows(tmp_path / "beside", _app(kept + "if (req.query.z) { h.v1 = req.query.y; }\nh.run(h.v1);"))) != "none"
+
+
+def test_too_much_joining_leaves_a_gap(tmp_path, js_mode, monkeypatch):
+    monkeypatch.setattr(taint, "JOIN_BUDGET", 50)
+    model = _model(tmp_path, {"app.js": _constraints(20)})
+    taint.flows(model, routes_express.discover(model)[0], SINKS, sanitizers=SANITIZERS, models=MODELS)
+    assert taint.gaps(model)

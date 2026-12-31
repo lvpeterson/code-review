@@ -12,6 +12,7 @@ MAX_STEPS = 10
 MAX_PATH = 4
 MAX_FIELDS = 40
 MAX_DEPTH = 4
+MAX_WEIGHT = 150  # traces and properties in one value; a heavier one is made coarser
 
 ANY, STRMAP, TEXT = "any", "strmap", "text"  # shape: anything | object of strings | a string
 NOT_LITERAL = object()
@@ -42,7 +43,7 @@ def add(into: dict, t: Trace) -> None:
 
 
 class Val:
-    __slots__ = ("traces", "unk", "fields", "closed", "obj", "funcs", "syms", "cls", "lit")
+    __slots__ = ("traces", "unk", "fields", "closed", "obj", "funcs", "syms", "cls", "lit", "heavy", "coarse")
 
     def __init__(self, traces=None, unk=None, fields=None, closed=False, obj=None, funcs=frozenset(),
                  syms=frozenset(), cls=frozenset(), lit=NOT_LITERAL):
@@ -55,11 +56,14 @@ class Val:
         self.syms = syms  # (package, member path) it may be, or be an instance of
         self.cls = cls  # (file, class name, line) it may be, or be an instance of
         self.lit = lit
+        self.heavy = None  # its weight, once asked for
+        self.coarse = False  # made coarser once: it stays so, or it would never settle
 
     def with_(self, **kw) -> "Val":
         v = Val.__new__(Val)
         for s in Val.__slots__:
             setattr(v, s, kw[s] if s in kw else getattr(self, s))
+        v.heavy = None
         return v
 
     def __repr__(self):
@@ -77,6 +81,46 @@ def traced(t: Trace) -> Val:
     return Val({t.key: t})
 
 
+class Work:
+    """How much joining was done; the solver holds it against its work limit."""
+    done = 0
+
+
+def weight(v: Val) -> int:
+    if v.heavy is None:
+        v.heavy = len(v.traces) + sum(1 + weight(f) for f in (v.fields or {}).values())
+    return v.heavy
+
+
+MERGED = "too many values come together here to follow each one"
+
+
+def _merged(traces: dict) -> dict:
+    """One trace for each parameter and for each part of the request, less precise and in doubt."""
+    out: dict = {}
+    for t in traces.values():
+        src = t.src if t.src[0] == "p" else ("s", ".".join(t.src[1].split(".")[:2]))
+        old = out.get(src)
+        clean = t.clean if old is None else t.clean & old.clean
+        first = t if old is None else better(old, t)
+        out[src] = first._replace(src=src, path=(), clean=clean, shape=ANY, doubts=first.doubts | {MERGED})
+    return {t.key: t for t in out.values()}
+
+
+def coarser(v: Val) -> Val:
+    """`v` with its properties kept one level deep and its traces merged: nothing in it is lost."""
+    def leaf(f):
+        traces, unk = flatten(f)
+        return f.with_(traces=_merged(traces), unk=unk or MERGED, fields=None, closed=False, lit=NOT_LITERAL)
+
+    fields = {k: leaf(f) for k, f in v.fields.items()} if v.fields is not None else None
+    out = v.with_(traces=_merged(v.traces), fields=fields, lit=NOT_LITERAL)
+    if weight(out) > MAX_WEIGHT:
+        out = leaf(v)
+    out.coarse = True
+    return out
+
+
 def join(a: Val, b: Val, depth: int = 0) -> Val:
     if a is b:
         return a
@@ -85,6 +129,7 @@ def join(a: Val, b: Val, depth: int = 0) -> Val:
     if _empty(b):
         return a
     traces = dict(a.traces)
+    Work.done += 1 + len(traces) + len(b.traces)
     for t in b.traces.values():
         add(traces, t)
     fields = None
@@ -93,14 +138,21 @@ def join(a: Val, b: Val, depth: int = 0) -> Val:
         if depth < MAX_DEPTH:
             names = list(a.fields or ()) + [k for k in (b.fields or ()) if k not in (a.fields or ())]
             for name in names[:MAX_FIELDS]:
-                fields[name] = join(member(a, name), member(b, name), depth + 1)
+                if a.fields and b.fields and name in a.fields and name in b.fields:
+                    # as stored: what "*" may add is joined under its own name, and equal parts stay one object
+                    fields[name] = join(a.fields[name], b.fields[name], depth + 1)
+                else:
+                    fields[name] = join(member(a, name), member(b, name), depth + 1)
         else:
             for side in (a, b):
                 for f in (side.fields or {}).values():
                     for t in flatten(f)[0].values():
                         add(traces, t)
-    return Val(traces, a.unk or b.unk, fields, a.closed and b.closed, a.obj or b.obj, a.funcs | b.funcs,
-               a.syms | b.syms, a.cls | b.cls, a.lit if a.lit is not NOT_LITERAL and a.lit == b.lit else NOT_LITERAL)
+    out = Val(traces, a.unk or b.unk, fields, a.closed and b.closed, a.obj or b.obj, a.funcs | b.funcs,
+              a.syms | b.syms, a.cls | b.cls, a.lit if a.lit is not NOT_LITERAL and a.lit == b.lit else NOT_LITERAL)
+    if depth == 0 and (a.coarse or b.coarse or weight(out) > MAX_WEIGHT):
+        return coarser(out)
+    return out
 
 
 def _empty(v: Val) -> bool:
