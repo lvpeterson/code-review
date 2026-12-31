@@ -14,6 +14,7 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from core.fsutil import _SKIP_DIRS, walk_files
 from core.models import Finding
 
 from checks.javaengine import gradle, maven_version, sca_deps
@@ -30,6 +31,8 @@ MAX_DATA_BYTES = 16 * 1024 * 1024
 MAX_JAR_BYTES = 100 * 1024 * 1024
 MAX_ENTRY_BYTES = 64 * 1024
 MAX_NAMES = 8
+MAX_JAR_LIBRARIES = 1000
+_VENDORED = frozenset({"vendor", "dist", "obj"})
 _SEVERITY = {"critical": "high", "high": "high", "moderate": "medium", "low": "low", "unknown": "medium"}
 _LETTERS = {"c": "critical", "h": "high", "m": "moderate", "l": "low", "u": "unknown"}
 _RANK = {"low": 0, "medium": 1, "high": 2}
@@ -218,6 +221,8 @@ def _unresolved(inv, packages: dict) -> list:
         if got.unresolved:
             parts.append(f"{len(set(got.unresolved))} dependency version(s) could not be resolved: "
                          f"{_listed(got.unresolved)}")
+        if got.notations:
+            parts.append(f"these dependency notations were not resolved: {_listed(got.notations)}")
         if got.unreadable:
             parts.append(f"the build could not be read ({got.unreadable})")
         text = "; ".join(parts) + ". Known vulnerabilities were not checked for these."
@@ -606,9 +611,10 @@ def jar_finding(title: str, text: str, rel: str, single: bool = False) -> Findin
                     "confirm where each comes from and that it is current")
 
 
-def read_jar(path) -> tuple[list, str]:
+def read_jar(path, unread: list | None = None) -> tuple[list, str]:
     """(Maven coordinates inside the jar, "name version" from its manifest). Reads the directory and small entries
-    only; anything corrupt or too large gives ([], "")."""
+    only; anything corrupt or too large gives ([], ""). What is left unread inside an opened jar goes to
+    `unread`."""
     coords: list = []
     manifest = ""
     try:
@@ -621,19 +627,30 @@ def read_jar(path) -> tuple[list, str]:
                 with jar.open(info) as stream:
                     return stream.read(MAX_ENTRY_BYTES).decode("utf-8", "replace")
 
+            nested = bad = more = 0
             for info in jar.infolist():
                 name = info.filename
-                if name.startswith("META-INF/maven/") and name.endswith("/pom.properties") and len(coords) < 50:
+                nested += name.lower().endswith((".jar", ".war"))
+                if name.startswith("META-INF/maven/") and name.endswith("/pom.properties"):
+                    if len(coords) >= MAX_JAR_LIBRARIES:
+                        more += 1
+                        continue
                     got = dict(line.split("=", 1) for line in read(info).splitlines()
                                if "=" in line and not line.startswith("#"))
                     if got.get("groupId") and got.get("artifactId") and got.get("version"):
                         coords.append((got["groupId"].strip(), got["artifactId"].strip(), got["version"].strip()))
+                    else:
+                        bad += 1
                 elif name == "META-INF/MANIFEST.MF":
                     got = dict(line.split(": ", 1) for line in read(info).splitlines() if ": " in line)
                     title = got.get("Implementation-Title") or got.get("Bundle-SymbolicName") or ""
                     version = got.get("Implementation-Version") or got.get("Bundle-Version") or ""
                     if title and version:
                         manifest = f"{title.strip()[:80]} {version.strip()[:40]}"
+            if unread is not None:
+                unread += [text for count, text in (
+                    (more, f"{more} more libraries not read"), (bad, f"{bad} pom.properties not read"),
+                    (nested, f"{nested} archive(s) inside not opened")) if count]
     except Exception:      # not a zip, truncated, encrypted, unknown compression: an unidentified jar
         return [], ""
     return coords, manifest
@@ -667,34 +684,73 @@ def _system_dependencies(model, texts) -> tuple[list, set]:
     return out, paths
 
 
+def _own_name(rel: str, coords: list) -> bool:
+    """The jar is named after one of the libraries it names (`name.jar` or `name-1.2...jar`)."""
+    stem = posixpath.basename(rel)[:-4].lower()
+    names = {a.lower() for _g, a, _v in coords}
+    return stem in names or any(stem[i] == "-" and stem[i + 1:i + 2].isdigit() and stem[:i] in names
+                                for i in range(min(len(stem), 200)))
+
+
+def _vendored(model) -> list:
+    """Jars in the folders the scanner does not walk (vendor, dist): they are named, not opened."""
+    known = set(model.all_files)
+    out = []
+    for path in walk_files(model.root, (_SKIP_DIRS - _VENDORED) | BUILD_OUTPUT):
+        if path.suffix.lower() == ".jar":
+            rel = path.relative_to(model.root).as_posix()
+            if rel not in known and not not_counted(rel):
+                out.append(rel)
+    return out
+
+
 def _jars(model, texts, packages: dict) -> tuple[list, bool, list]:
     """(findings, whether a jar names a library, libraries inside jars that could not be compared)."""
     out, system = _system_dependencies(model, texts)
     uncompared: list = []
     unknown: dict = {}                                # folder -> [(path, manifest text)]
+    partly: dict = {}                                 # folder -> [(path, what was not checked in the jar)]
     identified = False
     for rel in model.all_files:
         if not rel.lower().endswith(".jar") or not_counted(rel):
             continue
-        coords, manifest = read_jar(model.root / rel)
+        unread: list = []
+        coords, manifest = read_jar(model.root / rel, unread)
+        folder = posixpath.dirname(rel)
         if coords:
             identified = True
             why = "" if len(coords) == 1 else "the jar bundles several libraries"
+            if not _own_name(rel, coords):
+                unread.insert(0, "its own content, which is named as none of the libraries in it")
+                why = why or "the jar is not named after this library, which may be only a part of it"
             for group, artifact, version in coords:
                 name = f"{group}:{artifact}"
                 if name not in packages or not maven_version.parse(version):
                     uncompared.append(f"{name} {version[:40]} ({rel})")
                 hits = _hits(packages.get(name, []), version)
                 if hits:
-                    out.append(_advisory(name, version, hits, rel, 1, why))
+                    # at the folder: a report quotes the lines of a finding's file, and a jar is not text
+                    finding = _advisory(name, version, hits, folder or ".", 1, why)
+                    finding.description = f"Inside {rel}: {finding.description}"
+                    out.append(finding)
         elif rel not in system:
-            unknown.setdefault(posixpath.dirname(rel), []).append((rel, manifest))
-    for folder, jars in unknown.items():
-        listed = _listed([r + (f" (manifest says {m})" if m else "") for r, m in jars])
-        out.append(jar_finding(
-            f"Unidentified jar files committed: {folder or '.'}",
-            f"{len(jars)} jar file(s) with no Maven coordinates inside: {listed}. Their versions and known "
-            "vulnerabilities were not checked.", jars[0][0]))
+            unknown.setdefault(folder, []).append((rel, manifest))
+        if unread:
+            partly.setdefault(folder, []).append((rel, f"{rel}: {', '.join(unread)}"))
+    for rel in _vendored(model):
+        partly.setdefault(posixpath.dirname(rel), []).append(
+            (rel, f"{rel}: not opened, in a folder of third-party files"))
+    for folder in dict.fromkeys([*unknown, *partly]):
+        jars, rest = unknown.get(folder, []), partly.get(folder, [])
+        text = []
+        if jars:
+            listed = _listed([r + (f" (manifest says {m})" if m else "") for r, m in jars])
+            text.append(f"{len(jars)} jar file(s) with no Maven coordinates inside: {listed}. Their versions and "
+                        "known vulnerabilities were not checked.")
+        if rest:
+            text.append(f"Known vulnerabilities were not checked for: {_listed([t for _, t in rest])}.")
+        title = "Unidentified jar files committed" if jars else "Jar files not fully checked"
+        out.append(jar_finding(f"{title}: {folder or '.'}", " ".join(text), (jars or rest)[0][0]))
     return out, identified, uncompared
 
 
@@ -727,6 +783,15 @@ def _not_covered(model, inv, packages: dict, jar_uncompared: list) -> list:
     return out
 
 
+def _partly_read() -> set:
+    """The packages for which some advisory records could not be read when the data was built."""
+    try:
+        got = _json(ADVISORY_PATH).get("partly_read")
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return set()
+    return {n for n in got if isinstance(n, str)} if isinstance(got, list) else set()
+
+
 def check(model, routes) -> list[Finding]:
     texts = sca_deps.Texts(model.root)
     boot_table, notes = load_boot()
@@ -740,16 +805,24 @@ def check(model, routes) -> list[Finding]:
     if inv.both:
         notes.append(f"{_listed(inv.both)}: both a Maven and a Gradle build; dependency versions and lines were "
                      "read from the Maven one only.")
-    if inv.any_dependency or named_jars or inv.boot or inv.test_deps or inv.parents:
+    if inv.any_dependency or named_jars or inv.boot or inv.test_deps or inv.parents or inv.unread:
         notes += advisory_notes
+        gaps = list(inv.unread)
+        partial = _partly_read()
+        partial = [d.name for d in inv.deps if d.name in partial]
+        if partial:
+            gaps.append(f"Some advisory records could not be read for: {_listed(partial)}.")
+        gaps += [n for n in dict.fromkeys([*notes, *eol_notes])
+                 if "advisory rows were skipped" in n or "table could not be read" in n]
         text = ""
         if missing:
             text = (f"The dependencies of this project were not compared with any advisory: {missing}. This is not "
                     "a clean result.")
             if jar_uncompared:
                 text += f" Libraries named inside committed jars: {_listed(jar_uncompared)}."
+            text = " ".join([text, *gaps])
         else:
-            parts = _not_covered(model, inv, packages, jar_uncompared)
+            parts = _not_covered(model, inv, packages, jar_uncompared) + gaps
             if parts:
                 text = f"{' '.join(parts)} This is not a clean result. {head}"
         if text:

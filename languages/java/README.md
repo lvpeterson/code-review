@@ -347,10 +347,12 @@ counts the unfinished methods.
 
 Read from the build files, `gradle/libs.versions.toml`, wrapper properties,
 Dockerfiles and the jar files in the tree. Nothing is run or downloaded.
+What could not be read (a dependency notation, a module, a jar or a part of one,
+a damaged data table) is named in a `JAVA-SCA-003` or `JAVA-SCA-006` finding.
 
 | Id | What it reports | REVIEW when |
 |---|---|---|
-| JAVA-SCA-001 | A version with a known advisory in the bundled data (also a committed jar that names its Maven coordinates) | the version may not be the one used: a profile, a Gradle platform or constraint, `dependencyManagement` only, a Boot version that a property or another BOM may change |
+| JAVA-SCA-001 | A version with a known advisory in the bundled data (also a committed jar that names its Maven coordinates) | the version may not be the one used: a profile, a Gradle platform or constraint, `dependencyManagement` only, a Boot version that a property or another BOM may change; a `provided` or `system` scope; a profile gives the version property another value; an applied script, convention plugin or force rule may change it; other dependencies of the module were not read; a Gradle build beside the POM; a jar that bundles several libraries or is not named after the one it names |
 | JAVA-SCA-002 | Spring Boot, Spring Framework or Java past its end of support (`data/java_eol.json`) | a Java compile level or tool setting; only a Dockerfile's final `FROM` is certain |
 | JAVA-SCA-003 | Versions that could not be checked, one per module (also ranges and dynamic versions); and one per scan that names what was not compared: everything while there is no advisory data, else packages the data does not cover, test dependencies and parent POMs from outside | always |
 | JAVA-SCA-004 | Dynamic versions (`1.+`, `LATEST`, version ranges) and outside `SNAPSHOT`s | the build is itself a `SNAPSHOT`, a lockfile exists, or the declaration may not apply |
@@ -390,11 +392,14 @@ What can be missed:
 - Servlet and Jakarta EE API levels are not judged for end of life. The dates are
   those of [endoflife.date](https://endoflife.date/) on 2026-12-30 (open-source
   support for Spring); for an old line "before or in" is all the table claims.
-- Jars under build output or test folders are neither counted nor opened; jars
-  larger than 100 MB are not opened, nor archives inside a jar. The wrapper jars
-  are not counted or verified. Where no Java analyzer ran, only the names of the
-  jars are read, and folders the scanner skips (`vendor`, `dist` and the like)
-  are not looked into. With `--language` set to another language nothing is said. Gradle
+- Jars under build output, test folders and `node_modules` are neither counted
+  nor opened. Jars larger than 100 MB and archives inside a jar are named, not
+  opened, as are jars under `vendor` and `dist`. The wrapper jars are not counted
+  or verified. Where no Java analyzer ran, only the names of the jars are read.
+  With `--language` set to another language nothing is said.
+- Version rules of external (published) Gradle plugins, Maven `settings.xml` and
+  command-line properties are not seen. A repository address that is not read and
+  a Java level written as an unresolved property are not reported. Gradle
   verification metadata and Maven checksum policy are not checked.
 
 ## What's not covered at all

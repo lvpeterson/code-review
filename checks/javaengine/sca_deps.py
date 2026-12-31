@@ -31,7 +31,15 @@ _BOOT_VERSION = (
 _OVERRIDE = re.compile(r"""\[\s*["'][\w.\-]+\.version["']\s*\]\s*=""")
 _PLATFORM = re.compile(r"""\b(?:enforcedPlatform|resolutionStrategy|constraints|mavenBom|dependencyManagement)\b"""
                        r"""|\bplatform(?:\s*[("']|\s+[A-Za-z_]\w*[.(:])""")
-_TEST_CONFIG = re.compile(r"\s*(?:test|testFixtures|androidTest|integrationTest)"
+_FORCE = re.compile(r"""\b(?:forcedModules|eachDependency|useVersion|useTarget|substitute|strictly)\b"""
+                    r"""|\bforce\b\s*(?:=\s*true|[(\["'])""")
+_APPLY_FROM = re.compile(r"\bapply\s*\(?\s*from\b")
+_BUILD_NAMES = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
+_NOTATIONS = ": dependency notations not resolved: "
+CHANGED = "an applied script, a convention plugin or a force rule may change the version"
+UNREAD = "some of the build's dependencies were not read, and they may change the version"
+BROKEN = "the build could not be read fully"
+_TEST_CONFIG = re.compile(r"(?:^|[{;])\s*(?:test|testFixtures|androidTest|integrationTest)"
                           r"(?:Implementation|Compile|CompileOnly|Runtime|RuntimeOnly|Api|AnnotationProcessor)\b")
 _COORDINATE = re.compile(r"""["']([\w.\-]{1,100}:[\w.\-]{1,100})""")
 _ONE_VERSION = re.compile(r"\[([^,\[\]()]+)\]")
@@ -72,6 +80,7 @@ class ModuleDeps:
     unresolved: list = field(default_factory=list)    # names whose version text cannot be resolved
     boms: list = field(default_factory=list)          # "group:artifact:version" that supply versions
     unreadable: str | None = None
+    notations: list = field(default_factory=list)     # dependency notations that were not resolved
 
 
 @dataclass
@@ -83,6 +92,7 @@ class Inventory:
     both: list = field(default_factory=list)          # dirs with a POM and a Gradle build: the POM is read
     test_deps: list = field(default_factory=list)     # test-scope dependencies: never compared
     parents: list = field(default_factory=list)       # parent POMs outside the repository (not Spring Boot's)
+    unread: list = field(default_factory=list)        # sentences: other parts of the build that were not read
 
 
 def in_tests(rel: str) -> bool:
@@ -155,6 +165,10 @@ def _dependency_elements(pom, path: str):
 class _Maven:
     def __init__(self, model, texts: Texts, inv: Inventory, boot_table: dict):
         self.texts, self.inv, self.table = texts, inv, boot_table
+        self.broken = {m.dir for m in model.modules if m.build_unreadable}
+        present = set(model.all_files)
+        self.beside = {m.dir for m in model.modules
+                       if any(posixpath.join(m.dir, n) in present for n in _BUILD_NAMES[:2])}
         self.poms: dict = {}
         self.files: dict = {}
         for m in model.modules:
@@ -202,6 +216,29 @@ class _Maven:
         def resolve(text: str) -> str | None:
             got = _subst(text, props).strip()
             return got if got and "${" not in got else None
+
+        other: dict = {}                              # property -> the values profiles give it
+        for c in chain:
+            for profiles in _children(self.poms[c], "profiles"):
+                for p in _children(profiles, "profile"):
+                    for name, value in _pom_properties(p).items():
+                        other.setdefault(name, set()).add(value)
+
+        def shaky(text: str) -> bool:
+            """A profile gives a property of this version text another value (also through another property)."""
+            todo, done = re.findall(r"\$\{([^{}$]*)\}", text or ""), set()
+            while todo:
+                name = todo.pop()
+                if name in done:
+                    continue
+                done.add(name)
+                if other.get(name, set()) - {props.get(name)}:
+                    return True
+                todo += re.findall(r"\$\{([^{}$]*)\}", props.get(name) or "")
+            return False
+
+        cause = (BROKEN if d in self.broken else
+                 "a Gradle build beside the POM was not read and may use another version" if d in self.beside else "")
 
         boms: list = []                               # (name, version or None, file, line)
         top = chain[-1]
@@ -264,11 +301,15 @@ class _Maven:
 
         got_module = ModuleDeps(d, self.files[d], boms[0][3] if boms and boms[0][2] == self.files[d] else 1,
                                 boms=[f"{n}:{v or '?'}" for n, v, *_ in boms])
+        got_module.unresolved += [n for n, got, *_ in boms
+                                  if not got and n.startswith(_BOOT + ":spring-boot-")]
         names = set()
         for el, profile, c in declared:
             g = resolve(_child_text(el, "groupId") or "") or ""
             a = resolve(_child_text(el, "artifactId") or "")
-            if not a:
+            if not a or not g:
+                self.inv.any_dependency = True
+                got_module.unresolved.append(f"{_child_text(el, 'groupId')}:{_child_text(el, 'artifactId')}")
                 continue
             self.inv.any_dependency = True
             names.add((g, a))
@@ -276,15 +317,20 @@ class _Maven:
             scope = _child_text(el, "scope") or (entry[1] if entry else None)
             if scope == "test":
                 self.inv.test_deps.append(f"{g}:{a}")
-            if scope in ("test", "system"):
+            if scope == "test":
                 continue
             why = "it is declared in a profile that may not be active" if profile else ""
+            if not why and scope and (resolve(scope) or "provided") in ("provided", "system"):
+                why = f"its scope is {scope}: the version that runs comes from the server or from a file"
             text = _child_text(el, "version")
             file, line = self.files[c], _line(el)
             if not text and entry and entry[0]:
                 text, file, line = entry[0], entry[2], entry[3]
                 if entry[4] and not why:
                     why = "the version comes from a profile or an imported BOM"
+            if not why and shaky(text):
+                why = "a profile gives the version property another value"
+            why = why or cause
             vfile, vline = file, line
             version = None
             if text:
@@ -305,7 +351,7 @@ class _Maven:
                 version = self.table.get(boot[0], {}).get(f"{g}:{a}") if boot else None
                 if version:
                     vfile, vline = boot[1], boot[2]
-                    if not why and (overrides or other_boms):
+                    if (overrides or other_boms) and why in ("", cause):
                         why = "the version is the one Spring Boot manages, and a property or another BOM may change it"
                 elif c == d:
                     (got_module.outside if boms else got_module.unresolved).append(f"{g}:{a}")
@@ -314,10 +360,15 @@ class _Maven:
             if (g, a) in names or scope == "test" or file != self.files[d] or not text:
                 continue
             version = resolve(text)
-            if version:
+            if not version:
+                got_module.unresolved.append(f"{g}:{a}")
+            else:
                 self.inv.any_dependency = True
                 self.inv.deps.append(Dep(g, a, version, file, line, file, line, d,
                                          "it is only in dependencyManagement: it applies if something pulls it in"))
+        if cause:                                     # the Boot version of this POM is no surer than the rest
+            self.inv.boot[:] = [(f, n, v, w or cause) if f == self.files[d] else (f, n, v, w)
+                                for f, n, v, w in self.inv.boot]
         if got_module.outside or got_module.unresolved:
             self.inv.modules[d] = got_module
 
@@ -329,6 +380,26 @@ class _Gradle:
         self.present = set(model.all_files)
         self.props_cache: dict = {}
         self.catalog_cache: dict = {}
+        self.notations: dict = {}                     # module dir -> notations the model did not resolve
+        for note in model.notes:
+            rel, sep, shown = note.partition(_NOTATIONS)
+            if sep:
+                self.notations.setdefault(model.module_of(rel).dir, []).append(f"{shown} (in {rel})")
+        self._scripts_change = None
+
+    def scripts_change(self) -> bool:
+        """An applied script, an init script or the source of a convention plugin holds a rule that can change
+        versions. Read once, for the whole project."""
+        if self._scripts_change is None:
+            self._scripts_change = any(
+                pattern.search(line)
+                for rel in self.model.all_files
+                if not in_tests(rel) and posixpath.basename(rel) not in _BUILD_NAMES
+                and (rel.endswith((".gradle", ".gradle.kts"))
+                     or "/buildSrc/" in "/" + rel and rel.endswith((".kt", ".java", ".groovy")))
+                for line in self.texts.lines(rel) if not line.lstrip().startswith(("//", "*", "/*"))
+                for pattern in (_PLATFORM, _OVERRIDE, _FORCE))
+        return self._scripts_change
 
     def ancestors(self, d: str) -> list[str]:
         out = [d]
@@ -438,18 +509,41 @@ class _Gradle:
             if rel not in self.present:
                 continue
             for line in self.texts.lines(rel):
-                if _TEST_CONFIG.match(line):
-                    got = _COORDINATE.search(line[:300])
+                if line.lstrip().startswith(("//", "*", "/*")):
+                    continue
+                found = _TEST_CONFIG.search(line[:2000])
+                if found:
+                    got = _COORDINATE.search(line[found.start():found.start() + 300])
                     self.inv.test_deps.append(got[1] if got else line.strip()[:60])
         overridden = any(_PLATFORM.search(x) or _OVERRIDE.search(x) for x in build)
+        settings = [line for rel in self.files(d, _BUILD_NAMES[2:]) for line in self.texts.lines(rel)]
+        notations = self.notations.get(d, [])
+        if m.build_unreadable:
+            cause = BROKEN
+        elif notations or m.unresolved_aliases or m.unresolved_project_deps:
+            cause = UNREAD
+        elif (any(_FORCE.search(x) or _APPLY_FROM.search(x) and ".gradle" not in x for x in build + settings)
+              or self.scripts_change()):
+            cause = CHANGED
+        else:
+            cause = ""
         if boot:
-            self.inv.boot.append((boot[1], boot[2], boot[0], ""))
+            self.inv.boot.append((boot[1], boot[2], boot[0], cause))
         got_module = ModuleDeps(d, m.build_file or d or ".", boms=[f"{_BOOT}:spring-boot-dependencies:{boot[0]}"]
                                 if boot else [])
+        got_module.notations = list(notations)
+        got_module.unresolved += [f"project {x}" for x in m.unresolved_project_deps]
+        live = [x for x in build if not x.lstrip().startswith(("//", "*", "/*"))]
+        if not boot and any(p.search(x) for x in live for p in _BOOT_VERSION
+                            ) or not boot and any("libs.plugins" in x and "boot" in x.lower() for x in live):
+            got_module.unresolved.append(f"{_BOOT}:spring-boot (the plugin version)")
+        first = len(self.inv.deps)
         rows = [(x, "") for x in m.effective_dependencies]
         rows += [(x, "it is declared where it may not apply") for x in m.uncertain_dependencies]
         for (group, artifact, text), why in rows:
             if not group:
+                if artifact not in m.unresolved_aliases:
+                    got_module.unresolved.append(f"?:{artifact}")
                 continue
             self.inv.any_dependency = True
             file, line = self.locate(d, group, artifact)
@@ -475,10 +569,16 @@ class _Gradle:
                     why = why or "the version is the one Spring Boot manages, which Gradle may change"
                 else:
                     got_module.outside.append(f"{group}:{artifact}")
-            self.inv.deps.append(Dep(group, artifact, version, file, line, vfile, vline, d, why))
+            self.inv.deps.append(Dep(group, artifact, version, file, line, vfile, vline, d, why or cause))
+        written: dict = {}
+        for dep in self.inv.deps[first:]:
+            written.setdefault(dep.name, set()).add(dep.version)
+        for dep in self.inv.deps[first:]:
+            if len(written[dep.name] - {None}) > 1:
+                dep.why = dep.why or "it is declared with more than one version, and Gradle picks one"
         got_module.unresolved += m.unresolved_aliases
-        self.inv.any_dependency = self.inv.any_dependency or bool(m.unresolved_aliases)
-        if got_module.outside or got_module.unresolved:
+        self.inv.any_dependency = self.inv.any_dependency or bool(got_module.notations or got_module.unresolved)
+        if got_module.outside or got_module.unresolved or got_module.notations:
             self.inv.modules[d] = got_module
 
 
@@ -486,8 +586,10 @@ def inventory(model, texts: Texts, boot_table: dict) -> Inventory:
     inv = Inventory()
     maven = _Maven(model, texts, inv, boot_table)
     gradle = _Gradle(model, texts, inv, boot_table)
+    skipped = []
     for m in model.modules:
         if m.build_file and in_tests(m.build_file):
+            skipped.append(m.build_file)
             continue
         if m.dir in maven.poms:
             maven.module(m.dir)
@@ -499,4 +601,14 @@ def inventory(model, texts: Texts, boot_table: dict) -> Inventory:
             got = inv.modules.setdefault(m.dir, ModuleDeps(m.dir, m.build_file or m.dir or "."))
             got.unreadable = m.build_unreadable
             inv.any_dependency = True
+    if skipped:
+        more = f" and {len(skipped) - 8} more" if len(skipped) > 8 else ""
+        inv.unread.append(f"Build files under test folders were not read: {', '.join(skipped[:8])}{more}.")
+    inv.unread += [f"Not read: {n}." for n in model.notes
+                   if "module '" in n and ("could not be resolved" in n or "directory not found" in n)]
+    for _file, _line_no, version, _why in inv.boot:
+        if not maven_version.parse(version):
+            inv.unread.append(f"The Spring Boot version {version[:40]} is not one exact version.")
+    if inv.both:
+        inv.unread.append(f"A Gradle build beside a POM was not read for dependencies: {', '.join(inv.both[:8])}.")
     return inv

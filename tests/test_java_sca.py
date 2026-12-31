@@ -313,7 +313,7 @@ def jar(path, entries):
 def test_jars(tmp_path, table):
     table(row("org.example:lib"))
     root = tmp_path / "app"
-    jar(root / "lib/known.jar", {"META-INF/maven/org.example/lib/pom.properties":
+    jar(root / "lib/lib-1.0.jar", {"META-INF/maven/org.example/lib/pom.properties":
                                  "groupId=org.example\nartifactId=lib\nversion=1.0\n"})
     jar(root / "lib/mystery.jar", {"META-INF/MANIFEST.MF": "Implementation-Title: Thing\nImplementation-Version: 3\n"})
     (root / "lib/broken.jar").write_bytes(b"PK\x03\x04not a zip")
@@ -322,7 +322,7 @@ def test_jars(tmp_path, table):
     jar(root / "src/test/resources/t.jar", {"a": "b"})
     text = pom(dep("com.example", "sys", "1", "<scope>system</scope><systemPath>${basedir}/lib/sys.jar</systemPath>"))
     found, _ = scan(tmp_path, {"pom.xml": text})
-    assert [(f.file, f.confidence) for f in of(found, 1)] == [("lib/known.jar", None)]
+    assert [(f.file, f.confidence) for f in of(found, 1)] == [("lib", None)]
     got = {f.file: f for f in of(found, 6)}
     assert set(got) == {"pom.xml", "lib"}                         # the folder: a jar is never quoted
     assert "2 jar file(s)" in got["lib"].description and "Thing 3" in got["lib"].description
@@ -666,10 +666,10 @@ def test_unidentified_jars_are_said_once(tmp_path):
 
 
 def test_a_jar_that_names_its_library_is_named_without_data(tmp_path):
-    jar(tmp_path / "app/lib/x.jar", {"META-INF/maven/org.example/lib/pom.properties":
+    jar(tmp_path / "app/lib/lib-1.0.jar", {"META-INF/maven/org.example/lib/pom.properties":
                                      "groupId=org.example\nartifactId=lib\nversion=1.0\n"})
     found, model = scan(tmp_path, {})
-    assert sca.NO_DATA in model.notes and "org.example:lib 1.0 (lib/x.jar)" in of(found, 3)[0].description
+    assert sca.NO_DATA in model.notes and "org.example:lib 1.0 (lib/lib-1.0.jar)" in of(found, 3)[0].description
 
 
 # -- the line for jar files ----------------------------------------------------------------------------------------
@@ -700,10 +700,10 @@ def test_a_project_with_only_jars_says_so_everywhere(tmp_path, monkeypatch, caps
     monkeypatch.setattr(zipfile.ZipFile, "__init__", lambda self, *a, **k: (opened.append(a), real(self, *a, **k))[1])
     console, data, page = whole_scan(tmp_path, monkeypatch, capsys)
     (f,) = [f for r in data for f in r["findings"] if f["check_id"] == "JAVA-SCA-006"]
-    assert f["description"].startswith("7 jar file(s) in this project: lib/l0.jar")
-    assert "and 2 more" in f["description"] and f["file"] == "lib" and f["owasp"]
+    assert f["description"].startswith("8 jar file(s) in this project: lib/l0.jar")
+    assert "and 3 more" in f["description"] and f["file"] == "lib" and f["owasp"]
     for text in (console, page):
-        assert "7 jar file(s)" in text and "were not checked" in text and "PK-MARKER" not in text
+        assert "8 jar file(s)" in text and "were not checked" in text and "PK-MARKER" not in text
     assert not opened
 
 
@@ -778,3 +778,133 @@ def test_older_spring_boot_finding_is_dropped_only_where_replaced(tmp_path, monk
     main.main()
     ids = [f["check_id"] for r in json.loads(out.read_text(encoding="utf-8")) for f in r["findings"]]
     assert "JAVA-SCA-002" in ids and "CONFIG-003" not in ids
+
+
+# -- last review round: what was not read is named, and no version is certain beside it ------------------------------
+LOG = "org.apache.logging.log4j:log4j-core:2.14.1"
+
+
+def unchecked(found):
+    return " ".join(f.description for f in of(found, 3))
+
+
+@pytest.mark.parametrize("name, build", [
+    ("build.gradle", "dependencies {\n    implementation Deps.log4j\n    implementation 'org.example:lib:1.0'\n}\n"),
+    ("build.gradle.kts", 'dependencies {\n    implementation(Libs.log4j)\n    implementation("org.example:lib:1.0")\n}\n'),
+])
+def test_an_unresolved_notation_is_named_as_not_checked(tmp_path, table, name, build):
+    table(row("org.example:lib"))
+    found, _ = scan(tmp_path, {name: build})
+    assert ".log4j" in unchecked(found) and "not checked" in unchecked(found)
+    assert [f.confidence for f in of(found, 1)] == ["REVIEW"]
+
+
+@pytest.mark.parametrize("extra", ["<scope>provided</scope>", "<scope>system</scope><systemPath>/x.jar</systemPath>"])
+def test_provided_and_system_scope_are_review(tmp_path, table, extra):
+    table(row("org.example:lib"))
+    managed = ("<dependencyManagement><dependencies>" + dep("org.example", "lib", "1.0", extra)
+               + "</dependencies></dependencyManagement>")
+    for name, text in (("a", pom(dep("org.example", "lib", "1.0", extra))),
+                       ("b", pom(dep("org.example", "lib"), managed))):
+        found, _ = scan(tmp_path / name, {"pom.xml": text})
+        assert [f.confidence for f in of(found, 1)] == ["REVIEW"]
+
+
+DECLARES = "dependencies {\n    implementation '" + LOG + "'\n}\n"
+FORCE = "configurations.all { resolutionStrategy { force 'org.apache.logging.log4j:log4j-core:2.25.3' } }\n"
+
+
+@pytest.mark.parametrize("files", [
+    {"build.gradle": "apply from: 'v.gradle'\n" + DECLARES, "v.gradle": FORCE},
+    {"build.gradle": "apply from: 'v.gradle'\n" + DECLARES,
+     "v.gradle": "dependencies { implementation platform('org.apache.logging.log4j:log4j-bom:2.25.3') }\n"},
+    {"build.gradle": "apply from: 'https://example.org/v.gradle'\n" + DECLARES},
+    {"build.gradle": DECLARES, "init.gradle": "allprojects { " + FORCE + "}\n"},
+    {"build.gradle": DECLARES, "buildSrc/src/main/kotlin/C.kt": "fun c() { r.eachDependency { useVersion(v) } }\n"},
+    {"settings.gradle": "include 'a'\n", "build.gradle": "subprojects { " + FORCE + "}\n", "a/build.gradle": DECLARES},
+])
+def test_a_rule_elsewhere_makes_the_version_review(tmp_path, table, files):
+    table(row(LOG4J_NAME, "<2.15.0"))
+    found, _ = scan(tmp_path, files)
+    assert [f.confidence for f in of(found, 1)] == ["REVIEW"]
+
+
+def test_a_harmless_applied_script_stays_certain(tmp_path, table):
+    table(row(LOG4J_NAME, "<2.15.0"))
+    found, _ = scan(tmp_path, {"build.gradle": "apply from: 'v.gradle'\n" + DECLARES, "v.gradle": "version = '1'\n"})
+    assert [f.confidence for f in of(found, 1)] == [None]
+
+
+def test_a_profile_property_makes_the_version_review(tmp_path, table):
+    table(row("org.example:lib"))
+    head = ("<properties><v>1.0</v></properties><profiles><profile><id>x</id><properties><v>3.0</v></properties>"
+            "</profile></profiles>")
+    found, _ = scan(tmp_path, {"pom.xml": pom(dep("org.example", "lib", "${v}"), head)})
+    assert [f.confidence for f in of(found, 1)] == ["REVIEW"]
+
+
+def props(artifact, version="1.0"):
+    return {f"META-INF/maven/g/{artifact}/pom.properties": f"groupId=g\nartifactId={artifact}\nversion={version}\n"}
+
+
+def test_every_library_of_a_large_jar_is_judged_or_said(tmp_path, table, monkeypatch):
+    table(row("g:lib"))
+    entries = {}
+    for i in range(60):
+        entries.update(props(f"f{i}"))
+    entries.update(props("lib"))
+    jar(tmp_path / "app/x/uber.jar", entries)
+    found, _ = scan(tmp_path, {})
+    assert [f.file for f in of(found, 1)] == ["x"]
+    monkeypatch.setattr(sca, "MAX_JAR_LIBRARIES", 50)
+    found, _ = scan(tmp_path, {})
+    assert "11 more libraries not read" in of(found, 6)[0].description
+
+
+def test_a_jar_named_for_none_of_its_libraries_is_said(tmp_path, table):
+    table(row("g:other"))
+    jar(tmp_path / "app/lib/vendor-sdk-3.0.jar", props("commons-io"))
+    jar(tmp_path / "app/lib/commons-io-1.0.jar", props("commons-io"))
+    found, _ = scan(tmp_path, {})
+    (f,) = of(found, 6)
+    assert "vendor-sdk-3.0.jar: its own content" in f.description and "commons-io-1.0.jar:" not in f.description
+
+
+def test_jars_in_third_party_folders_are_named(tmp_path):
+    jar(tmp_path / "app/vendor/v.jar", props("lib"))
+    jar(tmp_path / "app/web/dist/d.jar", props("lib"))
+    found, _ = scan(tmp_path, {"pom.xml": pom()})
+    text = " ".join(f.description for f in of(found, 6))
+    assert "vendor/v.jar" in text and "web/dist/d.jar" in text
+
+
+def test_a_one_line_test_dependency_is_said(tmp_path, table):
+    table(row("org.example:lib"))
+    found, _ = scan(tmp_path, {"build.gradle": "dependencies { testImplementation 'org.example:only-test:1.0' }\n"})
+    assert "org.example:only-test" in unchecked(found)
+
+
+def test_a_gradle_build_beside_a_pom_is_not_checked(tmp_path, table):
+    table(row("org.example:lib"))
+    found, _ = scan(tmp_path, {"pom.xml": pom(dep("org.example", "lib", "3.0")), "build.gradle": DECLARES})
+    assert "beside a POM" in unchecked(found)
+
+
+def test_partly_read_advisories_are_said(tmp_path, table):
+    table(row("org.example:lib"))
+    data = json.loads(sca.ADVISORY_PATH.read_text(encoding="utf-8"))
+    sca.ADVISORY_PATH.write_text(json.dumps({**data, "partly_read": ["org.example:lib"]}), encoding="utf-8")
+    found, _ = scan(tmp_path, {"pom.xml": pom(dep("org.example", "lib", "3.0"))})
+    assert "could not be read for: org.example:lib" in unchecked(found)
+
+
+@pytest.mark.parametrize("files, named", [
+    ({"pom.xml": pom(dep("org.example", "${nowhere}", "1.0"))}, "${nowhere}"),
+    ({"pom.xml": pom("", parent("${nowhere}"))}, "spring-boot-starter-parent"),
+    ({"build.gradle": "plugins { id 'org.springframework.boot' version \"${nowhere}\" }\n"}, "plugin version"),
+    ({"pom.xml": pom("", "<modules><module>gone</module></modules>")}, "gone"),
+])
+def test_what_was_not_read_is_named(tmp_path, table, files, named):
+    table(row("org.example:lib"))
+    found, _ = scan(tmp_path, files)
+    assert named in unchecked(found)

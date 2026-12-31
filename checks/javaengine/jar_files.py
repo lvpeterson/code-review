@@ -7,14 +7,14 @@ from pathlib import Path
 from core.fsutil import _SKIP_DIRS, walk_files
 from core.models import ScanResult
 
-from checks.javaengine.sca import BUILD_OUTPUT, jar_finding, not_counted
+from checks.javaengine.sca import _VENDORED, BUILD_OUTPUT, jar_finding, not_counted
 
 _MAX_SHOWN = 5
 
 
 def not_checked(target: Path) -> ScanResult | None:
     """A result that says the project's jar files were not checked, or None when it has none."""
-    paths = [target] if target.is_file() else walk_files(target, _SKIP_DIRS | BUILD_OUTPUT)
+    paths = [target] if target.is_file() else walk_files(target, (_SKIP_DIRS - _VENDORED) | BUILD_OUTPUT)
     count = 0
     shown: list = []
     for path in paths:                                # one pass; only the first few paths are kept
