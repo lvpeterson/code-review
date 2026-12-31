@@ -449,6 +449,9 @@ _add(["JAVA-PARSE-002"], "A02", "A05", None, "api_surface")   # older Spring che
 _add(["JAVA-INJ-001", "JAVA-INJ-003"], "A05", "A03", "API8")
 _add(["JAVA-PATH-001"], "A01", "A01", None)
 _add(["JAVA-SSRF-001"], "A01", "A10", "API7", "always")
+_add(["JAVA-LOG-001", "JAVA-LOG-002", "JAVA-LOG-003", "JAVA-LOG-004"], "A09", "A09", None)
+_add(["JAVA-ERR-001", "JAVA-ERR-003", "JAVA-ERR-004"], "A10", "A04", None)
+_add(["JAVA-ERR-002"], "A10", "A05", "API8")
 
 _PREFIX: list[tuple[str, tuple[str, str, Optional[str], str]]] = []
 
