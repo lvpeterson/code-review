@@ -39,6 +39,7 @@ _NOTATIONS = ": dependency notations not resolved: "
 CHANGED = "an applied script, a convention plugin or a force rule may change the version"
 UNREAD = "some of the build's dependencies were not read, and they may change the version"
 BROKEN = "the build could not be read fully"
+PLUGIN = "a plugin that was not read may change the version"
 _TEST_CONFIG = re.compile(r"(?:^|[{;])\s*(?:test|testFixtures|androidTest|integrationTest)"
                           r"(?:Implementation|Compile|CompileOnly|Runtime|RuntimeOnly|Api|AnnotationProcessor)\b")
 _COORDINATE = re.compile(r"""["']([\w.\-]{1,100}:[\w.\-]{1,100})""")
@@ -81,6 +82,7 @@ class ModuleDeps:
     boms: list = field(default_factory=list)          # "group:artifact:version" that supply versions
     unreadable: str | None = None
     notations: list = field(default_factory=list)     # dependency notations that were not resolved
+    plugins: list = field(default_factory=list)       # applied plugins that were not read
 
 
 @dataclass
@@ -525,6 +527,8 @@ class _Gradle:
         elif (any(_FORCE.search(x) or _APPLY_FROM.search(x) and ".gradle" not in x for x in build + settings)
               or self.scripts_change()):
             cause = CHANGED
+        elif m.unread_plugins:
+            cause = PLUGIN
         else:
             cause = ""
         if boot:
@@ -532,6 +536,7 @@ class _Gradle:
         got_module = ModuleDeps(d, m.build_file or d or ".", boms=[f"{_BOOT}:spring-boot-dependencies:{boot[0]}"]
                                 if boot else [])
         got_module.notations = list(notations)
+        got_module.plugins = list(m.unread_plugins)
         got_module.unresolved += [f"project {x}" for x in m.unresolved_project_deps]
         live = [x for x in build if not x.lstrip().startswith(("//", "*", "/*"))]
         if not boot and any(p.search(x) for x in live for p in _BOOT_VERSION
@@ -577,8 +582,9 @@ class _Gradle:
             if len(written[dep.name] - {None}) > 1:
                 dep.why = dep.why or "it is declared with more than one version, and Gradle picks one"
         got_module.unresolved += m.unresolved_aliases
-        self.inv.any_dependency = self.inv.any_dependency or bool(got_module.notations or got_module.unresolved)
-        if got_module.outside or got_module.unresolved or got_module.notations:
+        said = got_module.notations or got_module.unresolved or got_module.plugins
+        self.inv.any_dependency = self.inv.any_dependency or bool(said)
+        if got_module.outside or said:
             self.inv.modules[d] = got_module
 
 

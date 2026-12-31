@@ -225,10 +225,15 @@ def _unresolved(inv, packages: dict) -> list:
             parts.append(f"these dependency notations were not resolved: {_listed(got.notations)}")
         if got.unreadable:
             parts.append(f"the build could not be read ({got.unreadable})")
-        text = "; ".join(parts) + ". Known vulnerabilities were not checked for these."
+        text = "; ".join(parts) + ". Known vulnerabilities were not checked for these." if parts else ""
+        if got.plugins:
+            text += (f" These applied plugins were not read: {_listed(got.plugins)}. Known vulnerabilities were not "
+                     "checked for what they add or change.")
         if known:
             text += f" Advisories are on file for: {_listed(known)}."
-        out.append(_finding("JAVA-SCA-003", "low", "Dependency versions not resolvable in the repository", text, got.file,
+        title = ("Dependency versions not resolvable in the repository" if parts else
+                 "Known vulnerabilities were not checked: build plugins not read")
+        out.append(_finding("JAVA-SCA-003", "low", title, text.strip(), got.file,
                             got.line, "resolve the build (mvn dependency:tree, gradle dependencies) or run --sca"))
     return out
 
@@ -792,6 +797,14 @@ def _partly_read() -> set:
     return {n for n in got if isinstance(n, str)} if isinstance(got, list) else set()
 
 
+def _buildless(model) -> str:
+    """The first Java source of a project in which no build file was found, else ""."""
+    if any(m.build_file and not in_tests(m.build_file) for m in model.modules):
+        return ""
+    return next((f for f in sorted(model.all_files)
+                 if f.endswith(".java") and not in_tests(f) and not BUILD_OUTPUT.intersection(f.split("/")[:-1])), "")
+
+
 def check(model, routes) -> list[Finding]:
     texts = sca_deps.Texts(model.root)
     boot_table, notes = load_boot()
@@ -805,9 +818,13 @@ def check(model, routes) -> list[Finding]:
     if inv.both:
         notes.append(f"{_listed(inv.both)}: both a Maven and a Gradle build; dependency versions and lines were "
                      "read from the Maven one only.")
-    if inv.any_dependency or named_jars or inv.boot or inv.test_deps or inv.parents or inv.unread:
+    source = _buildless(model)
+    if source or inv.any_dependency or named_jars or inv.boot or inv.test_deps or inv.parents or inv.unread:
         notes += advisory_notes
         gaps = list(inv.unread)
+        if source:
+            gaps.insert(0, "Known vulnerabilities were not checked: no build file found, so the dependencies of the "
+                           "Java sources are not known.")
         partial = _partly_read()
         partial = [d.name for d in inv.deps if d.name in partial]
         if partial:
@@ -828,7 +845,7 @@ def check(model, routes) -> list[Finding]:
         if text:
             builds = [m.build_file for m in model.modules if m.build_file and not in_tests(m.build_file)]
             jar = next((f for f in model.all_files if f.lower().endswith(".jar") and not not_counted(f)), "")
-            anchor = builds[0] if builds else inv.deps[0].file if inv.deps else posixpath.dirname(jar) or "."
+            anchor = builds[0] if builds else inv.deps[0].file if inv.deps else source or posixpath.dirname(jar) or "."
             # one finding per place: what a module could not resolve at the same line is said here
             for f in [f for f in found if f.check_id == "JAVA-SCA-003" and (f.file, f.line) == (anchor, 1)]:
                 found.remove(f)

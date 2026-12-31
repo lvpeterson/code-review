@@ -908,3 +908,118 @@ def test_what_was_not_read_is_named(tmp_path, table, files, named):
     table(row("org.example:lib"))
     found, _ = scan(tmp_path, files)
     assert named in unchecked(found)
+
+
+_LOG4J = "org.apache.logging.log4j:log4j-core"
+_KT_PLUGIN = 'class C : Plugin<Project> { override fun apply(p: Project) { } }\n'
+_REGISTRATION = ('plugins { `kotlin-dsl` }\ngradlePlugin {\n plugins {\n  register("conv") {\n   id = "my.conventions"\n'
+                 '   implementationClass = "C"\n  }\n }\n}\n')
+
+
+def _nested_plugin_build(build):
+    return {"settings.gradle": "pluginManagement { includeBuild 'build-logic' }\n",
+            "build-logic/settings.gradle.kts": 'include(":convention")\n',
+            "build-logic/convention/build.gradle.kts": _REGISTRATION,
+            "build-logic/convention/src/main/kotlin/C.kt": _KT_PLUGIN,
+            "build.gradle": build, "src/main/java/A.java": "class A {}"}
+
+
+def _not_read(found):
+    return [f for f in of(found, 3) if "were not checked" in f.description.lower() and "plugin" in f.description]
+
+
+def test_a_plugin_of_a_nested_build_makes_a_declared_version_review(tmp_path, table):
+    table(row(_LOG4J))
+    found, _ = scan(tmp_path, _nested_plugin_build(
+        "plugins { id 'my.conventions' }\ndependencies { implementation '%s:1.0' }\n" % _LOG4J))
+    assert [f.confidence for f in of(found, 1)] == ["REVIEW"]
+    assert any("my.conventions" in f.description for f in _not_read(found))
+
+
+def test_a_plugin_of_a_nested_build_is_named_as_not_read(tmp_path, table):
+    table(row(_LOG4J))
+    found, _ = scan(tmp_path, _nested_plugin_build(
+        "plugins { id 'my.conventions' }\ndependencies { implementation 'commons-io:commons-io:2.18.0' }\n"))
+    assert any("my.conventions" in f.description for f in _not_read(found))
+
+
+@pytest.mark.parametrize("build, named", [
+    ("plugins { id 'com.acme.platform' version '1.0' }\n", "com.acme.platform"),
+    ("apply plugin: 'com.acme.platform'\n", "com.acme.platform"),
+    ("plugins { alias(libs.plugins.acme) }\n", "libs.plugins.acme"),
+    ("apply plugin: com.acme.PlatformPlugin\n", "PlatformPlugin"),
+])
+def test_a_plugin_outside_the_public_list_is_unread(tmp_path, table, build, named):
+    table(row(_LOG4J))
+    found, _ = scan(tmp_path, {"build.gradle": build + "dependencies { implementation '%s:1.0' }\n" % _LOG4J})
+    assert [f.confidence for f in of(found, 1)] == ["REVIEW"]
+    assert any(named in f.description for f in _not_read(found))
+
+
+def test_an_unknown_plugin_counts_for_the_modules_that_apply_it(tmp_path, table):
+    table(row(_LOG4J))
+    dependency = "dependencies { implementation '%s:1.0' }\n" % _LOG4J
+    found, _ = scan(tmp_path, {
+        "settings.gradle": "include 'a', 'b'\n",
+        "a/build.gradle": "plugins { id 'java'\n id 'com.acme.platform' }\n" + dependency,
+        "b/build.gradle": "plugins { id 'java' }\n" + dependency})
+    assert {f.file: f.confidence for f in of(found, 1)} == {"a/build.gradle": "REVIEW", "b/build.gradle": None}
+    assert [f.file for f in _not_read(found)] == ["a/build.gradle"]
+
+
+def test_an_unknown_settings_plugin_counts_for_the_whole_build(tmp_path, table):
+    table(row(_LOG4J))
+    found, _ = scan(tmp_path, {
+        "settings.gradle": "plugins { id 'com.acme.settings' version '1' }\n",
+        "build.gradle": "dependencies { implementation '%s:1.0' }\n" % _LOG4J})
+    assert [f.confidence for f in of(found, 1)] == ["REVIEW"]
+    assert any("com.acme.settings" in f.description for f in _not_read(found))
+
+
+@pytest.mark.parametrize("name, build", [
+    ("build.gradle", "plugins { id 'java'\n id 'org.springframework.boot' version '3.3.0'\n"
+                     " id 'io.spring.dependency-management' version '1.1.7'\n id 'com.diffplug.spotless' version '6'\n"
+                     " id 'org.cyclonedx.bom' version '3'\n id 'io.spring.javaformat' version '0.0.4'\n"
+                     " id 'io.spring.nohttp' version '0.0.1'\n id 'com.netflix.dgs.codegen' version '5' }\n"
+                     "apply plugin: 'maven-publish'\n"),
+    ("build.gradle", "apply plugin: org.springframework.boot.gradle.plugin.SpringBootPlugin\n"),
+    ("build.gradle.kts", 'plugins {\n java\n `java-library`\n `maven-publish`\n kotlin("jvm") version "2.0.0"\n'
+                         ' id("org.jetbrains.kotlin.plugin.spring") version "2.0.0"\n}\n'),
+])
+def test_common_public_plugins_add_no_not_read_line(tmp_path, table, name, build):
+    table(row(_LOG4J))
+    found, _ = scan(tmp_path, {
+        "settings.gradle": "pluginManagement { plugins { id 'com.acme.unused' version '1' } }\n"
+                           "plugins { id 'org.gradle.toolchains.foojay-resolver-convention' version '0.8.0' }\n",
+        name: build + 'dependencies { implementation("%s:2.0") }\n' % _LOG4J})
+    assert not _not_read(found)
+
+
+@pytest.mark.parametrize("files", [
+    {"src/main/java/A.java": "import org.apache.logging.log4j.LogManager;\nclass A {}"},
+    {"build.xml": "<project/>", "src/A.java": "class A {}", "src/B.java": "class B {}"},
+])
+def test_java_sources_without_a_build_file_are_not_checked(tmp_path, table, files):
+    table(row(_LOG4J))
+    found, _ = scan(tmp_path, files)
+    assert [f.title for f in of(found, 3)] == ["Known vulnerabilities were not checked"]
+    assert "no build file found" in of(found, 3)[0].description
+
+
+def test_a_project_with_a_build_file_is_not_called_buildless(tmp_path, table):
+    table(row(_LOG4J))
+    found, _ = scan(tmp_path, {"pom.xml": pom(), "src/main/java/A.java": "class A {}"})
+    assert not any("no build file" in f.description for f in of(found, 3))
+
+
+@pytest.mark.parametrize("name, build", [
+    ("build.gradle.kts", 'plugins { `kotlin-dsl` }\ngradlePlugin {\n plugins {\n  register("conv") {\n   id = "a.b"\n'
+                         '   implementationClass = "C"\n  }\n }\n}\n'),
+    ("build.gradle", "plugins { id 'com.google.protobuf' }\nprotobuf {\n plugins {\n  grpc { artifact = 'x:y:1' }\n }\n"
+                     " generateProtoTasks { all().each { task -> task.plugins { grpc {} } } }\n}\n"),
+])
+def test_a_nested_plugins_block_applies_no_gradle_plugin(tmp_path, table, name, build):
+    table(row(_LOG4J))
+    found, _ = scan(tmp_path, {name: build + 'dependencies { implementation("%s:1.0") }\n' % _LOG4J})
+    assert not _not_read(found)
+    assert [f.confidence for f in of(found, 1)] == [None]

@@ -349,6 +349,10 @@ Read from the build files, `gradle/libs.versions.toml`, wrapper properties,
 Dockerfiles and the jar files in the tree. Nothing is run or downloaded.
 What could not be read (a dependency notation, a module, a jar or a part of one,
 a damaged data table) is named in a `JAVA-SCA-003` or `JAVA-SCA-006` finding.
+So is a Gradle plugin that is applied but not read (any id outside a fixed list of
+public plugins and the repository's own script plugins, also from an included
+build): what it adds or changes is not checked, and the module's versions are
+REVIEW. Java sources with no build file get one `JAVA-SCA-003` for the project.
 
 | Id | What it reports | REVIEW when |
 |---|---|---|
