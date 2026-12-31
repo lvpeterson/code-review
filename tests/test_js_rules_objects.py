@@ -737,3 +737,65 @@ def test_a_throwing_check_that_stops_the_write(tmp_path, js_mode, body):
 ])
 def test_a_throwing_check_of_a_nested_write(tmp_path, js_mode, body, expected):
     _expect(_handler(tmp_path, "const k = req.body.a;\n" + body, _CHK + "\n"), "JS-PROTO-001", expected, js_mode)
+
+
+# -- a helper that only looks as if it refused keys ----------------------------------------
+
+_SAFE = "k !== '__proto__' && k !== 'constructor' && k !== 'prototype'"
+_NAMED = "k === '__proto__' || k === 'constructor' || k === 'prototype'"
+
+
+@pytest.mark.parametrize("helper,guard", [
+    ("const isSafe = async k => " + _SAFE + ";", "if (!isSafe(k)) continue;"),
+    ("async function bad(k) { return " + _NAMED + "; }", "if (bad(k)) continue;"),
+    ("const isSafe = async k => " + _SAFE + ";", "const ok = isSafe(k);\n    if (!ok) continue;"),
+    ("const isSafe = async k => " + _SAFE + ";\nconst bad = k => !isSafe(k);", "if (bad(k)) continue;"),
+    ("async " + _CHK, "chk(k);"),
+    ("function bad(k) {\n  if (typeof k === 'string') return false;\n  return " + _NAMED + ";\n}",
+     "if (bad(k)) continue;"),
+    ("function bad(k) {\n  if (typeof k !== 'number') return false;\n  return " + _NAMED + ";\n}",
+     "if (bad(k)) continue;"),
+    ("function bad(k) {\n  if (typeof k === 'string' || k === 'id') return false;\n  return " + _NAMED + ";\n}",
+     "if (bad(k)) continue;"),
+    ("function bad(k) {\n  if (k === 'id' || k.startsWith('_')) return false;\n  return " + _NAMED + ";\n}",
+     "if (bad(k)) continue;"),
+])
+def test_a_merge_guarded_by_a_helper_that_refuses_nothing(tmp_path, js_mode, helper, guard):
+    head = _GUARDED.replace("HELPER", helper).replace("GUARD", guard)
+    _expect(_handler(tmp_path, "merge(store, req.body);", head), "JS-PROTO-001", "review", js_mode)
+
+
+@pytest.mark.parametrize("helper,guard", [
+    ("function bad(k) {\n  if (typeof k !== 'string') return false;\n  return " + _NAMED + ";\n}",
+     "if (bad(k)) continue;"),
+    ("function bad(k) {\n  if (typeof k === 'symbol' || typeof k === 'number') return false;\n  return "
+     + _NAMED + ";\n}", "if (bad(k)) continue;"),
+])
+def test_a_helper_that_first_lets_a_key_of_another_type_through(tmp_path, js_mode, helper, guard):
+    head = _GUARDED.replace("HELPER", helper).replace("GUARD", guard)
+    _expect(_handler(tmp_path, "merge(store, req.body);", head), "JS-PROTO-001", None, js_mode)
+
+
+def test_an_awaited_throwing_check(tmp_path, js_mode):
+    head = _GUARDED.replace("HELPER", "async " + _CHK).replace("GUARD", "await chk(k);")
+    head = head.replace("function merge", "async function merge")
+    _expect(_handler(tmp_path, "merge(store, req.body);", head), "JS-PROTO-001", None, js_mode)
+
+
+_LINE = ("const isObj = v => v && typeof v === 'object';\nconst bad = k => " + _NAMED + ";\n"
+         "const isSafe = k => " + _SAFE + ";\n"
+         "function merge(t, s) { for (const k in s) { BODY } }\n")
+_PUT = "t[k] = isObj(s[k]) ? merge(t[k] || {}, s[k]) : s[k];"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("if (!bad(k)) console.log(k); " + _PUT, "review"),
+    ("if (isSafe(k)) console.log(k); " + _PUT, "review"),
+    ("if (isSafe(k)) { log(k); } " + _PUT, "review"),
+    ("if (isSafe(k)) { t[k] = s[k]; } " + _PUT, "review"),
+    ("if (isSafe(k)) { " + _PUT + " }", None),
+    ("if (!bad(k)) { " + _PUT + " }", None),
+])
+def test_a_check_in_a_merge_on_one_line(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, "merge(store, req.body);", _LINE.replace("BODY", body)),
+            "JS-PROTO-001", expected, js_mode)

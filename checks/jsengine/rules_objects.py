@@ -601,8 +601,16 @@ def _handed(model, rel: str, call: dict, key: str) -> Optional[tuple]:
     return found[0], found[1], found[1].params[at[0]].name
 
 
-def _is_type_test(e, name: str) -> bool:
-    return any(d.get("k") == "unary" and d.get("op") == "typeof" and render(d.get("e")) == name for d in _walk(e))
+def _is_other_type(e, name: str) -> bool:
+    """A test that is true of no string: `typeof k !== 'string'`, `typeof k === 'symbol'`."""
+    if not isinstance(e, dict) or e.get("k") != "bin":
+        return False
+    wanted = {"!==": ("string",), "!=": ("string",), "===": ("symbol", "number"), "==": ("symbol", "number")}
+    for one, other in ((e.get("l"), e.get("r")), (e.get("r"), e.get("l"))):
+        if (one or {}).get("k") == "unary" and one.get("op") == "typeof" and render(one.get("e")) == name \
+                and (other or {}).get("k") == "str":
+            return other.get("v") in wanted.get(e.get("op"), ())
+    return False
 
 
 def _answers(model, rel: str, fn, param: str, truthy: bool, depth: int) -> set:
@@ -615,7 +623,8 @@ def _answers(model, rel: str, fn, param: str, truthy: bool, depth: int) -> set:
         if k == "if" and not s.get("else") and len(s.get("then") or []) == 1 \
                 and s["then"][0].get("k") in ("return", "throw"):
             cond = s.get("cond")
-            names = set().union(*(_refused(model, rel, x, param, True, depth) for x in _leaves(cond, "||")))
+            leaves = [(x, _refused(model, rel, x, param, True, depth)) for x in _leaves(cond, "||")]
+            names = set().union(*(found for _, found in leaves))
             then = s["then"][0]
             value = then.get("e") or {}
             if then["k"] == "return":
@@ -623,7 +632,8 @@ def _answers(model, rel: str, fn, param: str, truthy: bool, depth: int) -> set:
                     return got
                 if (value.get("v") is True) == truthy:
                     got |= names - decided
-                elif not names and not _is_type_test(cond, param):  # it may answer the other way for anything
+                elif not all(found or _is_other_type(x, param) for x, found in leaves):
+                    # it may answer the other way for anything
                     return got
             decided |= names
             continue
@@ -724,6 +734,8 @@ def _refused(model, rel: str, leaf, key: str, stops: bool, depth: int = 0) -> se
     negated = leaf.get("k") == "unary" and leaf.get("op") == "!"
     asked = (leaf.get("e") or {}) if negated else leaf
     if asked.get("k") == "call" and depth < _HELPERS and (handed := _handed(model, rel, asked, key)):
+        if handed[1].is_async:  # a promise, which is always truthy
+            return set()
         return _answers(model, *handed, stops != negated, depth + 1)
     if leaf.get("k") == "bin" and leaf.get("op") in (("===", "==") if stops else ("!==", "!=")):
         for one, other in ((leaf.get("l"), leaf.get("r")), (leaf.get("r"), leaf.get("l"))):
@@ -887,11 +899,13 @@ def _key_check(model, rel: str, functions: list, key: str, line: int, deep: bool
             if kind == "expr":
                 # `checkKey(key);` - a helper that throws
                 call = s.get("e") or {}
-                call = (call.get("e") or {}) if call.get("k") == "await" else call
+                awaited = call.get("k") == "await"
+                call = (call.get("e") or {}) if awaited else call
                 if call.get("k") == "call" and any(_made_of(a, key) for a in call.get("args") or []):
                     handed = _handed(model, rel, call, key)
                     thrown = _throws(model, *handed) if handed else set()
-                    if _covers(thrown, deep) and id(s) not in nested and all_in(follows.get(id(s), [])):
+                    stopping = handed and (awaited or not handed[1].is_async)  # else it only rejects a promise
+                    if stopping and _covers(thrown, deep) and id(s) not in nested and all_in(follows.get(id(s), [])):
                         return "refused"
                     name = render(call.get("callee")).rpartition(".")[2]
                     seen = seen or bool(thrown) or bool(_ASSERTS.search(name)) \
@@ -919,7 +933,8 @@ def _key_check(model, rel: str, functions: list, key: str, line: int, deep: bool
                 if stops and start <= line and _covers(refused, deep) and id(s) not in aside:
                     return "refused"
                 allowed = set().union(*(_refused(model, rel, resolved(x), key, False) for x in _leaves(cond, "&&")))
-                if _covers(allowed, deep) and any(x.get("line") == line for x in _walk(s.get("then") or [])):
+                if _covers(allowed, deep) and any(x.get("line") == line for x in _walk(s.get("then") or [])) \
+                        and all_in(s.get("then") or []):
                     return "refused"
                 seen = seen or bool(refused | allowed) or _guards(s, key, bool(stops)) \
                     and _asks(model, rel, [resolved(x) for x in _leaves(resolved(cond), "||")
