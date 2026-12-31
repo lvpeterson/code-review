@@ -315,8 +315,8 @@ HEAD_C = HEAD + "use Symfony\\Component\\HttpFoundation\\Request;\nuse Symfony\\
 CHANGE = "$post = $em->find(Post::class, 1); $em->remove($post); $em->flush();"
 
 
-def deleting(tmp_path, before="", extra="", attrs=""):
-    text = controller(action(f"#[Route('/admin/x', methods: ['POST']{attrs})]", before + CHANGE,
+def deleting(tmp_path, before="", extra="", attrs="", verb="POST", change=CHANGE):
+    text = controller(action(f"#[Route('/admin/x', methods: ['{verb}']{attrs})]", before + change,
                              "Request $request, EntityManagerInterface $em") + extra, head=HEAD_C)
     return auth(page(tmp_path, text))[0]
 
@@ -324,6 +324,21 @@ def deleting(tmp_path, before="", extra="", attrs=""):
 def test_a_change_with_no_check_at_all_is_high(tmp_path):
     made = deleting(tmp_path)
     assert (made.confidence, made.severity) == ("REVIEW", "high")
+
+
+@pytest.mark.parametrize("change,severity", [
+    (CHANGE, "high"),
+    ("$post = $em->find(Post::class, 1); $post->setTitle('x'); $em->flush();", "high"),
+    ("$em->persist(new Post()); $em->flush();", "medium")])
+def test_a_get_is_rated_by_what_it_does(tmp_path, change, severity):
+    made = deleting(tmp_path, verb="GET", change=change)
+    assert (made.confidence, made.severity) == ("REVIEW", severity), made.description
+    assert ("link" in made.description) == (severity == "high")
+
+
+def test_what_may_be_a_check_takes_the_high_away_from_a_get_too(tmp_path):
+    made = deleting(tmp_path, "$this->checker->verify($request);", verb="GET")
+    assert (made.confidence, made.severity) == ("REVIEW", "medium") and "link" not in made.description
 
 
 @pytest.mark.parametrize("before,extra,attrs", [

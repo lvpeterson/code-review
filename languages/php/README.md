@@ -248,7 +248,8 @@ is not judged.
   record of the path that was not found does not count, for a model without
   scopes of its own. It is unprotected otherwise.
 - **An open route is for review, never certain:** high when it changes or
-  deletes an existing record.
+  deletes an existing record, also with GET. A GET that only counts, such as
+  `increment('views')`, is medium.
 - **"A login is named but not proven"** is low, so that other unknown routes
   come first. It is given only where the framework's own `auth` (or a subclass
   that changes no more than `redirectTo`) is on the route, with a guard of
@@ -272,7 +273,8 @@ is not judged.
   known counts as such. Only a plain 404 in the handler does not count, for a
   record that `find()` did not return for a part of the path, or for an entity
   parameter. It is unprotected when nothing of the kind was seen.
-- **An open route that changes data is high and for review, never certain.** So
+- **An open route that changes or deletes existing records is high and for
+  review, never certain,** also with GET. So
   is a route that stays unknown only because of the redirect after its own
   submitted form, when no login or permission check is named and nothing in the
   form type looks at who is asking. The text names the redirect to look at.
