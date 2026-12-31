@@ -3,6 +3,7 @@ functions of the language and what a first-party summary does to the caller."""
 from __future__ import annotations
 
 import re
+from functools import partial
 
 from checks.jsengine import project
 from checks.jsengine import taint_doubts as D
@@ -35,7 +36,7 @@ _NUMERIC = {"Number", "parseInt", "parseFloat", "Boolean", "BigInt", "isNaN", "i
             "setImmediate", "clearTimeout", "clearInterval", "alert"}
 _SAME = {"Object", "Array", "decodeURIComponent", "decodeURI", "atob", "btoa", "structuredClone", "Set", "Map",
          "URL", "URLSearchParams", "Error", "Buffer", "unescape", "FormData", "Headers"}
-_PRISMA_CLIENT = re.compile(r"generated/(.*/)?(prisma|client)|prisma/(.*/)?client", re.I)
+_PRISMA_CLIENT = re.compile(r"generated/(.*/)?prisma|prisma/(.*/)?client", re.I)
 # methods whose name alone says that they take SQL text: reported on an object that is not traced, too
 _TELLING = {"$queryRawUnsafe", "$executeRawUnsafe", "whereRaw", "andWhereRaw", "orWhereRaw", "orderByRaw",
             "groupByRaw", "havingRaw", "orHavingRaw", "joinRaw", "fromRaw"}
@@ -610,7 +611,7 @@ class Calls:
                 rest = given[i:]
                 given[i:] = [V.Val(fields={"*": V.join_all(rest)}, closed=True)] if rest else []
         for key, record in list(summary.records.items()):
-            value = V.substitute(record[3], fid, given, pick=lambda a, sink=record[0]: self.sink_value(sink, a))
+            value = V.substitute(record[3], fid, given, pick=partial(self.picked, record[0]))
             self.handle(frame, key, *record[:3], value, *record[4:])
         for cell, value in list(summary.writes.items()):
             value = V.substitute(value, fid, given)
@@ -765,13 +766,13 @@ class Calls:
                 hits.append((sink, doubts, True))
         untraced = not (fnv.funcs or recv and recv.funcs) and all(
             spec == "global" for spec, _ in fnv.syms | (recv.syms if recv else frozenset()))
-        if not hits and prop and recv is not None and untraced:
+        sinks = self.by_last.get(prop, ()) if not hits and prop and recv is not None else ()
+        texts = any(s.kind == "sql" for _, s in sinks) and not fnv.funcs and D.sql_text(self.model, frame.rel, e)
+        if sinks and (untraced or texts):
             # the object cannot be traced: only request data that is followed is reported, as doubtful,
             # but for the names that say what they do
-            if not recv.closed and recv.obj is None and recv.lit is V.NOT_LITERAL \
+            if (not recv.closed or texts) and recv.obj is None and recv.lit is V.NOT_LITERAL \
                     and not any(t.src[0] == "s" for t in recv.traces.values()):
-                sinks = self.by_last.get(prop, ())
-                texts = any(s.kind == "sql" for _, s in sinks) and D.sql_text(self.model, frame.rel, e)
                 telling = prop in _TELLING or texts
                 for wanted, sink in sinks:
                     spec = wanted[0]
@@ -787,7 +788,7 @@ class Calls:
                         continue
                     why = f"the object `{name.rpartition('.')[0]}` is not traced; it is read as `{spec}` from the method name"
                     if texts:
-                        why = f"the object `{name.rpartition('.')[0]}` is not traced; it is read as a database from the SQL text"
+                        why = f"what `{name.rpartition('.')[0]}` is was not made out; it is read as a database from the SQL text"
                     hits.append((sink, {why}, telling))
                     break
         if untraced and not any(sure for _, _, sure in hits):
@@ -877,23 +878,32 @@ class Calls:
             key = (rel, line, e.get("col"), sink.rule, sink.kind, sink, pos)
             self.handle(frame, key, sink, rel, line, value, frozenset(doubts), report)
 
+    def picked(self, sink, a: V.Val, whole: bool) -> V.Val:
+        """What counts of the argument `a` of a function that has `sink` in it."""
+        if whole:
+            return self.sink_value(sink, a)
+        if sink.kind == "sql" and any(k in (f.fields or ()) for f in [a, *(a.fields or {}).values()]
+                                      for k in ("text", "sql", "query")):
+            return V.doubt(a, "the object may hold the text of the query and its values apart")
+        return a
+
     def sink_value(self, sink, v: V.Val) -> V.Val:
         if sink.kind == "options":  # the object itself, not the values written into one
             if v.fields is not None:
                 return v.fields.get("*", V.CONST) if v.closed else V.Val(v.traces, v.unk)
-            return V.flat(v)
+            return V.Val(*V.everything_in(v))
         if sink.kind == "sql" and v.fields is not None:
             texts = [V.member(v, key) for key in ("text", "sql", "query") if key in v.fields]
             if texts:  # `{ text, values }`; what is not a literal may also be the text itself
-                return V.flat(V.join_all(texts + ([] if v.closed else [V.Val(v.traces, v.unk)])))
+                return V.Val(*V.everything_in(V.join_all(texts + ([] if v.closed else [V.Val(v.traces, v.unk)]))))
         if sink.kind == "nosql":
             return _operators(v)
-        return V.flat(v)
+        return V.Val(*V.everything_in(v))
 
     def handle(self, frame, key, sink, file, line, value, doubts, report=True) -> None:
         """A value arrives at a sink, in this function or in one it calls."""
         solver = self.solver
-        traces, unk = V.flatten(value)
+        traces, unk = V.everything_in(value)
         scope = self.program.scope(frame.fn.id)
         keep: dict = {}
         for t in traces.values():

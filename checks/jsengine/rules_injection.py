@@ -9,6 +9,7 @@ from __future__ import annotations
 import posixpath
 from typing import Optional
 
+from checks.jsengine.common import unrun
 from checks.jsengine.findings import js_finding
 from checks.jsengine.ir import iter_calls, iter_exprs
 from checks.jsengine.taint_tables import COMMAND, LDAP, NOSQL, SINKS, SQL
@@ -285,31 +286,40 @@ def findings_of(model, routes: list, flows: list) -> list:
             doubts = ["a step of the way could not be proven"]
         spots.setdefault((flow.sink.rule, flow.file, flow.line), []).append((certain, flow, doubts))
     out = []
-    untraced_sql: dict = {}  # file -> its finding: one for a file, or an app with a query layer drowns in them
+    # untraced SQL is one finding for a file, or an app with a query layer drowns in them; untraced values in
+    # test code, which serves no requests, are one for the project
+    untraced: dict = {}  # (rule, file or None for test code) -> (its place in `out`, file, further places)
     for (rule, file, line), found in sorted(spots.items()):
         certain, flow, doubts = max(found, key=lambda x: (x[0], x[1].source is not None, -len(x[2])))
         others = len({f.source for _, f, _ in found if f.source is not None} - {flow.source})
-        severity, traced, untraced = _KINDS[flow.sink.kind]
+        severity, traced, open_title = _KINDS[flow.sink.kind]
         if rule == "JS-INJ-002" and flow.sink.kind == "code":
-            traced, untraced = ("NoSQL injection: request data in code the database runs",
+            traced, open_title = ("NoSQL injection: request data in code the database runs",
                                 "Code for the database built from a value that was not traced")
         if flow.source is None:
-            severity, title = "medium", untraced
+            severity, title = "medium", open_title
         else:
             title = traced
-        if flow.source is None and flow.sink.kind == SQL:
-            if file in untraced_sql:
-                untraced_sql[file][1].append(line)
+        in_test = unrun(model, file)
+        if flow.source is None and (in_test or flow.sink.kind == SQL):
+            key = (rule, None if in_test else file)
+            if key in untraced:
+                untraced[key][2].append((file, line))
                 continue
-            untraced_sql[file] = (len(out), [])
+            untraced[key] = (len(out), file, [])
         route = _route_of(model, routes, flow.source and flow.source[:2]) or _route_of(model, routes, (file, line))
         out.append(js_finding(
             rule, severity, title, _describe(flow, certain, doubts, others), file, line, model=model, route=route,
             api_surface=bool(route and route.meta.get("api_surface")), confidence=None if certain else "REVIEW"))
-    for at, lines in untraced_sql.values():
-        if lines:
-            shown = ", ".join(map(str, lines[:12])) + (f" and {len(lines) - 12} more" if len(lines) > 12 else "")
+    for (_, name), (at, file, places) in untraced.items():
+        if not places:
+            continue
+        lines = [str(line) if name else f"{f}:{line}" for f, line in places]
+        shown = ", ".join(lines[:12]) + (f" and {len(lines) - 12} more" if len(lines) > 12 else "")
+        if name:
             out[at].description += f" The same holds in this file at line{'s' if len(lines) > 1 else ''} {shown}."
+        else:
+            out[at].description += f" This is test code; the same holds in other places in test code: {shown}."
     return out
 
 

@@ -1710,7 +1710,8 @@ class _Lower:
             # `for await` lets the caller go on, like any `await`
             awaited = any(c.type == "await" for c in n.children)
             head = {"k": "await", "line": self.line(n), "e": it} if awaited else it
-            return [{"k": "loop", "line": self.line(n), "head": [head],
+            each = {"of": 1} if self.f.text(n.child_by_field_name("operator")) == "of" else {}
+            return [{"k": "loop", "line": self.line(n), **each, "head": [head],
                      "body": bound + self.body(n.child_by_field_name("body"))}]
         finally:
             self.scope = prev
