@@ -514,7 +514,8 @@ code.
 - **JS-SSRF-001**: `fetch`, `axios`, `got`, `undici`, `node-fetch`, `superagent`, `needle`, Nest's
   `HttpService`, `http(s)`, `net`, WebSocket, `page.goto` and a few more. Certain when the request can set
   the address or its host. With a host written in the code, request data in the path or query is `REVIEW`,
-  and quiet when it goes through `encodeURIComponent`.
+  and quiet when it goes through `encodeURIComponent`; the same holds for a `baseURL` and for an address
+  written to `url.href`. When a condition tests the host, also through a constant, the finding is `REVIEW`.
 - **JS-REDIR-001** open redirect: the `redirect` calls of the frameworks, `NextResponse.redirect`,
   `next/navigation`, and `Location` headers. A target that starts with a fixed path (`/users/`) or a fixed
   host is safe; a bare `/` before the value is not (`//host`). The `Referer`, the request's own path and
@@ -527,10 +528,8 @@ writes, `fetch`, `axios`/`http`/`https` methods, `.redirect`), as `low` `REVIEW`
 `.js` and `.ts` files. Constants, the environment, paths built from `__dirname`, and file reads in build
 scripts are left out.
 
-Not covered: the data flow does not see calls on a Koa or Hono context (`ctx.redirect`, `ctx.set`,
-`c.header`), so their redirects are listed as untraced and their headers are not listed; browser redirects
-(`location.href`); headers given to a `Response` constructor or to `res.headers.set`; an archive entry
-name handed to another function.
+Not covered: browser redirects (`location.href`); `headers.set` on a response made with `new Response`;
+an archive entry name handed to another function.
 
 ## What still needs a human
 
