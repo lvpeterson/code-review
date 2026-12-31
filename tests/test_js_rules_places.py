@@ -1,8 +1,10 @@
 """JS-PATH-001, JS-SSRF-001, JS-REDIR-001 and JS-INJ-006 from the source text. Both frontends; the
 degraded one gives REVIEW only."""
+import time
+
 import pytest
 
-from checks.jsengine import project, routes_express, routes_nestjs, routes_nextjs, rules_places
+from checks.jsengine import project, routes_express, routes_nestjs, routes_nextjs, rules_places, taint
 
 _EXPRESS = ("const express = require('express');\nconst fs = require('fs');\nconst path = require('path');\n"
             "const axios = require('axios');\nconst http = require('http');\nconst app = express();\n"
@@ -312,3 +314,140 @@ def test_next_response_headers(tmp_path, js_mode, body, rule, expected):
     found = _scan(tmp_path, {"app/a/route.ts": route, "package.json": '{"dependencies": {"next": "15.0.0"}}'},
                   routes_nextjs.discover)
     _expect(found, rule, expected, js_mode)
+
+
+_PREFIX = "const p = path.resolve(BASE, req.query.f);\n"
+_INSIDE = "!p.startsWith(BASE + path.sep)"
+
+
+@pytest.mark.parametrize("body,rule,expected", [
+    # a lone `/` before request data does not keep the host
+    ("res.redirect(new URL('/' + req.query.p, 'https://me.example').href);", "JS-REDIR-001", "certain"),
+    ("res.redirect(new URL(`/${req.query.p}`, 'https://me.example').toString());", "JS-REDIR-001", "certain"),
+    ("fetch(new URL('/' + req.query.p, 'https://me.example'));", "JS-SSRF-001", "certain"),
+    ("res.redirect(new URL('/users/' + req.query.p, 'https://me.example').href);", "JS-REDIR-001", None),
+    ("fetch(new URL('/', 'https://me.example'), { body: req.query.p });", "JS-SSRF-001", None),
+    # writes to the URL object after it is made
+    ("const u = new URL('https://api.example.com/x');\nu.host = req.query.h;\nfetch(u);", "JS-SSRF-001", "certain"),
+    ("const u = new URL('https://api.example.com/x');\nu.hostname = req.query.h;\nfetch(u.toString());",
+     "JS-SSRF-001", "certain"),
+    ("const u = new URL('https://api.example.com/x');\nu.href = req.query.h;\nres.redirect(u.href);",
+     "JS-REDIR-001", "certain"),
+    ("const u = new URL('https://me.example/x');\nu.hostname = req.query.h;\nres.redirect(`${u}`);",
+     "JS-REDIR-001", "certain"),
+    ("const u = new URL('https://api.example.com/x');\nu.hostname = 'b.example.com';\nu.search = req.query.h;\n"
+     "fetch(u);", "JS-SSRF-001", None),
+    # a list that is filled after it is made
+    ("const c = [];\nc.push('a=' + req.query.a);\nres.setHeader('Set-Cookie', c);", "JS-INJ-006", "certain"),
+    ("const h = [];\nh.push(['X-A', req.query.a]);\nnew Response('x', { headers: h });", "JS-INJ-006", "review"),
+    # an allow-list test of the host: not proven complete
+    ("const u = new URL(req.query.u);\nif (u.hostname !== 'api.example.com') return res.end();\nfetch(u);",
+     "JS-SSRF-001", "review"),
+    ("const u = new URL(req.query.u);\nif (!['a.example'].includes(u.host)) return res.end();\nfetch(req.query.u);",
+     "JS-SSRF-001", "review"),
+    ("const u = new URL(req.query.u);\nif (u.origin !== 'https://me.example') return res.end();\n"
+     "res.redirect(u.toString());", "JS-REDIR-001", "review"),
+    ("const t = req.query.u;\nconst { hostname } = new URL(t);\nif (hostname !== 'me.example') return res.end();\n"
+     "res.redirect(t);", "JS-REDIR-001", "review"),
+    ("const u = new URL(req.query.u);\nif (ALLOWED.includes(u.hostname)) { axios.get(u.href); }",
+     "JS-SSRF-001", "review"),
+    ("const u = req.query.u;\nif (!isOk(new URL(u).host)) return res.end();\nfetch(u);", "JS-SSRF-001", "review"),
+    ("const u = new URL(req.query.u);\nif (u.protocol !== 'https:') return res.end();\nfetch(u);",
+     "JS-SSRF-001", "certain"),
+    # options that move a request or a file away
+    ("axios.get('/x', { baseURL: req.query.h });", "JS-SSRF-001", "certain"),
+    ("axios.post('/x', {}, { baseURL: req.query.h });", "JS-SSRF-001", "certain"),
+    ("axios('/x', { baseURL: req.query.h });", "JS-SSRF-001", "certain"),
+    ("axios.get('https://api.example.com/x', { baseURL: req.query.h });", "JS-SSRF-001", None),
+    ("axios.get('/x', { baseURL: 'https://api.example.com', params: req.query });", "JS-SSRF-001", None),
+    ("res.sendFile('a.txt', { root: path.join(BASE, req.query.d) });", "JS-PATH-001", "certain"),
+    ("res.sendFile('a.txt', { root: req.query.d });", "JS-PATH-001", "certain"),
+    ("res.download('a.txt', 'b.txt', { root: req.query.d });", "JS-PATH-001", "certain"),
+    ("res.sendFile('a.txt', { root: BASE, maxAge: req.query.d });", "JS-PATH-001", None),
+    ("res.download(path.join(BASE, 'a.txt'), req.query.n);", "JS-PATH-001", None),
+])
+def test_addresses_and_options(tmp_path, js_mode, body, rule, expected):
+    head = "const ALLOWED = ['api.example.com'];\n"
+    _expect(_handler(tmp_path, body, head), rule, expected, js_mode)
+
+
+def test_next_redirect_to_a_new_url(tmp_path, js_mode):
+    route = ("import { NextResponse } from 'next/server';\nexport async function GET(request) {\n"
+             "const u = request.nextUrl.searchParams.get('u');\n"
+             "return NextResponse.redirect(new URL(`/${u}`, request.url));\n}\n")
+    found = _scan(tmp_path, {"app/a/route.ts": route, "package.json": '{"dependencies": {"next": "15.0.0"}}'},
+                  routes_nextjs.discover)
+    _expect(found, "JS-REDIR-001", "certain", js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    (f"if (req.query.s) {{ if ({_INSIDE}) return res.end(); }}\nfs.readFileSync(p);", "review"),
+    (f"for (const q of []) {{ if ({_INSIDE}) return res.end(); }}\nfs.readFileSync(p);", "review"),
+    (f"if (req.query.a) {{ fs.statSync(BASE); }} else if ({_INSIDE}) {{ return res.end(); }}\nfs.readFileSync(p);",
+     "review"),
+    (f"[1].forEach(() => {{ if ({_INSIDE}) return; }});\nfs.readFileSync(p);", "review"),
+    (f"try {{ if ({_INSIDE}) throw new Error('x'); }} catch (e) {{ }}\nfs.readFileSync(p);", "review"),
+    (f"if (!req.query.f) {{ return res.end(); }} else if ({_INSIDE}) {{ return res.end(); }}\nfs.readFileSync(p);",
+     None),
+    (f"try {{ if ({_INSIDE}) throw new Error('x'); fs.readFileSync(p); }} catch (e) {{ res.end(); }}", None),
+    (f"if ({_INSIDE}) {{ res.end(); }} else {{ fs.readFileSync(p); }}", None),
+    (f"for (const q of [1]) {{ if ({_INSIDE}) return res.end();\nfs.readFileSync(p); }}", None),
+    (f"if ({_INSIDE}) return res.end();\n[1].forEach(() => {{ fs.readFileSync(p); }});", None),
+])
+def test_prefix_check_must_cover_the_call(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, _PREFIX + body), "JS-PATH-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("head,body,rule", [
+    ("const jsonfile = require('jsonfile');\n", "jsonfile.readFile(req.query.f, () => {});", "JS-PATH-001"),
+    ("const mz = require('mz/fs');\n", "mz.readFile(req.query.f);", "JS-PATH-001"),
+    ("const ofs = require('original-fs');\n", "ofs.readFileSync(req.query.f);", "JS-PATH-001"),
+    ("const { readFile } = require('some-fs-wrapper');\n", "readFile(req.query.f);", "JS-PATH-001"),
+    ("const h = require('@acme/helpers');\n", "h.redirect(req.query.u);", "JS-REDIR-001"),
+    ("const { https } = require('@acme/net');\n", "https.get(req.query.u);", "JS-SSRF-001"),
+])
+def test_unknown_package_with_an_old_name(tmp_path, js_mode, head, body, rule):
+    _expect(_handler(tmp_path, body, head), rule, "review", js_mode)
+
+
+@pytest.mark.parametrize("body,rule,expected", [
+    ("reply.raw.setHeader('Set-Cookie', request.query.u);", "JS-INJ-006", "certain"),
+    # the analysis takes a handler that writes the head itself for one that may refuse the request
+    ("reply.raw.writeHead(200, { 'Set-Cookie': request.query.u });", "JS-INJ-006", "review"),
+    ("reply.raw.setHeader('Location', request.query.u);", "JS-REDIR-001", "certain"),
+])
+def test_fastify_raw_reply(tmp_path, js_mode, body, rule, expected):
+    code = ("const fastify = require('fastify')();\nfastify.get('/a', async (request, reply) => {\n"
+            + body + "\n});\n")
+    _expect(_scan(tmp_path, {"a.js": code}), rule, expected, js_mode)
+
+
+def test_array_pattern_hides_a_constant(tmp_path, js_mode):
+    head = "const url = 'https://api.example.com/';\n"
+    _expect(_handler(tmp_path, "const [url] = req.query.u;\nfetch(url);", head), "JS-SSRF-001", "certain", js_mode)
+
+
+def _many(tmp_path, n):
+    body = "\n".join(f"const q{i} = lib{i}; db.readFile(q{i}); db.redirect(q{i});" for i in range(n))
+    (tmp_path / "server.js").write_text(_EXPRESS + "app.get('/a', (req, res) => {\n" + body + "\n});\n",
+                                        encoding="utf-8")
+    model = project.get_model(tmp_path)
+    routes, _ = routes_express.discover(model)
+    return model, routes, taint.flows(model, routes, rules_places.PLACE_SINKS, rules_places.PLACE_SANITIZERS,
+                                      rules_places.PLACE_MODELS)
+
+
+def test_many_lines_stay_fast(tmp_path, js_mode):
+    model, routes, flows = _many(tmp_path, 200)
+    start = time.perf_counter()
+    found = rules_places.findings_of(model, routes, flows)
+    assert time.perf_counter() - start < 2
+    assert len(found) == 200 * 1  # one REVIEW for each line
+    assert not taint.gaps(model)
+
+
+def test_work_limit_is_listed_as_a_gap(tmp_path, js_mode, monkeypatch):
+    model, routes, flows = _many(tmp_path, 20)
+    monkeypatch.setattr(rules_places, "WORK_BUDGET", 50)
+    rules_places.findings_of(model, routes, flows)
+    assert any("work limit" in why for _, _, why in taint.gaps(model))
