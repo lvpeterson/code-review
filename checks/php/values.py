@@ -7,7 +7,7 @@ are small: beyond a size they are folded into one leaf that keeps only what was 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from checks.php.tables import (ALL_USES, CHOSEN_REPLY, CODE_OPTIONS, OBJECT_MARKS, REPLY, SAFE_PROGRAMS,
                                SHELL_CODE, SHELLS, SQL_TEXT, Use)
@@ -50,6 +50,8 @@ class Value:
     closed: bool = False            # of an array: `fields` names all its elements, and each is certainly there
     size: int = 1
     depth: int = 0
+    # of a written `false`: (file, line), of the 'verify' entry it is in; kept out of comparing
+    off: tuple | None = field(default=None, compare=False)
 
 
 PLAIN_VALUE = Value(PLAIN)
@@ -162,7 +164,7 @@ def _common(a: Value, b: Value, name: str) -> tuple | None:
 def join(a: Value, b: Value) -> Value:
     """A value that is one of two."""
     if a is b or a == b:
-        return a
+        return a if not a.off or b.off else replace(a, off=None)
     out = _join(a, b)
     if out.closed:
         out = replace(out, closed=False)

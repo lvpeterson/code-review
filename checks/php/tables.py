@@ -360,4 +360,5 @@ XML_FLAGS = re.compile(r"\bLIBXML_(?:NOENT|DTDLOAD|DTDATTR|DTDVALID)\b")
 FORMATTERS = frozenset({"numberformatter", "datetime", "datetimeimmutable"})
 # marks that say what an object is, kept when values are put together
 OBJECT_MARKS = frozenset({"http", "phar", "storage", "doctrine", "mongo", "upload", "based", "outstream",
-                          "foreign"})     # made from request data, of one of FORMATTERS
+                          "foreign",      # made from request data, of one of FORMATTERS
+                          "facade"})      # of Laravel's HTTP facade, whose verbs take no options

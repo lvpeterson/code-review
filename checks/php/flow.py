@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 
 from tree_sitter import Node
 
-from checks.php import html_place, tables
+from checks.php import html_place, outbound, tables
 from checks.php.files import php_at_least_81
 from checks.php.parse import _preorder, node_text
 from checks.php.project import Target, _Type
@@ -1005,7 +1005,9 @@ class _Walker(Sinks):
     on_float = on_integer
 
     def on_boolean(self, node):
-        return lit("1" if self.text(node).lower() == "true" else "")
+        if self.text(node).lower() == "true":
+            return lit("1")
+        return replace(lit(""), off=(self.func.file, node.start_point[0] + 1))
         yield
 
     def on_null(self, node):
@@ -1149,7 +1151,10 @@ class _Walker(Sinks):
 
     def class_constant(self, holder: str, name: str) -> Value:
         """A class constant is a constant whatever it holds; its text is kept when the class is known."""
-        cls = self.project.cls(self.project.resolve_name(holder, self.func, "class"))
+        resolved = self.project.resolve_name(holder, self.func, "class")
+        if name in ("VERIFY", "PROXY") and resolved.lstrip("\\").lower() == "guzzlehttp\\requestoptions":
+            return lit(name.lower())
+        cls = self.project.cls(resolved)
         seen = set()
         while cls is not None and cls not in seen and holder.lower() != "static":
             seen.add(cls)
@@ -1363,6 +1368,8 @@ class _Walker(Sinks):
                 if key.const is None:
                     fields = None       # it may replace any element
                 elif len(fields) < MAX_FIELDS or key.const in fields:
+                    if value.off and key.const == "verify":
+                        value = replace(value, off=(self.func.file, entry.start_point[0] + 1))
                     fields[key.const] = fold(value)
             if parts[-1].type == "variadic_unpacking":
                 written, fields = False, None
@@ -1534,6 +1541,8 @@ class _Walker(Sinks):
         old = self.read(name)
         first = None if keys[0] is None else key_values[0].const
         if first is not None:
+            if value.off and first == "verify":
+                value = replace(value, off=(self.func.file, base.start_point[0] + 1))
             fields = with_field(old, first, value if len(keys) == 1 else None)
         else:       # `[]` never replaces an element; a computed key may replace any
             fields = old.fields if keys[0] is None else None
@@ -3583,6 +3592,7 @@ class _Walker(Sinks):
         if target.kind != "project" and cls == "str" and method in tables.GENERATOR_METHODS:
             return GENERATED
         if target.kind == "builtin" and cls == "httpclient" and method in ("create", "createforbaseuri"):
+            outbound.client(self, node, f"{text}::{method}()", method, values, False)
             return Value(marks=frozenset({"http"}))
         if target.kind != "project":
             facade = cls in tables.REQUEST_FACADES and self.project.cls(text.lstrip("\\")) is None
