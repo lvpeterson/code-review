@@ -266,6 +266,8 @@ class Taint:
     # Origins that were tested by a condition, handed to another method or changed by a call before a
     # sink of the newer rules: the value does not surely arrive there unchecked.
     doubted: frozenset[Origin] = frozenset()
+    # The text went through a URL builder: a redirect to it is never certain.
+    built_url: bool = False
 
     @property
     def unchecked(self) -> bool:
@@ -301,7 +303,7 @@ class Taint:
                      a.fixed_host and b.fixed_host, a.reshaped or b.reshaped, a.configured or b.configured,
                      a.bare_base or b.bare_base, _either_host(a, b),
                      (a.host_ends or a.host_done) and (b.host_ends or b.host_done), _both_filtered(a, b, origins),
-                     a.doubted | b.doubted)
+                     a.doubted | b.doubted, a.built_url or b.built_url)
 
     def clean_for(self, cls: str) -> bool:
         return cls in self.cleansed or (cls == "ssrf" and _HOST in self.cleansed)
@@ -391,7 +393,7 @@ def _marked_as(state: dict, going_on: dict) -> dict:
 def _shape(state: dict) -> dict:
     """What a loop must stop changing (hop trails do not count)."""
     return {k: (v.origins, v.cleansed, v.via_unknown, v.truncated, v.normal, v.rewritten, v.fixed_host,
-                v.reshaped, v.configured, v.bare_base, v.host_from, v.host_ends, v.filtered)
+                v.reshaped, v.configured, v.bare_base, v.host_from, v.host_ends, v.filtered, v.built_url)
             for k, v in state.items()}
 
 
@@ -2121,6 +2123,8 @@ class _Walk:
     def apply(self, e: dict, recv: Taint | None, args: list[Taint | None]) -> Taint | None:
         """One call or `new`, with the taint of its receiver and arguments known."""
         value = self.invoke(e, recv, args)
+        if value is not None and not value.built_url and taint_web.url_builder(self, e):
+            value = replace(value, built_url=True)
         if value is not None and e.get("k") != "new" and not value.cleansed >= ALL and self.rewrites(e):
             value = _rewritten(value)
         if value is not None and e.get("k") == "call":
@@ -2432,7 +2436,7 @@ class _Walk:
         if sink.cls not in OLD_CLASSES:
             value = self.stamp(value)
         # one hit per line and rule, and apart from it one for flows that need review
-        key = (file, line, sink.rule, method_key, value.via_unknown or value.truncated)
+        key = (file, line, sink.rule, method_key, value.via_unknown or value.truncated, value.built_url)
         old = self.hits.get(key)
         if old is not None:
             value = Taint.merge(old.taint, value)

@@ -339,7 +339,7 @@ high may be right.
 
 | Rule | Reports | REVIEW when | Can be missed |
 |---|---|---|---|
-| `JAVA-REDIR-001` | `sendRedirect`, `redirect:` view names, `RedirectView`, `Location` headers, `ResponseEntity.status(3xx).location`, JAX-RS `seeOther` | a configured base comes first; the flow is partly unread; see "Certain only when unchecked" below | a target that starts with constant text naming a host or a path (`/x...`, `items/`, `page.jsp?`) is taken as safe, also when the constant sits in a helper's caller |
+| `JAVA-REDIR-001` | `sendRedirect`, `redirect:` view names, `RedirectView`, `Location` headers, `ResponseEntity.status(3xx).location`, JAX-RS `seeOther` | a configured base comes first; the flow is partly unread; see "Certain only when unchecked" below | a target that starts with constant text naming a host, or a path that starts with `/` and has more after it (`/x...`, `/?q=`), or a relative one (`items/`, `page.jsp?`), is taken as safe, also when the constant sits in a helper's caller |
 | `JAVA-INJ-002` | `JpaSort.unsafe`, PageHelper and MyBatis-Plus order calls, a `Sort`/`Pageable` handed to a native query | the sort object comes from a caller other than the handler | column names passed to other query builders |
 | `JAVA-INJ-004` | SpEL, OGNL, MVEL, JEXL, EL, `ScriptEngine`, Groovy | `SimpleEvaluationContext` is the only context in the method (else in the imports) | expression libraries not listed |
 | `JAVA-INJ-005` | templates built from input (FreeMarker, Velocity, Handlebars, Pebble) and view names from input | `TemplateEngine.process` (name or template); no Thymeleaf in the module; a helper builds the name | a view name returned by a method outside the controller |
@@ -367,8 +367,14 @@ query parameters, a fragment or a path, to `toUriString`, `toUri` or
 `toString`. A variable path (`path`, `pathSegment`) counts only behind a named
 host, the current host, or a constant path of `/` and at least one more
 character; behind an empty start, `/` alone or a start with no leading slash it
-is REVIEW. Anything else, such as a builder kept in a variable or a call that
-takes the printed URL apart, is reported.
+is REVIEW. Behind a start of exactly `/`, a chain is also safe when it adds only
+query parameters, a fragment and constant path text that does not begin with `/`,
+a backslash or a blank and has no `{variable}`. Anything else, such as a builder
+kept in a variable or a call that takes the printed URL apart, is reported.
+
+A redirect address made with a URL builder is never certain: what is reported is
+REVIEW. Missed: a method of the project that returns builder text with no request
+value in it, which a value is then joined to, can still be certain.
 
 Two cases are silent in the Java rules: a builder kept in a variable whose path
 is replaced afterwards (`b.replacePath(value)`; `sendRedirect` still has the

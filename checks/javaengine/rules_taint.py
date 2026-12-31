@@ -65,6 +65,7 @@ def solved(model, routes: list):
 
 def certain(hit, cut: dict) -> bool:
     return (taint_solver.certain(hit, cut) and not hit.sink.review
+            and not (hit.sink.cls == "redirect" and hit.taint.built_url)
             and (hit.sink.cls in OLD_CLASSES or hit.taint.unchecked))
 
 
@@ -104,6 +105,8 @@ def _cause(hit, cut: dict) -> str:
         return f"the host {where}; the request controls the path or query"
     if hit.sink.cls not in OLD_CLASSES and not value.unchecked:
         return _DOUBTED
+    if hit.sink.cls == "redirect" and value.built_url:
+        return taint_web.MADE_BY_BUILDER
     return ("part of the flow could not be followed (an unresolved call, unreadable code, an aspect that "
             "rewrites the arguments, or an unknown receiver type)")
 

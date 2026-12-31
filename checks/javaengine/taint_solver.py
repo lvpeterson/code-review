@@ -236,7 +236,8 @@ def _compose(actual: Taint, path: Taint, between: tuple[Hop, ...], symbol) -> Ta
                 configured=actual.configured or path.configured, bare_base=actual.bare_base or path.bare_base,
                 host_from=path.host_from if path.fixed_host or not fixed else actual.host_from,
                 host_ends=path.host_ends or actual.host_ends or actual.host_done, filtered=actual.filtered,
-                doubted=actual.doubted | (actual.origins if symbol in path.doubted else frozenset()))
+                doubted=actual.doubted | (actual.origins if symbol in path.doubted else frozenset()),
+                built_url=actual.built_url or path.built_url)
     if path.filtered:
         out = out.through_filter({h for o, h in path.filtered if o == symbol})
     for h in (*between, *path.hops):
@@ -869,6 +870,8 @@ class _Solver:
         """The hit of one line: the first certain flow if there is one, else the first flow. It names
         the inputs of every flow of its kind and takes the highest severity of all."""
         good = [h for h in flows if certain(h, self.cut_methods)]
+        # a redirect that did not go through a URL builder stays certain beside one that did
+        good = [h for h in good if not (h.sink.cls == "redirect" and h.taint.built_url)] or good
         chosen = (good or flows)[0]
         peers = good or [h for h in flows if h.taint.all_filtered == chosen.taint.all_filtered]
         sink = max(flows, key=lambda h: taint._SEVERITY.get(h.sink.severity, 0)).sink

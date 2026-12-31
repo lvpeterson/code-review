@@ -37,6 +37,13 @@ _ADDS = frozenset({"queryParam", "queryParams", "queryParamIfPresent", "replaceQ
                    "replaceQueryParams", "query", "fragment", "pathSegment", "uriVariables", "build",
                    "buildAndExpand", "expand", "encode", "toUri"})
 _PRINTS = frozenset({"toUriString", "toUri", "toString", "toASCIIString", "toURL"})
+# Path text that, added to "/", cannot name a host: no leading slash, backslash or blank, no variable.
+_PLAIN_PATH = re.compile(r"(?:[^/\\{}\x00-\x20][^{}\x00-\x1f]*)?")
+# A type or getter that builds URLs, by the end of its name.
+_URL_BUILDER = re.compile(r"(?:UriComponentsBuilder|UriBuilder|URIBuilder|HttpUrl(?:\.Builder)?|"
+                          r"(?<![A-Za-z])UriComponents)$")
+MADE_BY_BUILDER = ("the address was made with a URL builder, and the scan does not judge which builder "
+                   "calls keep the host; check what the request can change")
 # A path added later cannot move the host behind these: a named host, or "/" and at least one more character.
 _HOST_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}\\\s]+(?:[/?#]|$)")
 _DEEP_PATH = re.compile(r"/[^/\\{}]")
@@ -110,12 +117,64 @@ def _path_start(walk, e: dict) -> str | None:
     return None
 
 
+def _root_chain(walk, e) -> bool:
+    """A chain that starts at exactly "/" and adds only a query, a fragment or constant path text."""
+    while isinstance(e, dict) and e.get("k") == "call":
+        name, args = e.get("name"), e.get("args") or []
+        if name == "fromPath" or name in _URL_STARTS:
+            return ("UriComponentsBuilder" in _words(e.get("obj")) and len(args) == 1
+                    and walk.constant(args[0]) == "/")
+        if name in ("path", "pathSegment"):
+            texts = [walk.constant(a) for a in args]
+            if not all(t is not None and _PLAIN_PATH.fullmatch(t) for t in texts):
+                return False
+        elif name not in _ADDS:
+            return False
+        e = e.get("obj")
+    return False
+
+
+def url_builder(walk, e: dict) -> bool:
+    """A call on a URL builder, or a new one. Only this call is looked at: the mark stays on the value."""
+    if e.get("k") == "new":
+        return _URL_BUILDER.search(walk.env.type_of(e) or "") is not None
+    obj = e.get("obj")
+    if e.get("k") != "call" or not isinstance(obj, dict):
+        return False
+    text = obj.get("name") if obj.get("k") == "call" else walk.env.type_of(obj) or obj.get("id") or obj.get("name")
+    return _URL_BUILDER.search(text or "") is not None
+
+
+def _spells_builder(node, names: set) -> bool:
+    for n in _walk(node):
+        if n.get("k") == "name" and n.get("id") in names:
+            return True
+        for key in ("id", "name", "type"):
+            if isinstance(n.get(key), str) and _URL_BUILDER.search(n[key]):
+                return True
+    return False
+
+
+def _made_by_builder(walk, expr) -> bool:
+    """The address is spelled with a URL builder, here or in a local it is made from. Constant builder
+    text carries no mark of its own."""
+    names = getattr(walk.m, "builder_locals", None)
+    if names is None:
+        names = walk.m.builder_locals = set()
+        for node in _walk_in_order(walk.m.body):
+            if node.get("k") == "local" and _spells_builder(node.get("init"), names):
+                names.add(node.get("name"))
+    return _spells_builder(expr, names)
+
+
 def fixed_builder(walk, e: dict) -> bool:
     """One unbroken chain that prints a URL: from a fixed start, through calls that can only add to the
     query, the fragment or the path. A list of what is safe: any other call, or a builder held in a
     variable, settles nothing. A variable path counts only behind a target it cannot move."""
     if e.get("name") not in _PRINTS:
         return False
+    if _root_chain(walk, e.get("obj")):
+        return True
     while True:
         e = e.get("obj")
         if not isinstance(e, dict) or e.get("k") != "call":
@@ -282,6 +341,8 @@ def _redirect(walk, value, expr, line: int, owner: str, method: str, title: str)
     review = ""
     if head is not None and _strip(head).startswith("\x00"):
         review = "a configured base comes first; check that it names the host or ends inside a path"
+    elif _made_by_builder(walk, expr):
+        review = MADE_BY_BUILDER
     _hit(walk, value, line, "redirect", "JAVA-REDIR-001", "medium", owner, method, title, [expr], review)
 
 
@@ -320,6 +381,8 @@ def adjust(walk, sink: Sink, exprs: list, value) -> Sink | None:
         if head is not None and _strip(head).startswith("\x00"):
             return replace(sink, review="a configured base comes first; check that it names the host or ends "
                                         "inside a path")
+        if not sink.review and _made_by_builder(walk, first):
+            return replace(sink, review=MADE_BY_BUILDER)
     if sink.cls == "jndi":
         head = walk.head(first)
         if head is not None and _SAFE_NAME.match(head):

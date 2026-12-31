@@ -5,7 +5,9 @@ import time
 
 import pytest
 
-from tests.test_java_rules_taint import HEAD, brief, check, line_of
+from core.registry import get_analyzer
+from tests.javaengine_util import write_tree
+from tests.test_java_rules_taint import HEAD, SRC, brief, check, line_of
 
 IMPORTS = ("import jakarta.servlet.http.*;\nimport org.springframework.stereotype.Controller;\n"
            "import org.springframework.web.bind.annotation.*;\nimport java.util.*;\n")
@@ -509,8 +511,8 @@ def test_a_path_added_after_a_fixed_target_stays_quiet(tmp_path, chain):
     ('UriComponentsBuilder b = UriComponentsBuilder.fromPath("/orders/"); b.path(v); ', "b", "REVIEW"),
     ("", 'UriComponentsBuilder.fromPath("/cb").host(v).path(v)', "REVIEW"),
     ("", 'UriComponentsBuilder.fromPath("/").host(v).path("/x/" + v)', "REVIEW"),
-    ("", 'UriComponentsBuilder.fromUriString(v).path(v)', None),
-    ("", 'UriComponentsBuilder.fromPath(v).path("x")', None),
+    ("", 'UriComponentsBuilder.fromUriString(v).path(v)', "REVIEW"),
+    ("", 'UriComponentsBuilder.fromPath(v).path("x")', "REVIEW"),
 ])
 def test_a_path_added_to_an_open_target(tmp_path, pre, chain, confidence):
     found = run(tmp_path, web(f'''
@@ -519,3 +521,84 @@ def test_a_path_added_to_an_open_target(tmp_path, pre, chain, confidence):
     {pre}return "redirect:" + {chain}.toUriString(); }}
 ''', annotation="@Controller", imports=BUILDERS))
     assert [(f.check_id, f.confidence) for f in found] == [("JAVA-REDIR-001", confidence)]
+
+
+@pytest.mark.parametrize("chain", [
+    'UriComponentsBuilder.fromPath("/").queryParam("error", v)',
+    'UriComponentsBuilder.fromUriString("/").queryParam("error", v)',
+    'UriComponentsBuilder.fromPath("/").path("login").queryParam("error", v)',
+    'UriComponentsBuilder.fromPath("/").path("login").path("x").queryParam("e", v).fragment(v).build().encode()',
+    'UriComponentsBuilder.fromPath("/").pathSegment("login").queryParam("error", v)',
+    'UriComponentsBuilder.fromPath("/").fragment(v)',
+    'UriComponentsBuilder.fromPath("/").path("x").path(v)',
+])
+def test_a_query_or_constant_path_after_the_root_stays_quiet(tmp_path, chain):
+    expect(tmp_path, f'''
+  @GetMapping("/a") String a(@RequestParam String v) {{
+    return "redirect:" + {chain}.toUriString(); }}
+  @GetMapping("/b") void b(@RequestParam String v, HttpServletResponse r) throws Exception {{
+    r.sendRedirect({chain}.toUriString()); }}
+''', [], annotation="@Controller", imports=BUILDERS)
+
+
+@pytest.mark.parametrize("chain", [
+    'UriComponentsBuilder.fromPath("/").path("/evil").queryParam("e", v)',
+    'UriComponentsBuilder.fromPath("/").path("\\\\evil").queryParam("e", v)',
+    'UriComponentsBuilder.fromPath("/").path("\\t/evil").queryParam("e", v)',
+    'UriComponentsBuilder.fromPath("/").path("").path("/evil").queryParam("e", v)',
+    'UriComponentsBuilder.fromPath("/").path("{h}").queryParam("e", "1").buildAndExpand(v)',
+    'UriComponentsBuilder.fromPath("/").pathSegment("/evil").queryParam("e", v)',
+    'UriComponentsBuilder.fromPath("/").path(v)',
+    'UriComponentsBuilder.fromPath("/").host(v).queryParam("e", "1")',
+    'UriComponentsBuilder.fromPath("//").queryParam("e", v)',
+    'UriComponentsBuilder.fromPath(v)',
+    'UriComponentsBuilder.fromUriString(v).queryParam("e", "1")',
+])
+def test_the_look_alikes_of_a_root_chain_are_reported_for_review(tmp_path, chain):
+    expect(tmp_path, f'''
+  @GetMapping("/a") String a(@RequestParam String v) {{
+    return "redirect:" + {chain}.toUriString(); }}
+  @GetMapping("/b") void b(@RequestParam String v, HttpServletResponse r) throws Exception {{
+    r.sendRedirect({chain}.toUriString()); }}
+''', [('return "redirect:"', "JAVA-REDIR-001", "REVIEW"), ("r.sendRedirect", "JAVA-REDIR-001", "REVIEW")],
+        annotation="@Controller", imports=BUILDERS)
+
+
+@pytest.mark.parametrize("body", [
+    'String s = UriComponentsBuilder.fromUriString(v).toUriString(); return "redirect:" + s;',
+    'UriComponentsBuilder b = UriComponentsBuilder.fromUriString(v); b.queryParam("e", "1"); '
+    'return "redirect:" + b.build().toUri();',
+    'return "redirect:" + via(v);',
+    'return "redirect:" + UriComponentsBuilder.fromPath("/x").toUriString() + "?e=" + v;',
+    'String s = UriComponentsBuilder.fromPath("/x").toUriString(); return "redirect:" + s + v;',
+    'return "redirect:" + new org.apache.http.client.utils.URIBuilder(v).toString();',
+])
+def test_an_address_made_with_a_builder_is_never_certain(tmp_path, body):
+    found = run(tmp_path, web(f'''
+  @GetMapping("/a") String a(@RequestParam String v) throws Exception {{
+    {body} }}
+  private String via(String v) {{ return UriComponentsBuilder.fromUriString(v).toUriString(); }}
+''', annotation="@Controller", imports=BUILDERS))
+    assert [(f.check_id, f.confidence) for f in found] == [("JAVA-REDIR-001", "REVIEW")]
+
+
+def test_a_direct_flow_stays_certain_beside_a_builder_flow(tmp_path):
+    expect(tmp_path, '''
+  @GetMapping("/a") String a(@RequestParam String v) { return "redirect:" + v; }
+  @GetMapping("/b") void b(@RequestParam String v, HttpServletResponse r) throws Exception { send(r, v); }
+  @GetMapping("/c") void c(@RequestParam String v, HttpServletResponse r) throws Exception {
+    send(r, UriComponentsBuilder.fromUriString(v).toUriString()); }
+  private void send(HttpServletResponse r, String to) throws Exception { r.sendRedirect(to); }
+''', [('return "redirect:" + v', "JAVA-REDIR-001", None), ("private void send", "JAVA-REDIR-001", None)],
+        annotation="@Controller", imports=BUILDERS)
+
+
+def test_the_older_redirect_finding_stays_beside_a_builder_review(tmp_path):
+    text = web('''
+  @GetMapping("/a") void a(@RequestParam String v, HttpServletResponse r) throws Exception {
+    r.sendRedirect(UriComponentsBuilder.fromUriString(v).toUriString()); }
+''', annotation="@Controller", imports=BUILDERS)
+    write_tree(tmp_path, {SRC + "C.java": text})
+    found = get_analyzer("java", "spring")(tmp_path).analyze().findings
+    assert sorted((f.check_id, f.confidence or "") for f in found if "REDIR" in f.check_id) == [
+        ("JAVA-REDIR-001", "REVIEW"), ("REDIRECT-001", "")]
