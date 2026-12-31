@@ -349,26 +349,33 @@ No finding shows more than the first two characters of a value, and the HTML rep
 (a route card can still show the handler that holds one).
 
 **JAVA-SEC-001** reports a literal credential in `application*` / `bootstrap*` config, in a secret-named field,
-local, setter, login or connection call, or annotation attribute, a password inside a URL, and a value in the format of a
-platform token. It is REVIEW when the value looks like a sample or default (`changeme`, `root`, `123456`), is the
-default behind `${X:...}` / `getOrDefault` / `orElse`, belongs to a profile that is not production and not made
-active by the base config, is replaced by the production profile, or is only linked by name (`map.put("password", ...)`,
-a comparison). Where the crypto review reports the same line as `SECRET-*`, only this finding stays.
+local, setter, login or connection call, or annotation attribute, a password inside a URL or connection string, and a
+value in the format of a provider key or platform token, wherever that literal stands. It is REVIEW when the value looks
+like a sample or default (`changeme`, `root`, `123456`), is a password hash, is the default behind `${X:...}` /
+`getOrDefault` / `orElse` or one arm of a `?:`, belongs to a profile that is not production and not made active by the
+base config, is replaced by the production profile, is the initial value of a field that a constructor, a setter binding
+or `@Value` can replace, is only linked by name (`map.put("password", ...)`, `Map.of`, `setProperty`, a comparison,
+`return "..."` in `getPassword()`), or may be no credential (a name such as `resetPassword` or `wrongPassword` with a
+value that is not a plain code, path or message key). The crypto review's `SECRET-*` finding on the same line is left
+out only where it is the same value and this finding is at least as strong.
 
 **JAVA-CRY-003** reports a fixed `http://` URL to a non-local host together with credentials: `user:password@`, an
 `Authorization` header, basic or bearer auth, a password or token form field. It is REVIEW when the two are in one
-method but not provably in one request, and REVIEW (low) for one-word and `.local` / `.internal` host names.
-`localhost` and loopback addresses are not reported.
+method but not provably in one request (a client shared by two requests is no proof), and REVIEW (low) for one-word and
+`.local` / `.internal` host names. `localhost` and loopback addresses are not reported.
 
 **JAVA-CRY-004** reports an HMAC signing key written in the source (auth0, JJWT, Nimbus), and a key from config that
 is shorter than the algorithm needs (JJWT reads a `String` key as base64). A short `jwt` key in config with no use
-found is REVIEW. A long key in config is JAVA-SEC-001; a key from the environment is not reported. Literal keys given
-to `SecretKeySpec`, `PBEKeySpec` and keystores belong to the crypto review (`JC-*`).
+found is REVIEW; if the value is also a real-looking secret, the certain JAVA-SEC-001 is reported instead and names the
+length. A long key in config is JAVA-SEC-001; a key from the environment is not reported. Literal keys given to
+`SecretKeySpec`, `PBEKeySpec` and `KeyStore` calls belong to the crypto review (`JC-*`).
 
 **Can be missed:** config outside the standard Spring / Quarkus / MicroProfile files (server XML, `.env`, custom
 property files, test resources); values computed, encoded or joined at run time; keys reached through
 `@ConfigurationProperties` getters (judged only by their config name); URLs taken from config; a credential whose name
-does not end in a word such as `password`, `secret`, `token` or `apiKey`; Kotlin files; a `token` value with no digit.
+does not end in a word such as `password`, `secret`, `token` or `apiKey` and whose value has no known key format
+(for example a client call such as `auth("...")`); under a name that describes a credential (`changePassword`,
+`expiredToken`), a value made of plain words, a path or a code; Kotlin files; a `token` value with no digit.
 
 ## What's not covered at all
 

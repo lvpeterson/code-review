@@ -1,21 +1,26 @@
 """JAVA-SEC-001 (hardcoded secret or credential), JAVA-CRY-003 (credentials sent over plain http://) and
 JAVA-CRY-004 (short or literal HMAC signing secret).
 
-Token formats are copied from checks/secrets.py (design decision 4: that module is not imported). The crypto
-family reports literal JCA keys (SecretKeySpec, PBEKeySpec, keystore passwords), so those are left to it. No
-finding holds more than the first two characters of a value.
+Token formats are the patterns of checks/secrets.py, which the crypto family also uses; only the patterns are
+taken, no SECRET-* id is emitted here. The crypto family reports literal JCA keys (SecretKeySpec, PBEKeySpec,
+keystore passwords), so those are left to it. No finding holds more than the first two characters of a value.
 
 A finding is certain when the value looks like a real credential, its target is named as one (or is a proven
-signing call) and it applies in production. Samples, defaults behind a placeholder, other profiles and anything
-linked by name only are REVIEW."""
+signing call), or the value itself is a provider key or a password in a connection string, and it applies in
+production. Samples, hashes, defaults behind a placeholder, other profiles, values that may be replaced and
+anything linked by name only are REVIEW."""
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 
+from checks import secrets
 from checks.javaengine import sites
 from checks.javaengine.config import _profile_matches
 from checks.javaengine.findings import java_finding
 from checks.javaengine.ir import iter_types
+from core.fsutil import read_text_safe
+from core.rulescan import mask_comments
 
 # -- names ------------------------------------------------------------------
 
@@ -35,7 +40,8 @@ def secret_name(name: str) -> bool:
     """`name` (an identifier, a property key, a header or field name) is one that holds a credential. It must
     END with the word: `passwordPattern`, `token-expiration` and `secret-name` describe one."""
     flat = _squash(name.rstrip("]0123456789["))
-    return bool(_SECRET_END.search(flat)) or bool(re.search(r"(?:^|[._-])jwt[._-]key$", name.lower()))
+    # "pass" counts only as a word of its own (DB_PASS, db.pass), not inside "compass" or "bypass"
+    return bool(_SECRET_END.search(flat)) or bool(re.search(r"(?:^|[._-])(?:jwt[._-]key|pass)$", name.lower()))
 
 
 def _signing_name(name: str) -> bool:
@@ -45,12 +51,30 @@ def _signing_name(name: str) -> bool:
 
 # -- values -----------------------------------------------------------------
 
-_TOKEN_FORMAT = re.compile(
-    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bglpat-[0-9A-Za-z_-]{20}|\bgh[pousr]_[A-Za-z0-9]{36}|"
-    r"\bxox[baprs]-[0-9A-Za-z-]{10}|\bsk_live_[0-9A-Za-z]{16}|\bAIza[0-9A-Za-z_-]{35}|"
-    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY")
-_REFERENCE = re.compile(r"(?i)^(?:\{cipher\}|ENC\(|vault:|configserver:|secret:|sm:|ssm:|arn:|classpath:|file:|"
-                        r"env:|keyvault:|\$[A-Za-z_]|%[A-Za-z_]+%|#\{|\{\{|@[\w.]+@$)")
+# in secrets.secret_rules() order: AWS key ID, private key, platform token, AWS secret key, then the name rules.
+# They are picked by position: a quoted SECRET id here would count that rule as one of this family.
+_LINE_RULES = secrets.secret_rules()
+_BY_VALUE, _AWS_SECRET = _LINE_RULES[:3], _LINE_RULES[3]
+_TOKEN_FORMAT = re.compile("|".join(
+    [r.pattern for r in _BY_VALUE]
+    + [r"\bsk_live_[0-9A-Za-z]{16}", r"\bAIza[0-9A-Za-z_-]{35}"]))
+# "$NAME", "$a_name" and "$env.X" are references; "$ecretPass12" may be a password
+_REFERENCE = re.compile(r"(?i:\{cipher\}|ENC\(|vault:|configserver:|secret:|sm:|ssm:|arn:|classpath:|file:|"
+                        r"env:|keyvault:|%[A-Za-z_]+%|#\{|\{\{|@[\w.]+@$)|"
+                        r"\$(?:[A-Z_][A-Z0-9_]*$|[a-z0-9]*_[a-z0-9_]*$|env[.:]|\()")
+_HASH = re.compile(r"(?i)\{(?:bcrypt|argon2[^}]{0,20}|pbkdf2[^}]{0,20}|scrypt[^}]{0,20}|sha-?\d{0,3}|ssha\d{0,3}|md[45]|"
+                   r"ldap)\}|\$2[abxy]\$\d\d\$|\$argon2")
+# words of a name that say it describes a credential (a message, a code, a page) and does not hold one
+_DESCRIBING = frozenset(
+    "wrong invalid incorrect bad expired missing empty illegal mismatch error err msg message code regex regexp "
+    "pattern rule format change reset update forgot modify perm permission authority column col field param "
+    "header attr attribute url uri path page view route endpoint get find query check verify validate cache prefix "
+    "label title".split())
+_SENTENCE = re.compile(r"(?i)[,.!?:;]\s|[.!?]$|\b(?:password|passwd|secret|token|key|must|not|is|are|the|please|your|"
+                       r"cannot|invalid|wrong|required|enter)\b")
+_ERROR_CODE = re.compile(r"[A-Z]{2,}(?:[-_][A-Z]+){0,6}[-_]\d+")
+_PAGE = re.compile(r"(?i)\.(?:html?|jsp|ftl|vm|json|xml|do|action|css|js)$")
+_KEY_FILE = re.compile(r"(?i)\.(?:pem|key|p12|pfx|jks|der|pub|crt|cer|keystore)$")
 _CLASS_NAME = re.compile(r"(?:[a-z_][a-z0-9_]*\.){2,}[A-Z]\w*")
 _PATH = re.compile(r"\.{0,2}/[\w./{}*-]*")
 _HEADERS = {"authorization", "bearer", "basic", "cookie", "setcookie", "xauthtoken", "xcsrftoken", "xxsrftoken",
@@ -66,20 +90,62 @@ _SAMPLE_PART = re.compile(r"(?i)change.?me|your[-_ ]|example|sample|dummy|placeh
 _SAMPLE_WORD = re.compile(r"(?i)password|passwd|secret|token|apikey|api[-_]key|demo|test")
 
 
+def _words(name: str) -> set:
+    return {w.lower() for w in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name)}
+
+
+def _random_like(part: str) -> bool:
+    return len(part) >= 20 and all(re.search(c, part) for c in ("[a-z]", "[A-Z]", r"\d"))
+
+
+def _is_path(v: str) -> bool:
+    if _KEY_FILE.search(v) and " " not in v:
+        return True
+    return bool(_PATH.fullmatch(v)) and not any(_random_like(x) for x in v.split("/"))
+
+
+def _is_regex(v: str) -> bool:
+    return bool(re.search(r"\[\^?(?:a-z|A-Z|0-9)", v)) or \
+        (v.startswith("^") and v.endswith("$") and bool(re.search(r"[\[\]\\{}()*+?.|]", v[1:-1])))
+
+
+def _symbolic(v: str) -> bool:
+    """A message key, error code, permission, column, page or template, not a random value."""
+    if _PAGE.search(v) or _ERROR_CODE.fullmatch(v):
+        return True
+    bare = re.sub(r"%[sd]|\{\w{0,20}\}", "", v)
+    parts = [p for p in re.split(r"[._:/\-]+", bare) if p]
+    if not all(re.fullmatch(r"[A-Za-z]+\d{0,3}|\d{1,3}", p) for p in parts):
+        return False
+    return bare != v or len(parts) >= 3 or all(p.isalpha() for p in parts)
+
+
 def judge(name: str, value: str) -> str | None:
-    """None: not a credential. "sample": hardcoded, but it looks like a stand-in or a default. "real"."""
+    """None: not a credential. "sample": hardcoded, but it looks like a stand-in or a default. "hash": a password
+    hash. "unsure": it may be a credential. "real"."""
     v = value.strip()
     if len(v) < 3 or set(v) <= {"*"} or "${" in v or _REFERENCE.match(v) or v.lower().startswith(("http://", "https://", "jdbc:")):
         return None
     if _TOKEN_FORMAT.search(v):
         return None if "EXAMPLE" in v else "real"
+    if _HASH.match(v):
+        return "hash"
     flat = _squash(v)
-    if not flat or flat in _HEADERS or _CLASS_NAME.fullmatch(v) or _PATH.fullmatch(v):
+    if not flat or flat in _HEADERS or _CLASS_NAME.fullmatch(v) or _is_path(v) or _is_regex(v):
         return None
-    if len(v.split()) >= 3 or v.endswith((":", "_", "-", ".")):    # a message, or a prefix of a key
+    if re.search(r"%[sd]|\{\d\}", v) and _symbolic(v):              # a template for a cache key or a message
         return None
     word = _squash(name)
-    if v.isdigit() and not re.search(r"(?:password|passwd|pwd|secret|passphrase)$", word):
+    describing = bool(_words(name) & _DESCRIBING)
+    if len(v.split()) >= 3:                                         # a message, or a passphrase
+        if describing or _SENTENCE.search(v) or not re.search(r"(?:password|passphrase|secret)$", word):
+            return None
+        return "unsure"
+    if v.endswith((":", "_", "-", ".")) and re.fullmatch(r"(?:[A-Za-z]+\d{0,3}[._:/\-])+", v):   # a prefix of a key
+        return None
+    if describing:
+        return None if _symbolic(v) else "unsure"
+    if v.isdigit() and not re.search(r"(?:password|passwd|pwd|pass|secret|passphrase)$", word):
         return None
     # a "token" is often the name of one (a header, an attribute, a session key): a real one has digits
     if _TOKEN_END.search(word) and not word.endswith("secrettoken") and not any(c.isdigit() for c in v) \
@@ -90,6 +156,8 @@ def judge(name: str, value: str) -> str | None:
         return "sample"
     if re.fullmatch(r"[A-Za-z_.\-]+", v) and _SAMPLE_WORD.search(v):
         return "sample"
+    if v.startswith("$") or _ERROR_CODE.fullmatch(v):
+        return "unsure"
     return "real"
 
 
@@ -107,55 +175,145 @@ def mask(value: str) -> str:
 
 # -- collecting -------------------------------------------------------------
 
+_DOUBT = {
+    "sample": "The value looks like a sample or a default: check that no running system accepts it.",
+    "unsure": "The name or the value may describe a message, a code or a reference: check that it is a credential.",
+}
+
+
 class _Out:
-    """One finding per place. JAVA-CRY-004 wins over JAVA-SEC-001, certain over REVIEW."""
+    """One finding per place and flaw: a secret (JAVA-SEC-001 or JAVA-CRY-004) and plain HTTP (JAVA-CRY-003) on one
+    line are both kept. Of two secret findings certain wins over REVIEW, then JAVA-CRY-004 over JAVA-SEC-001."""
 
     def __init__(self):
-        self.found: dict[tuple[str, int], tuple] = {}
-        self.taken: set[tuple[str, int]] = set()     # places the crypto family reports
+        self.found: dict[tuple[str, int, bool], tuple] = {}
+        self.taken: set[tuple[str, int]] = set()      # places the crypto family reports
+        self.replaced: set[tuple[str, int]] = set()   # initial values of fields that something else sets
+        self.reported: dict[tuple[str, str], list] = defaultdict(list)     # (file, value): [(line, certain)]
 
-    def add(self, check_id, severity, title, text, file, line, confidence):
-        rank = (check_id == "JAVA-CRY-004", confidence is None)
-        old = self.found.get((file, line))
+    def add(self, check_id, severity, title, text, file, line, confidence, value=None):
+        if (file, line) in self.replaced and check_id != "JAVA-CRY-003":
+            if check_id == "JAVA-SEC-001":
+                severity = "medium"
+            confidence = "REVIEW"
+            text += " This is an initial value that may be replaced at start-up: check what is used."
+        if value is not None:
+            self.reported[(file, value)].append((line, confidence is None))
+        key = (file, line, check_id == "JAVA-CRY-003")
+        rank = (confidence is None, check_id == "JAVA-CRY-004")
+        old = self.found.get(key)
         if old is None or rank > old[0]:
-            self.found[(file, line)] = (rank, check_id, severity, title, text, confidence)
+            self.found[key] = (rank, check_id, severity, title, text, confidence, {value})
+        elif rank == old[0]:
+            if old[1] == check_id and old[4] == text:
+                old[6].add(value)
+
+    def known(self, value, file, line, certain, literal_lines) -> bool:
+        """This literal is already reported, at least as strongly: on its line, or a line or two away at the
+        declaration that holds it (a line with no literal of this value of its own)."""
+        return any(was >= certain and (at == line or (abs(at - line) <= 2 and at not in literal_lines))
+                   for at, was in self.reported.get((file, value), ()))
 
     def secret(self, name, value, where, file, line, *, confidence=None, why=""):
         """JAVA-SEC-001 for `value` given to `name`, if the value can be a credential."""
         verdict = judge(name, value)
         if verdict is None:
             return
-        if verdict == "sample":
+        if verdict != "real":
             confidence = "REVIEW"
-            why = (why + " The value looks like a sample or a default: check that no running system "
-                         "accepts it.").strip()
+            why = f"{why} {_DOUBT.get(verdict, '')}".strip()
         token = " It has the format of a platform token or key: revoke it." if _TOKEN_FORMAT.search(value) else ""
+        if verdict == "hash":
+            text = (f"{where} holds a password hash, {mask(value)}. Whoever reads it can try to guess the password "
+                    f"offline. Keep hashes out of the source and check that the password is strong. {why}")
+        else:
+            text = (f"{where} holds the literal value {mask(value)}.{token} Anyone who can read the source or the "
+                    f"build can use it. Load it from the environment or a secret store and change the value. {why}")
         self.add("JAVA-SEC-001", "high" if confidence is None else "medium", "Hardcoded secret or credential",
-                 f"{where} holds the literal value {mask(value)}.{token} Anyone who can read the source or the build "
-                 f"can use it. Load it from the environment or a secret store and change the value. {why}".strip(),
-                 file, line, confidence)
+                 text.strip(), file, line, confidence, value)
 
-    def findings(self):
-        return [java_finding(check_id, severity, title, text, file, line, confidence=confidence)
-                for (file, line), (_, check_id, severity, title, text, confidence) in sorted(self.found.items())
-                if check_id != "JAVA-SEC-001" or (file, line) not in self.taken]
+    def findings(self, model):
+        out, texts = [], {}
+        for (file, line, _), (_, check_id, severity, title, text, confidence, values) in sorted(self.found.items()):
+            if check_id == "JAVA-SEC-001" and (file, line) in self.taken:
+                continue
+            finding = java_finding(check_id, severity, title, text, file, line, confidence=confidence)
+            if check_id != "JAVA-CRY-003" and file.endswith(".java"):
+                if file not in texts:
+                    texts[file] = mask_comments(read_text_safe(model.root / file), "c").split("\n")
+                if 0 < line <= len(texts[file]):
+                    finding.covers = _covers(finding, texts[file][line - 1], values - {None})
+            out.append(finding)
+        return out
+
+
+_SEVERITY = {"info": 0, "low": 1, "medium": 2, "high": 3}
+
+
+def _covers(finding, text: str, values: set) -> frozenset:
+    """The SECRET-* line rules whose every hit on this line is a secret of this finding, which is as strong."""
+    covered, kept = set(), set()
+    for rule in _LINE_RULES:
+        exclude = rule.rx("exclude")
+        hits = [m for m in rule.rx().finditer(text) if not rule.keep or rule.keep(m)]
+        if not hits or (exclude and exclude.search(text)):
+            continue
+        strong = (finding.confidence is None or rule.confidence is not None) \
+            and _SEVERITY[finding.severity] >= _SEVERITY[rule.severity]
+        for m in hits:
+            if "value" in m.groupdict():
+                found = m.group("value")
+                same = any(found == v or found.endswith("}" + v) for v in values)
+            elif rule is _AWS_SECRET:
+                same = any(m.group(0).endswith(v) for v in values)
+            else:
+                same = any(m.group(0) in v for v in values)
+            (covered if strong and same else kept).add(rule.id)
+    return frozenset(covered - kept)
 
 
 # -- application config -----------------------------------------------------
 
-_URL_USER = re.compile(r"(?i)^[a-z][a-z0-9+.:-]{1,30}://[^/@\s:]{0,100}:([^/@\s]{1,200})@")
+# the password runs to the last "@" before the path, so that one holding "@" is read whole
+_URL_USER = re.compile(r"(?i)^[a-z][a-z0-9+.:-]{1,30}://[^/@\s:]{0,100}:([^/\s]{1,200})@(?=[^/@\s]*(?:[/?#;]|$))")
 _URL_PARAM = re.compile(r"(?i)[?&;](?:password|pwd)=([^&;\s]{1,200})")
 _DEV_PROFILE = re.compile(r"(?i)(?:^|[-_,&| (])(?:dev|development|test|testing|local|ci|it|e2e|h2|demo)(?:$|[-_,&| )0-9])")
 _DEFAULTED = re.compile(r"\$\{([^${}:]{1,200}):([^${}]{0,500})\}")
+_TEMPLATE = re.compile(r"\{\w{0,30}\}|%[sdv]|<[^<>]{0,30}>|\$\w+|#\{.*|\$\{.*|:\w+")
+
+
+def _resolve(text: str) -> str:
+    """`text` with every `${x:default}` replaced by its default, nested ones included."""
+    for _ in range(6):
+        new = _DEFAULTED.sub(lambda m: m.group(2), text)
+        if new == text:
+            break
+        text = new
+    return text
+
+
+def _defaulted(text: str):
+    """(setting, default) when `text` is one placeholder with a literal default, else None."""
+    m = re.match(r"\$\{([^${}:]{1,200}):", text)
+    if not m or not text.endswith("}"):
+        return None
+    default = _resolve(text)
+    return None if "${" in default else (m.group(1), default)
+
+
+def _url_password(value: str) -> str | None:
+    """The password written inside a URL or connection string."""
+    m = _URL_USER.match(value) or _URL_PARAM.search(value)
+    return None if not m or _TEMPLATE.fullmatch(m.group(1)) else m.group(1)
 
 
 class _Entry:
     def __init__(self, cv, key, confidence, why):
         self.cv, self.key, self.confidence, self.why = cv, key, confidence, why
         self.value, self.default_of = cv.value.strip(), None
-        m = _DEFAULTED.fullmatch(self.value)
-        if m:
-            self.default_of, self.value = m.group(1), m.group(2).strip()
+        got = _defaulted(self.value)
+        if got:
+            self.default_of, self.value = got[0], got[1].strip()
             self.confidence = "REVIEW"
             self.why = (f"{self.why} It is the default behind ${{{self.default_of}}}: it is used where that "
                         "is not set.").strip()
@@ -198,22 +356,32 @@ def _config_findings(entries: dict, used: dict, out: _Out) -> None:
         for e in settings:
             cv, value = e.cv, e.value
             sink = used.get((module_dir, _normal(e.key)))
+            why = e.why
             if sink or _signing_name(e.key):
                 size = len(value.encode())
                 if sink and sink[2]:
                     size = min(size, _decoded(value))
                 need = sink[1] if sink else 32
-                if value and "${" not in value and not _REFERENCE.match(value) and size < need:
+                if value and "${" not in value and not _REFERENCE.match(value) and not _is_path(value) \
+                        and size < need:
                     confidence = e.confidence if sink and sink[0] else "REVIEW"
                     note = "" if sink else (" No call that uses it was found: check that it is the key of an HMAC "
                                             "algorithm.")
                     _short_key(out, f"The setting '{e.key}'", value, size, need, cv.file, cv.line, confidence,
                                f"{e.why}{note}")
-                    continue
-            url = _URL_USER.match(value) or _URL_PARAM.search(value)
-            if url:
-                out.secret("password", url.group(1), f"The URL in the setting '{e.key}'", cv.file, cv.line,
-                           confidence=e.confidence, why=e.why)
+                    if confidence is None:
+                        continue
+                    # a certain hardcoded secret is the stronger finding
+                    why = f"{why} It is {size} bytes: an HMAC signing key needs {need}.".strip()
+            resolved = _resolve(value)
+            password = _url_password(resolved)
+            if password:
+                confidence, note = e.confidence, why
+                if resolved != value and _url_password(value) != password:
+                    confidence = "REVIEW"
+                    note = f"{why} It is a default behind a placeholder.".strip()
+                out.secret("password", password, f"The URL in the setting '{e.key}'", cv.file, cv.line,
+                           confidence=confidence, why=note)
                 continue
             if secret_name(e.key):
                 name = e.key.rsplit(".", 1)[-1]
@@ -222,14 +390,15 @@ def _config_findings(entries: dict, used: dict, out: _Out) -> None:
                 name = "secret"
             else:
                 continue
-            out.secret(name, value, f"The setting '{e.key}'", cv.file, cv.line, confidence=e.confidence, why=e.why)
+            out.secret(name, value, f"The setting '{e.key}'", cv.file, cv.line, confidence=e.confidence, why=why)
 
 
 def _short_key(out, what, value, size, need, file, line, confidence, why=""):
     out.add("JAVA-CRY-004", "high", "Short or hardcoded HMAC signing secret",
             f"{what} is the signing secret {mask(value)}, {size} bytes where the algorithm needs {need}. A short "
             "key can be guessed from one signed token, and a key in the source lets its readers sign tokens and "
-            f"sessions. Use at least {need} random bytes from a secret store. {why}".strip(), file, line, confidence)
+            f"sessions. Use at least {need} random bytes from a secret store. {why}".strip(), file, line, confidence,
+            value)
 
 
 def _decoded(text: str) -> int:
@@ -251,6 +420,8 @@ _CONSTRUCTED = {
     "org.springframework.security.authentication.UsernamePasswordAuthenticationToken": (1, None),
     "org.springframework.security.core.userdetails.User": (1, None),
     "java.net.PasswordAuthentication": (1, 2),
+    "javax.mail.PasswordAuthentication": (1, 2),
+    "com.amazonaws.auth.BasicAWSCredentials": (1, 2),
 }
 _CRYPTO_OWNS = {"SecretKeySpec": (0,), "PBEKeySpec": (0,), "PasswordProtection": (0,)}
 
@@ -264,7 +435,7 @@ def _unwrap(expr):
         k, name = expr.get("k"), expr.get("name")
         if k == "cast":
             expr = expr.get("e")
-        elif k == "call" and name in ("getBytes", "toCharArray", "trim"):
+        elif k == "call" and name in ("getBytes", "toCharArray", "trim") and expr.get("obj"):
             expr = expr.get("obj")
         elif k == "call" and name in ("decode", "parseBase64Binary", "decodeBase64") and len(expr.get("args") or []) == 1:
             decoded = True
@@ -281,6 +452,18 @@ def _ref_name(expr) -> str | None:
         return expr.get("id")
     if expr.get("k") == "field":
         return expr.get("name")
+    return None
+
+
+def _by_value(value: str):
+    """(name, secret, what, confidence) for a literal that is known by its value alone, else None."""
+    text = _resolve(value).strip()
+    confidence = None if text == value.strip() else "REVIEW"
+    password = _url_password(text) if "://" in text or text.startswith("jdbc:") else None
+    if password:
+        return "password", password, "A URL or connection string", confidence
+    if _TOKEN_FORMAT.search(text):
+        return "secret", text, "A string literal", confidence
     return None
 
 
@@ -405,14 +588,39 @@ class _Code:
     def from_value(self, body, annotations, line):
         a = sites.annotation(annotations, "Value")
         values = sites.strings(body, (a.args or {}).get("value"), self.model) if a else None
-        m = _VALUE.fullmatch(values[0].strip()) if values else None
-        return ("config", m.group(1), m.group(2), line) if m else None
+        text = values[0].strip() if values else ""
+        m = _VALUE.fullmatch(text)
+        got = _defaulted(text) or ((m.group(1), m.group(2)) if m else None)
+        return ("config", got[0], got[1], line) if got else None
 
     # declarations
+
+    def replaced_fields(self, f, t) -> None:
+        """Mark the fields whose initial value a constructor, a setter binding or @Value can replace."""
+        set_in_constructor = set()
+        for m in t.methods:
+            if m.is_constructor:
+                params = {p.name for p in m.params}
+                for n in sites.walk(m.body or []):
+                    target = n.get("target") if n.get("k") == "assign" else None
+                    if target and (target.get("k") == "field" or target.get("id") not in params):
+                        set_in_constructor.add(_ref_name(target))
+        bound = sites.annotation(t.annotations, "ConfigurationProperties") is not None
+        lombok = sites.annotation(t.annotations, "Data", "Setter") is not None
+        setters = {m.name for m in t.methods}
+        for field in t.fields:
+            if {"static", "final"} <= field.modifiers or t.kind == "interface":
+                continue
+            setter = lombok or sites.annotation(field.annotations, "Setter") is not None \
+                or f"set{field.name[:1].upper()}{field.name[1:]}" in setters
+            if field.name in set_in_constructor or (bound and setter) \
+                    or sites.annotation(field.annotations, "Value") is not None:
+                self.out.replaced.add((f.path, field.line))
 
     def declarations(self) -> None:
         for f in self.model.files:
             for t in iter_types(f):
+                self.replaced_fields(f, t)
                 for field in t.fields:
                     constant = t.kind == "interface" or {"static", "final"} <= field.modifiers
                     self.declared(f, t, None, field.name, field.init, field.line, field.annotations, constant)
@@ -422,6 +630,9 @@ class _Code:
                 self.annotated(f, t.annotations)
                 for x in (*t.fields, *t.methods):
                     self.annotated(f, x.annotations)
+                for m in t.methods:
+                    for p in m.params:
+                        self.annotated(f, p.annotations)
         for body in sites.bodies(self.model):
             if body.m.name.startswith("<field "):
                 continue
@@ -436,6 +647,37 @@ class _Code:
                                       [], False)
                 elif k == "call" and n.get("name") == "equals" and len(n.get("args") or []) == 1:
                     self.compared(body, n)
+                elif k == "return":
+                    self.returned(body, n)
+
+    def returned(self, body, n) -> None:
+        """getPassword() { return "..."; }"""
+        name, e = body.m.name, n.get("e") or {}
+        if name.startswith("get") and e.get("k") == "lit" and e.get("t") == "str" and secret_name(name[3:]) \
+                and not _names_itself(name[3:], e["v"]):
+            self.out.secret(name[3:], e["v"], f"The value returned by {name}()", body.f.path,
+                            n.get("line") or body.m.line, confidence="REVIEW",
+                            why="Check that this method supplies a credential.")
+
+    def literals(self) -> None:
+        """Provider keys and passwords in connection strings are known by the value, wherever the literal stands."""
+        hits = []
+        for body in sites.bodies(self.model):
+            for n in sites.walk(body.m.body or []):
+                if n.get("k") == "lit" and n.get("t") == "str":
+                    got = _by_value(n["v"])
+                    if got:
+                        hits.append((got, body.f.path, n.get("line") or body.m.line))
+        lines = defaultdict(set)
+        for got, file, line in hits:
+            lines[(file, got[1])].add(line)
+        for got, file, line in hits:
+            self.by_value(got, file, line, lines[(file, got[1])])
+
+    def by_value(self, got, file, line, literal_lines=()) -> None:
+        name, found, where, confidence = got
+        if not self.out.known(found, file, line, confidence is None, literal_lines):
+            self.out.secret(name, found, where, file, line, confidence=confidence)
 
     def declared(self, f, t, m, name, init, line, annotations, constant) -> None:
         for annotation_name, key in (("Value", "value"), ("ConfigProperty", "defaultValue")):
@@ -445,9 +687,9 @@ class _Code:
             if not values:
                 continue
             text = values[0].strip()
-            match = _VALUE.fullmatch(text) if annotation_name == "Value" else None
+            match = _defaulted(text) if annotation_name == "Value" else None
             if match:
-                setting, default = match.group(1), match.group(2)
+                setting, default = match
                 if default and (secret_name(setting) or secret_name(name)):
                     self.out.secret(name if secret_name(name) else setting, default,
                                     f"The default of @Value(\"${{{setting}}}\")", f.path, a.line, confidence="REVIEW",
@@ -461,6 +703,12 @@ class _Code:
         if init is None or not secret_name(name):
             return
         expr, _ = _unwrap(init)
+        if isinstance(expr, dict) and expr.get("k") == "cond":
+            for arm in (expr.get("a") or {}, expr.get("b") or {}):
+                if arm.get("k") == "lit" and arm.get("t") == "str" and not _names_itself(name, arm["v"]):
+                    self.out.secret(name, arm["v"], f"One choice for '{name}'", f.path, line, confidence="REVIEW",
+                                    why="Check when this literal is used.")
+            return
         if not isinstance(expr, dict) or expr.get("k") not in ("lit", "bin"):
             return
         values = [expr["v"]] if expr.get("k") == "lit" and expr.get("t") == "str" else \
@@ -473,6 +721,10 @@ class _Code:
         """Attributes such as @DataSourceDefinition(password = "...")."""
         for a in annotations:
             for key, expr in (a.args or {}).items():
+                for n in sites.walk(expr):
+                    got = _by_value(n["v"]) if n.get("k") == "lit" and n.get("t") == "str" else None
+                    if got:
+                        self.by_value(got, f.path, n.get("line") or a.line)
                 if key != "value" and secret_name(key) and expr.get("k") == "lit" and expr.get("t") == "str":
                     self.out.secret(key, expr["v"], f"@{a.name}({key} = ...)", f.path, expr.get("line") or a.line)
 
@@ -506,7 +758,7 @@ class _Code:
         got = self.source(site.body, expr)
         if not got or got[0] != "literal":
             return
-        value = re.sub(r"^\{[\w-]{1,20}\}", "", got[1])
+        value = got[1].removeprefix("{noop}")
         file, line = got[2], got[3] or site.line
         if ref is not None and secret_name(ref):
             if not _names_itself(ref, value):
@@ -546,7 +798,7 @@ class _Code:
         elif name == "getConnection" and len(args) == 3:
             if site.on("java.sql.DriverManager"):
                 self.given(site, args[2], "password", "The password of DriverManager.getConnection")
-        elif name in ("load", "getKey", "store", "setKeyEntry"):
+        elif name in ("load", "getKey", "store", "setKeyEntry") and site.on("java.security.KeyStore"):
             for a in args:
                 if a.get("k") == "call" and a.get("name") == "toCharArray":
                     got = self.source(site.body, a)
@@ -573,11 +825,15 @@ class _Code:
         elif len(args) == 1 and _SETTERS.match(name):
             what = re.sub(r"^(?:set|with)", "", name)
             self.given(site, args[0], what, f"The argument of {name}(...)")
-        elif name in ("put", "add", "param", "setParameter", "addFormDataPart") and len(args) == 2:
-            key = sites.strings(site, args[0], self.model)
-            if key and secret_name(key[0]):
-                self.given(site, args[1], key[0], f"The value put under '{key[0]}'", confidence="REVIEW",
-                           why="Check that this value is used as a credential.")
+        elif name == "create" and len(args) == 2 \
+                and site.on("software.amazon.awssdk.auth.credentials.AwsBasicCredentials"):
+            self.given(site, args[1], "password", "The secret of AwsBasicCredentials.create")
+        elif name in ("of", "entry") and len(args) % 2 == 0 \
+                and (sites.simple(site.owner) or _ref_name(site.node.get("obj")) or "").endswith("Map"):
+            for key_expr, value_expr in zip(args[::2], args[1::2]):
+                self.put(site, key_expr, value_expr)
+        elif name in ("put", "add", "param", "setParameter", "setProperty", "addFormDataPart") and len(args) == 2:
+            self.put(site, args[0], args[1])
         elif name in ("header", "setHeader", "addHeader", "defaultHeader", "setRequestProperty") and len(args) == 2:
             key = sites.strings(site, args[0], self.model)
             got = self.source(site.body, args[1])
@@ -585,6 +841,12 @@ class _Code:
                 m = re.match(r"(?i)(?:bearer|basic|token|apikey)\s+(\S+)$", got[1])
                 if m:
                     self.out.secret("secret", m.group(1), "The Authorization header", got[2], got[3] or site.line)
+
+    def put(self, site, key_expr, value_expr) -> None:
+        key = sites.strings(site, key_expr, self.model)
+        if key and secret_name(key[0]):
+            self.given(site, value_expr, key[0], f"The value put under '{key[0]}'", confidence="REVIEW",
+                       why="Check that this value is used as a credential.")
 
     def defaulted(self, site, key_expr, value_expr) -> None:
         key = sites.strings(site, key_expr, self.model)
@@ -628,7 +890,7 @@ class _Code:
             self.out.add("JAVA-CRY-004", "high", "Short or hardcoded HMAC signing secret",
                          f"{where} is a literal in the source, {mask(value)}. Anyone who can read the code can sign "
                          f"tokens and sessions that this application accepts. Load the key from a secret store and "
-                         f"change it. {why}".strip(), file, line, confidence)
+                         f"change it. {why}".strip(), file, line, confidence, value)
 
     def config_use(self, site, got, need, proven, base64_string) -> None:
         """A signing key read from a setting: judged on the literal in the config."""
@@ -665,12 +927,19 @@ def _is_string(site, expr, code) -> bool:
 
 # -- JAVA-CRY-003 -----------------------------------------------------------
 
-_HTTP = re.compile(r"(?i)http://(?:([^/@\s?#]{1,200})@)?(\[[0-9a-fA-F:]{2,45}\]|[^/:\s?#\[\]]{1,253})")
+_HTTP = re.compile(r"(?i)http://(?:([^/\s?#]{1,200})@)?(\[[0-9a-fA-F:]{2,45}\]|[^/:\s?#@\[\]]{1,253})")
 _AUTH_CALLS = {"setBasicAuth", "setBearerAuth", "basicAuth", "bearerAuth", "basicAuthentication",
                "BasicAuthenticationInterceptor", "BasicAuthentication", "UsernamePasswordCredentials"}
 _HEADER_CALLS = {"header", "setHeader", "addHeader", "defaultHeader", "setRequestProperty", "add", "set",
                  "addRequestProperty", "BasicHeader"}
 _FORM_CALLS = {"add", "put", "param", "setParameter", "addFormDataPart", "addParameter", "BasicNameValuePair"}
+# calls whose second argument is a value, not the request URL; calls whose URL is only text
+_VALUE_CALLS = _HEADER_CALLS | _FORM_CALLS | {"setProperty", "addProperty", "setAttribute", "addAttribute"}
+_NOT_REQUESTS = {"QName", "createElementNS", "equals", "equalsIgnoreCase", "startsWith", "contains", "replace",
+                 "trace", "debug", "info", "warn", "error"}
+# calls that set the URL of a request: a statement with one builds a request of its own
+_TARGETS = {"uri", "url", "getForObject", "getForEntity", "postForObject", "postForEntity", "patchForObject",
+            "exchange", "HttpGet", "HttpPost", "HttpPut", "HttpDelete", "HttpPatch", "URL"}
 _CRED_FIELDS = {"password", "passwd", "clientsecret", "token", "accesstoken", "refreshtoken", "apikey"}
 
 
@@ -727,18 +996,46 @@ def _statements(body) -> list:
     return out
 
 
-def _linked(statements, url_site, creds) -> bool:
-    """The URL and a credential are in one fluent chain or statement, or share a local variable."""
-    url = id(url_site.node)
-    nodes = {id(c.node) for c in creds}
-    if any(url in ids and ids & nodes for ids, _ in statements):
-        return True
-    reach = set().union(*(names for ids, names in statements if url in ids))
-    for _ in range(4):      # builder -> request -> call: a few hops are enough
-        for _ids, names in statements:
-            if names & reach:
-                reach |= names
-    return any(names & reach for ids, names in statements if ids & nodes)
+class _Links:
+    """Whether a URL and a credential are in one fluent chain or statement, or share a local variable. A statement
+    that sets the URL of another request does not carry a link: two requests may share one client."""
+
+    def __init__(self, body, creds):
+        self.statements = _statements(body)
+        nodes = {id(c.node) for c in creds}
+        targets = {id(c.node) for c in body.calls if c.name in _TARGETS and c.args
+                   and not str(sites.literal(c.args[0]) or "").startswith("/")}
+        self.holding, self.parent, cred_names, self.with_cred = defaultdict(list), {}, set(), set()
+        for index, (ids, names) in enumerate(self.statements):
+            for node in ids:
+                self.holding[node].append(index)
+            if ids & nodes:
+                self.with_cred.add(index)
+            if ids & targets:
+                continue
+            first = None
+            for name in names:
+                if first is None:
+                    first = name
+                else:
+                    self.parent[self.root(name)] = self.root(first)
+            if ids & nodes:
+                cred_names |= names
+        self.cred_names = cred_names
+        self.cred_roots = {self.root(n) for n in cred_names}
+
+    def root(self, name):
+        parent = self.parent
+        while parent.setdefault(name, name) != name:
+            parent[name] = name = parent[parent[name]]
+        return name
+
+    def linked(self, url_site) -> bool:
+        own = self.holding.get(id(url_site.node), ())
+        if any(i in self.with_cred for i in own):
+            return True
+        return any(name in self.cred_names or self.root(name) in self.cred_roots
+                   for i in own for name in self.statements[i][1])
 
 
 def _plain_http(code, out) -> None:
@@ -747,12 +1044,16 @@ def _plain_http(code, out) -> None:
         for site in body.calls:
             if _credential(site, code):
                 creds.append(site)
-            for a in site.args[:2]:
+            if site.name in _NOT_REQUESTS:
+                continue
+            for index, a in enumerate(site.args[:2]):
+                if index == 1 and len(site.args) == 2 and site.name in _VALUE_CALLS:
+                    continue
                 got = _http_url(body, a, code)
                 if got and not (site.name in ("create", "parse", "get", "of") and len(site.args) == 1):
                     urls.append((site, got))
                     break
-        statements = None
+        links = None
         for site, (host, user) in urls:
             flat = host.strip("[]").lower()
             if flat in ("localhost", "0.0.0.0", "::1") or flat.startswith("127."):
@@ -761,9 +1062,9 @@ def _plain_http(code, out) -> None:
             if not own and not creds:
                 continue
             inside_network = "." not in flat and ":" not in flat or flat.endswith((".local", ".internal", ".svc"))
-            if statements is None:
-                statements = _statements(body)
-            linked = own or _linked(statements, site, creds)
+            if links is None:
+                links = _Links(body, creds)
+            linked = own or links.linked(site)
             confidence = None if linked and not inside_network else "REVIEW"
             why = ""
             if inside_network:
@@ -783,6 +1084,7 @@ def check(model, routes) -> list:
     code = _Code(model, entries, out)
     code.declarations()
     code.calls()
+    code.literals()
     _plain_http(code, out)
     _config_findings(entries, code.used, out)
-    return out.findings()
+    return out.findings(model)

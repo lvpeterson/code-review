@@ -235,8 +235,10 @@ def test_config_key_from_the_environment_is_nothing(tmp_path):
                            **java("Algorithm.HMAC256(secret);", FIELD, JWT)}) == []
 
 
-def test_short_jwt_key_with_no_sink_found_is_review(tmp_path):
-    assert got(scan(tmp_path, {PROPS: "app.jwt.secret=Zq8vT2mKd9\n"})) == [("JAVA-CRY-004", "REVIEW")]
+def test_short_jwt_key_with_no_sink_found_keeps_the_certain_secret(tmp_path):
+    (f,) = scan(tmp_path, {PROPS: "app.jwt.secret=Zq8vT2mKd9\n"})
+    assert (f.check_id, f.confidence) == ("JAVA-SEC-001", None) and "32" in f.description
+    assert got(scan(tmp_path, {PROPS: "app.jwt.secret=mySecretKey\n"})) == [("JAVA-CRY-004", "REVIEW")]
 
 
 # -- JAVA-CRY-003 -----------------------------------------------------------
@@ -291,15 +293,197 @@ def test_ids_are_mapped_and_registered():
     assert any(name == "rules_secrets" for name, _, _ in engine_analyzers.RULE_MODULES)
 
 
-def test_the_crypto_family_repeat_is_dropped_only_on_the_same_line():
+def test_the_crypto_family_repeat_is_dropped_only_where_a_finding_covers_it():
     from core.models import Finding, ScanResult
     from enumerator import _drop_repeated_java_secrets
 
     def f(check_id, line):
         return Finding(check_id=check_id, severity="high", title="t", description="d", file="A.java", line=line)
 
-    java_r = ScanResult(language="java", framework="java", routes=[], findings=[f("JAVA-SEC-001", 3)])
+    mine = f("JAVA-SEC-001", 3)
+    mine.covers = frozenset({"SECRET-005"})
+    java_r = ScanResult(language="java", framework="java", routes=[], findings=[mine, f("JAVA-SEC-001", 4)])
     crypto_r = ScanResult(language="crypto", framework="java", routes=[],
-                          findings=[f("SECRET-005", 3), f("SECRET-006", 4), f("JC-006", 3)])
+                          findings=[f("SECRET-005", 3), f("SECRET-006", 3), f("SECRET-005", 4), f("JC-006", 3)])
     _drop_repeated_java_secrets([java_r, crypto_r])
-    assert [(x.check_id, x.line) for x in crypto_r.findings] == [("SECRET-006", 4), ("JC-006", 3)]
+    assert [(x.check_id, x.line) for x in crypto_r.findings] == [("SECRET-006", 3), ("SECRET-005", 4), ("JC-006", 3)]
+
+
+# -- review round 1 ---------------------------------------------------------
+
+AKIA = "AKIA" + "Q7RT2MZX9PLK4WVN"
+GHP = "ghp_" + "a1B2" * 9
+BCRYPT = "$2a$10$" + "dXJ3SW6G7P50lGmMkkmwe.20cQQubK3.HZWzG3YB1tlRy.fqvM/BG"
+
+
+@pytest.mark.parametrize("name,value", [
+    ("WRONG_PASSWORD", "AUTH-001"), ("INVALID_PASSWORD", "error.login.incorrect"), ("EXPIRED_TOKEN", "ERR-4012"),
+    ("REGEX_PASSWORD", "^[a-zA-Z0-9]{6,20}$"), ("CHANGE_PASSWORD", "account/change"), ("RESET_PASSWORD", "reset.html"),
+    ("PERM_RESET_PASSWORD", "system:user:resetPwd"), ("COLUMN_PASSWORD", "usr_pwd"),
+    ("BAD_CREDENTIALS", "auth.bad.login"), ("INVALID_CREDENTIALS", "INVALID_LOGIN"), ("INVALID_TOKEN", "AUTH_1002"),
+    ("UPDATE_PASSWORD", "User.updatePwd"), ("REDIS_TOKEN", "login:tok2:%s"), ("GET_TOKEN", "api/v1/login"),
+])
+def test_constants_that_describe_a_secret(tmp_path, name, value):
+    assert scan(tmp_path, java(fields=f'static final String {name} = "{value}";')) == []
+
+
+@pytest.mark.parametrize("name", ["RESET_PASSWORD", "WRONG_PASSWORD", "DEFAULT_RESET_PASSWORD"])
+def test_a_real_value_under_a_describing_name_is_review(tmp_path, name):
+    assert got(scan(tmp_path, java(fields=f'static final String {name} = "{REAL}";'))) == [("JAVA-SEC-001", "REVIEW")]
+
+
+@pytest.mark.parametrize("body,fields", [
+    ("", f'static final String ACCESS_KEY = "{AKIA}";'),
+    ("", f'static final String GH = "{GHP}";'),
+    (f'GitHub.connectUsingOAuth("{GHP}");', ""),
+    (f'new BasicAWSCredentials("{AKIA}", "{LONG[:40]}");', ""),
+    ('DriverManager.getConnection("jdbc:mysql://db.acme.io/x?user=a&password=Zq8vT2mKd9");', ""),
+    ("", 'static final String URL = "jdbc:mysql://db.acme.io/x?user=a&password=Zq8vT2mKd9";'),
+    ('MongoClients.create("mongodb://svc:Zq8vT2mKd9@db.acme.io/x");', ""),
+])
+def test_provider_keys_and_connection_strings_by_value(tmp_path, body, fields):
+    findings = scan(tmp_path, java(body, fields))
+    assert got(findings) == [("JAVA-SEC-001", None)]
+    for secret in (AKIA, GHP, "Zq8vT2mKd9", LONG[:40]):
+        assert secret not in findings[0].description
+
+
+@pytest.mark.parametrize("body", [
+    'String u = "jdbc:mysql://db.acme.io/x?user=a&password=" + p;',
+    'String u = String.format("mongodb://%s:%s@db/x", p, p);',
+    'String u = "redis://user:{password}@db.acme.io";',
+])
+def test_connection_strings_without_a_password(tmp_path, body):
+    assert scan(tmp_path, java(body)) == []
+
+
+def test_bytes_of_an_unqualified_call_do_not_crash(tmp_path):
+    findings = scan(tmp_path, java("byte[] b = getBytes(); x.setSecret(b); Algorithm.HMAC256(b);", imports=JWT))
+    assert findings == []
+
+
+@pytest.mark.parametrize("files", [
+    {PROPS: f"spring.security.user.password={{bcrypt}}{BCRYPT}\n"},
+    java(f'User.withUsername("u").password("{{bcrypt}}{BCRYPT}").build();',
+         imports="import org.springframework.security.core.userdetails.User;"),
+])
+def test_a_password_hash_is_review(tmp_path, files):
+    (f,) = scan(tmp_path, files)
+    assert f.confidence == "REVIEW" and "hash" in f.description and "can use it" not in f.description
+
+
+@pytest.mark.parametrize("line", [
+    "app.password=$ecretPass12",
+    "app.client-secret=k3Jd9sLq0Pz7Xc2Vb8Nm4Rt6Yh1Ug5W_",
+    "app.client-secret=k3Jd9sLq0Pz7Xc2Vb8Nm4Rt6Yh1Ug5W.",
+    "app.jwt.token-secret-key=/k3Jd9sLq0Pz7Xc2Vb8Nm4Rt6Yh1Ug5Ws",
+    "app.password=correct horse battery staple",
+    "app.password=${A:${B:Zq8vT2mKd9}}",
+    "mongo.uri=mongodb://${U:app}:${P:Zq8vT2mKd9}@db.acme.io/x",
+    "db.pass=Zq8vT2mKd9",
+])
+def test_config_values_once_dropped(tmp_path, line):
+    findings = scan(tmp_path, {PROPS: line + "\n"})
+    assert [f.check_id for f in findings] == ["JAVA-SEC-001"]
+
+
+@pytest.mark.parametrize("line", ["app.password=$DB_PASSWORD", "app.password=${A:${B}}", "app.secret=prod:db:",
+                                  "mongo.uri=mongodb://${U}:${P}@db.acme.io/x", "jwt.private-key=certs/key.pem"])
+def test_config_references_stay_quiet(tmp_path, line):
+    assert scan(tmp_path, {PROPS: line + "\n"}) == []
+
+
+def test_only_a_keystore_call_leaves_a_password_to_the_crypto_family(tmp_path):
+    body = f'String password = "{REAL}"; vault.load("x", password.toCharArray());'
+    assert got(scan(tmp_path, java(body))) == [("JAVA-SEC-001", None)]
+    body = f'String password = "{REAL}"; KeyStore ks = KeyStore.getInstance("PKCS12"); ks.load(in, password.toCharArray());'
+    assert scan(tmp_path / "b", java(body, imports="import java.security.KeyStore;")) == []
+
+
+def test_plain_http_and_a_secret_on_one_line_are_both_reported(tmp_path):
+    body = f'client.get().uri("{HTTP}").header("Authorization", "Bearer {LONG}").retrieve();'
+    assert sorted(got(scan(tmp_path, java(body)))) == [("JAVA-CRY-003", None), ("JAVA-SEC-001", None)]
+
+
+@pytest.mark.parametrize("fields,head", [
+    (f'private String secret = "{LONG}"; public void setSecret(String s) {{ this.secret = s; }}',
+     '@ConfigurationProperties("jwt")'),
+    (f'private String secret = "{LONG}"; A(String s) {{ this.secret = s; }}', ""),
+])
+def test_a_replaced_initial_value_is_review(tmp_path, fields, head):
+    findings = scan(tmp_path, java("Algorithm.HMAC256(secret);", fields, JWT, head))
+    assert findings and {f.confidence for f in findings} == {"REVIEW"}
+
+
+def test_an_at_sign_in_a_url_password_is_not_printed(tmp_path):
+    findings = scan(tmp_path, java('rest.getForObject("http://svc:Zq8v@T2mKd9@api.acme-corp.io/x", String.class);'))
+    assert ("JAVA-CRY-003", None) in got(findings)
+    text = " ".join(f.description for f in findings)
+    assert "T2mKd9" not in text and "http://api.acme-corp.io" in text
+
+
+@pytest.mark.parametrize("body,fields,imports,confidence", [
+    (f'String password = System.getenv("P") != null ? System.getenv("P") : "{REAL}";', "", "", "REVIEW"),
+    (f'props.setProperty("password", "{REAL}");', "", "", "REVIEW"),
+    (f'Map.of("password", "{REAL}");', "", "import java.util.Map;", "REVIEW"),
+    ("", f'String getPassword() {{ return "{REAL}"; }}', "", "REVIEW"),
+    (f'new PasswordAuthentication("a", "{REAL}");', "", "import javax.mail.PasswordAuthentication;", None),
+])
+def test_other_places_a_password_is_written(tmp_path, body, fields, imports, confidence):
+    assert got(scan(tmp_path, java(body, fields, imports))) == [("JAVA-SEC-001", confidence)]
+
+
+@pytest.mark.parametrize("body", [
+    'post.setHeader("SOAPAction", "http://tempuri.org/GetData"); post.setHeader("Authorization", p);',
+    'form.add("redirect_uri", "http://app.acme.io/cb"); form.add("client_secret", p);',
+    'client.post().uri("https://a.acme.io").header("Origin", "http://app.acme.io").header("Authorization", p);',
+    'QName q = new QName("http://tempuri.org/", "x"); post.setHeader("Authorization", p);',
+])
+def test_http_text_that_is_not_the_request_url(tmp_path, body):
+    assert got(scan(tmp_path, java(body)), "JAVA-CRY-003") == []
+
+
+@pytest.mark.parametrize("body", [
+    'RestTemplate rest = new RestTemplate(); String n = rest.getForObject("http://public.acme.io/f", String.class); '
+    'HttpHeaders h = new HttpHeaders(); h.setBearerAuth(p); '
+    'rest.exchange("https://api.acme.io/v1", GET, new HttpEntity<>(h), String.class);',
+    'client.get().uri("http://public.acme.io/f").retrieve(); '
+    'client.get().uri("https://api.acme.io/v1").header("Authorization", p).retrieve();',
+])
+def test_two_requests_of_one_client_are_at_most_review(tmp_path, body):
+    assert got(scan(tmp_path, java(body)), "JAVA-CRY-003") in ([], [("JAVA-CRY-003", "REVIEW")])
+
+
+def test_many_urls_stay_quick(tmp_path):
+    import time
+
+    body = "\n".join(f'c{i}.get().uri("{HTTP}/{i}").retrieve(); d{i}.header("Authorization", p);' for i in range(1200))
+    write_tree(tmp_path, java(body))
+    model = fresh_model(tmp_path)
+    start = time.time()
+    rules_secrets.check(model, [])
+    assert time.time() - start < 2.0
+
+
+def _secret_lines(root, source):
+    """(line, SECRET-* id) pairs that a whole scan would drop, for one Java file."""
+    findings = scan(root, {"src/main/java/app/A.java": source})
+    return {(f.line, i) for f in findings for i in getattr(f, "covers", ())}
+
+
+def test_only_a_repeat_of_the_same_secret_that_is_as_strong_is_covered(tmp_path):
+    covered = _secret_lines(tmp_path, "\n".join([
+        "package app;",
+        "class A {",
+        'static final String DB_PASSWORD = "changeit";',                                  # 3: ours is weaker
+        f'void a(B b) {{ b.accessKeyId("{AKIA}").password("changeme"); }}',               # 4: another secret
+        f'void b(java.util.Map m) {{ m.put("token", "{GHP}"); }}',                        # 5
+        f'static final String API_KEY = System.getenv().getOrDefault("API_KEY", "{GHP}");',  # 6
+        f'static final String SECRET_KEY = "{REAL}";',                                    # 7
+        "}"]))
+    assert (3, "SECRET-006") not in covered and (4, "SECRET-006") not in covered
+    assert {(4, "SECRET-001"), (5, "SECRET-003"), (6, "SECRET-003"), (7, "SECRET-005")} <= covered
+
+
+def test_the_token_patterns_are_the_ones_meant():
+    assert [r.id[-1] for r in (*rules_secrets._BY_VALUE, rules_secrets._AWS_SECRET)] == ["1", "2", "3", "4"]

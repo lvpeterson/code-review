@@ -151,14 +151,14 @@ def _drop_repeated_php(results: list[ScanResult]) -> None:
 
 
 def _drop_repeated_java_secrets(results: list[ScanResult]) -> None:
-    """crypto / java runs the credential line rules over Java files of projects that use JCA. Where JAVA-SEC-001 or
-    JAVA-CRY-004 reports the same line, the SECRET-* finding is the same secret and is left out."""
-    mine = {(f.file.replace("\\", "/"), f.line) for r in results if r.language == "java"
-            for f in r.findings if f.check_id in ("JAVA-SEC-001", "JAVA-CRY-004")}
+    """crypto / java runs the credential line rules over Java files of projects that use JCA. A SECRET-* finding is
+    left out only where a JAVA-* finding on the same line says it covers it: the same secret, at least as strong."""
+    covered = {(f.file.replace("\\", "/"), f.line, check_id) for r in results if r.language == "java"
+               for f in r.findings for check_id in getattr(f, "covers", ())}
     for r in results:
         if (r.language, r.framework) == ("crypto", "java"):
-            r.findings = [f for f in r.findings if not f.check_id.startswith("SECRET-")
-                          or (f.file.replace("\\", "/"), f.line) not in mine]
+            r.findings = [f for f in r.findings
+                          if (f.file.replace("\\", "/"), f.line, f.check_id) not in covered]
 
 
 def _report_not_analysed(results: list[ScanResult], target_path: Path, language_name: str,
