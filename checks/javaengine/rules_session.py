@@ -899,11 +899,13 @@ def _carries(expr, tokens: set[str], inline) -> bool:
     return expr.get("k") == "call" and expr["name"] in _TOKEN_TEXT and _carries(expr.get("obj"), tokens, inline)
 
 
-def _shape(node):
-    """An expression without its line numbers."""
+def _shape(node, depth: int = 0):
+    """An expression without its line numbers. Too deep to compare: equal to nothing."""
+    if depth > 100:
+        return object()
     if isinstance(node, dict):
-        return {k: _shape(v) for k, v in node.items() if k != "line"}
-    return [_shape(v) for v in node] if isinstance(node, list) else node
+        return {k: _shape(v, depth + 1) for k, v in node.items() if k != "line"}
+    return [_shape(v, depth + 1) for v in node] if isinstance(node, list) else node
 
 
 def _verifies(model, body, tokens: set[str], depth: int = 0, skip=None, inline=None) -> bool:
