@@ -6,7 +6,7 @@ import re
 from typing import NamedTuple
 
 from checks.php.parse import _preorder, node_text
-from checks.php.project import _CLASSES, _INCLUDES, PhpFile, Project
+from checks.php.project import _CLASSES, _INCLUDES, PhpFile, Project, _arguments, _bare, _literal, _value
 
 WEB_ROOTS = ("public", "web", "htdocs", "public_html", "www")
 _EXTENSIONS = re.compile(r"\.(?:php[3-8]?|phtml)$", re.I)
@@ -22,6 +22,17 @@ _COMPUTES = _SETTINGS | frozenset({"realpath", "rtrim", "trim", "ltrim", "str_re
                                    "sprintf", "explode", "intval", "constant", "defined"})
 _DEFINITIONS = frozenset({"function_definition", "namespace_use_declaration", "const_declaration", "comment",
                           "php_tag", "empty_statement", "declare_statement", *_CLASSES})
+
+
+# constants that PHP has by itself: a guard that asks for one stops no one
+_OF_PHP = re.compile(r"(?:PHP|E|M|INI|PREG|JSON|SORT|LC|FILTER|INPUT|ENT|PATHINFO|UPLOAD_ERR|SEEK|DATE|CURL|OPENSSL"
+                     r"|MYSQLI?|SQL)_.*|true|false|null|DIRECTORY_SEPARATOR|PATH_SEPARATOR|SID|__.*", re.I)
+# what a value that is known without running anything is made of
+_CONSTANT = frozenset({"integer", "float", "boolean", "null", "string", "string_content", "escape_sequence",
+                       "encapsed_string", "nowdoc", "nowdoc_body", "nowdoc_string", "heredoc_start", "heredoc_end",
+                       "name", "qualified_name", "namespace_name", "relative_name", "array_creation_expression",
+                       "array_element_initializer", "parenthesized_expression", "unary_op_expression",
+                       "binary_expression", "comment"})
 
 
 class Page(NamedTuple):
@@ -166,3 +177,177 @@ def _calls(node, harmless=frozenset(), tree=None) -> bool:
         elif part.type in ("object_creation_expression", "shell_command_expression") or part.type in _INCLUDES:
             return True
     return False
+
+
+def inert(project: Project, file: PhpFile, known: dict, depth: int = 0) -> bool:
+    """Whether opening a file directly certainly does nothing: every statement up to the end, or up to where it leaves,
+    only says what something is."""
+    if file.rel not in known:
+        known[file.rel] = False     # files that include each other
+        known[file.rel] = depth <= 8 and not file.tree.unread and _does_nothing(project, file, known, depth)
+    return known[file.rel]
+
+
+def _does_nothing(project: Project, file: PhpFile, known: dict, depth: int) -> bool:
+    tree = file.tree
+    included = False        # what was read before may have defined the constant, or the parent of a class
+    todo = list(reversed(tree.root.children))
+    while todo:
+        node = todo.pop()
+        kind = node.type
+        if not node.is_named or kind in _DEFINITIONS and kind not in ("const_declaration", "declare_statement") \
+                and kind != "php_tag":
+            continue
+        if kind == "php_tag":
+            if node_text(tree, node) == "<?=":
+                return False
+        elif kind == "text":
+            if node_text(tree, node).strip("\ufeff \t\r\n"):
+                return False
+        elif kind in ("text_interpolation", "compound_statement"):
+            todo += reversed(node.children)
+        elif kind == "namespace_definition":
+            body = node.child_by_field_name("body")
+            todo += reversed(body.children) if body is not None else []
+        elif kind == "declare_statement":
+            if any(c.type not in ("declare_directive", "comment") for c in node.named_children):
+                return False
+        elif kind == "const_declaration":
+            if not all(_constant(tree, _inside(e)[-1]) for e in _inside(node) if e.type == "const_element"):
+                return False
+        elif kind == "if_statement":
+            # `if (!defined('APP')) exit;`: what follows never runs for who asks for this file
+            return not included and _guard(project, file, node)
+        elif kind == "return_statement":
+            value = _bare(_inside(node)[0]) if _inside(node) else None
+            return value is None or _constant(tree, value) or not included and _only_a_class(file, value)
+        elif kind == "expression_statement" and _inside(node):
+            inner = _bare(_inside(node)[0])
+            if inner is None:
+                return False
+            if inner.type in _INCLUDES:
+                target = project.include_target(inner, file)
+                if target not in project.files or not inert(project, project.files[target], known, depth + 1):
+                    return False
+                included = True
+            elif inner.type == "binary_expression" and _operator(tree, inner) in ("||", "or"):
+                left = inner.child_by_field_name("left")
+                right = inner.child_by_field_name("right")
+                return not included and _defined(project, file, left) and _leaves(tree, right)
+            elif not _defines(tree, inner):
+                return False
+        else:
+            return False
+    return True
+
+
+def _inside(node) -> list:
+    return [c for c in node.named_children if c.type != "comment"]
+
+
+def _operator(tree, node) -> str:
+    found = node.child_by_field_name("operator")
+    return node_text(tree, found).lower() if found is not None else ""
+
+
+def _constant(tree, node) -> bool:
+    skip = 0
+    for part, _ in _preorder(node):
+        if part.start_byte < skip or not part.is_named:
+            continue
+        if part.type == "class_constant_access_expression" and node_text(tree, part).lower().endswith("::class"):
+            skip = part.end_byte        # the name of a class, which loads nothing
+        elif part.type not in _CONSTANT:
+            return False
+    return True
+
+
+def _defines(tree, node) -> bool:
+    """`define('NAME', 'a constant')`."""
+    if node.type != "function_call_expression":
+        return False
+    function = node.child_by_field_name("function")
+    if function is None or node_text(tree, function).lstrip("\\").lower() != "define":
+        return False
+    values = [_value(a) for a in _arguments(node) if a.type == "argument"]
+    return len(values) == 2 and _literal(tree, values[0]) is not None and _constant(tree, values[1])
+
+
+def _defined(project: Project, file: PhpFile, node) -> bool:
+    """`defined('APP')`, of a constant that neither PHP nor this file defines."""
+    node = _bare(node)
+    tree = file.tree
+    if node is None or node.type != "function_call_expression":
+        return False
+    function = node.child_by_field_name("function")
+    if function is None or node_text(tree, function).lstrip("\\").lower() != "defined":
+        return False
+    values = [_value(a) for a in _arguments(node) if a.type == "argument"]
+    name = _literal(tree, values[0]) if len(values) == 1 else None
+    if not name or _OF_PHP.fullmatch(name.lstrip("\\")):
+        return False
+    short = re.escape(name.rpartition("\\")[2].encode())
+    if re.search(rb"\bconst\s[^;]*\b" + short + rb"\s*=|\bdefine\s*\(\s*['\"]\\*" + short + rb"['\"]", tree.text):
+        return False
+    # in a namespace, a function of the project could be meant
+    return not any(b"function defined" in f.tree.text.lower() for f in project.files.values())
+
+
+def _leaves(tree, node) -> bool:
+    """`die`, `exit('words')`, and nothing that has something to work out."""
+    node = _bare(node)
+    if node is None:
+        return False
+    if node.type == "name":
+        return node_text(tree, node).lower() in ("die", "exit")
+    if node.type == "exit_statement":
+        return all(_constant(tree, c) for c in _inside(node))
+    if node.type != "function_call_expression":
+        return False
+    function = node.child_by_field_name("function")
+    return function is not None and node_text(tree, function).lower() in ("die", "exit") \
+        and all(_constant(tree, _value(a)) for a in _arguments(node) if a.type == "argument")
+
+
+def _guard(project: Project, file: PhpFile, node) -> bool:
+    """`if (!defined('APP')) exit;`, with nothing else in the branch and no other branch."""
+    tree = file.tree
+    condition = _bare(node.child_by_field_name("condition"))
+    body = node.child_by_field_name("body")
+    if node.children_by_field_name("alternative") or body is None or condition is None \
+            or condition.type != "unary_op_expression" or condition.children[0].type != "!" \
+            or not _defined(project, file, condition.named_children[-1]):
+        return False
+    if body.type in ("compound_statement", "colon_block"):
+        inside = _inside(body)
+        if len(inside) != 1:
+            return False
+        body = inside[0]
+    if body.type == "return_statement":
+        return all(_constant(tree, c) for c in _inside(body))
+    if body.type == "expression_statement" and _inside(body):
+        return _leaves(tree, _inside(body)[0])
+    return _leaves(tree, body)
+
+
+def _only_a_class(file: PhpFile, node) -> bool:
+    """`return new class extends Migration {...};` with nothing that runs when it is made."""
+    tree = file.tree
+    if node.type != "object_creation_expression":
+        return False
+    made = _inside(node)
+    if len(made) != 1 or made[0].type != "anonymous_class":
+        return False
+    for part, _ in _preorder(made[0]):
+        if part.type == "arguments" and part.parent == made[0] and _inside(part) or part.type == "use_declaration":
+            return False
+        if part.type == "method_declaration":
+            name = part.child_by_field_name("name")
+            if name is not None and node_text(tree, name).lower() in ("__construct", "__destruct"):
+                return False
+        if part.type in ("base_clause", "class_interface_clause"):
+            # a parent of this file could have a constructor
+            if any(re.search(rb"\bclass\s+" + re.escape(node_text(tree, c).rpartition("\\")[2].encode()) + rb"\b",
+                             tree.text, re.I) for c in _inside(part)):
+                return False
+    return True
