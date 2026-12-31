@@ -610,5 +610,5 @@ def inventory(model, texts: Texts, boot_table: dict) -> Inventory:
         if not maven_version.parse(version):
             inv.unread.append(f"The Spring Boot version {version[:40]} is not one exact version.")
     if inv.both:
-        inv.unread.append(f"A Gradle build beside a POM was not read for dependencies: {', '.join(inv.both[:8])}.")
+        inv.unread.append(f"A Gradle build beside a POM was not read for dependencies: {', '.join('the root folder' if x == '.' else x for x in inv.both[:8])}.")
     return inv
