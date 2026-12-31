@@ -609,3 +609,50 @@ def test_rewrites_and_calls_in_a_view(tmp_path, js_mode, name, template, expecte
     head = "app.locals.clean = (s) => s.replace(/</g, '&lt;');\n"
     found = _view(tmp_path, template, "res.render('a', { q: req.query.q });", name=name, head=head)
     _expect([f for f in found if f.severity == "high"], "JS-XSS-002", expected, js_mode)
+
+
+# -- an HTML type on some path or in middleware, in Koa and Hono -------------------
+
+def _koa(tmp_path, head, body):
+    code = ("const Koa = require('koa');\nconst app = new Koa();\n" + head
+            + "app.use(async (ctx) => {\n" + body + "\n});\n")
+    return _scan(tmp_path, {"server.js": code}, routes_koa.discover)
+
+
+def _hono(tmp_path, head, body):
+    code = ("import { Hono } from 'hono';\nconst app = new Hono();\n" + head + "app.get('/a', (c) => {\n" + body
+            + "\n});\nexport default app;\n")
+    return _scan(tmp_path, {"server.ts": code}, routes_hono.discover)
+
+
+_KOA_HI = "ctx.body = 'Hello <b>' + ctx.query.n;"
+_HONO_P = "return c.body('<p>' + c.req.query('n'));"
+
+
+@pytest.mark.parametrize("head,body,expected", [
+    ("", "if (ctx.query.f) ctx.type = 'html';\n" + _KOA_HI, "review"),
+    ("", "if (ctx.query.f) ctx.response.type = 'text/html';\n" + _KOA_HI, "review"),
+    ("", "if (ctx.query.f) ctx.set('Content-Type', 'text/html');\n" + _KOA_HI, "review"),
+    ("app.use(async (ctx, next) => { ctx.type = 'html'; await next(); });\n", _KOA_HI, "review"),
+    ("app.use(async (ctx, go) => { ctx.type = 'html'; await go(); });\n", _KOA_HI, "review"),
+    ("", "if (ctx.query.f) ctx.type = 'html';\nctx.body = '<b>' + ctx.query.n;", "certain"),
+    ("", _KOA_HI, None),
+    ("app.use(async (ctx, next) => { ctx.type = 'json'; await next(); });\n", _KOA_HI, None),
+    ("app.use(async (ctx, next) => { const t = ctx.request.get('x'); await next(); });\n", _KOA_HI, None),
+])
+def test_koa_html_on_some_path(tmp_path, js_mode, head, body, expected):
+    _expect(_koa(tmp_path, head, body), "JS-XSS-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("head,body,expected", [
+    ("", "if (c.req.query('f')) c.header('Content-Type', 'text/html');\n" + _HONO_P, "review"),
+    ("app.use(async (c, next) => { c.header('Content-Type', 'text/html'); await next(); });\n", _HONO_P, "review"),
+    ("app.use('*', async (c, next) => { await next(); c.res.headers.set('Content-Type', 'text/html'); });\n",
+     _HONO_P, "review"),
+    ("", "c.header('Content-Type', 'text/html');\n" + _HONO_P, "certain"),
+    ("", _HONO_P, None),
+    ("app.use(async (c, next) => { c.header('x-a', '1'); await next(); });\n", _HONO_P, None),
+    ("app.use(async (c, next) => { const t = c.req.header('x'); await next(); });\n", _HONO_P, None),
+])
+def test_hono_html_on_some_path(tmp_path, js_mode, head, body, expected):
+    _expect(_hono(tmp_path, head, body), "JS-XSS-001", expected, js_mode)

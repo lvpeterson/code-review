@@ -637,7 +637,8 @@ def _by_helper(model, file: str, fn, call: dict, roots: set, depth: int) -> list
     return out
 
 
-def _settings(model, file: str, fn, roots: set, depth: int = 0) -> list:
+def _settings(model, file: str, fn, roots: set, depth: int = 0, writes: bool = False) -> list:
+    """The content types set on one of `roots`. `writes`: a call on the request (`c.req.header('x')`) reads."""
     out = []
     scope = Scope(model, file, fn.line)
     for s, path, leaves in _blocks(fn.body):
@@ -650,7 +651,8 @@ def _settings(model, file: str, fn, roots: set, depth: int = 0) -> list:
             if e.get("k") == "call":
                 for kind, always in _by_helper(model, file, fn, e, roots, depth):
                     out.append(Setting(kind, e.get("line", 0), path if always else path + ("maybe",), leaves))
-            if e.get("k") not in ("call", "assignx") or _root(holder) not in roots:
+            if e.get("k") not in ("call", "assignx") or _root(holder) not in roots \
+                    or writes and re.match(r"(req|request)$|.*\.(req|request)$", render(holder)):
                 continue
             kind = _type_set(scope, e)
             if kind:
@@ -666,6 +668,25 @@ def _middleware_types(model) -> bool:
             any(x.kind != HTML_TYPE for x in _settings(model, rel, fn, _ANSWER_NAMES, _DEEPEST))
             for rel in model.ir for fn in model.ir[rel].functions if any(p.name == "next" for p in fn.params))
     return cache["js_middleware_types"]
+
+
+def _middleware(model, fn) -> bool:
+    """Does the function hand the request on: a `next`, or a second parameter that it calls?"""
+    if any(p.name == "next" for p in fn.params):
+        return True
+    second = fn.params[1].name if len(fn.params) > 1 else None
+    return bool(second) and any(render(c.get("callee")) == second for c in iter_calls(fn))
+
+
+def _middleware_html(model) -> bool:
+    """Does some middleware set a type that may be HTML?"""
+    cache = model.cache
+    if "js_middleware_html" not in cache:
+        cache["js_middleware_html"] = any(
+            any(x.kind != SAFE_TYPE for x in _settings(model, rel, fn, _ANSWER_NAMES | {fn.params[0].name},
+                                                      writes=True))
+            for rel in model.ir for fn in model.ir[rel].functions if fn.params and _middleware(model, fn))
+    return cache["js_middleware_html"]
 
 
 _HOOKS = ("onRequest", "preParsing", "preValidation", "preHandler", "preSerialization", "onSend", "onError")
@@ -921,13 +942,15 @@ def _judge_one(model, flow, expr, value) -> Optional[list]:
     elif symbol == "npm:hono#Context.html":
         kind = HTML_TYPE
     elif symbol == "npm:hono#Context.body":
-        kind, _ = _response_type(model, flow, expr, root)
+        kind, _ = _response_type(model, flow, expr, root, True)  # a string without a type is text
         for extra in (expr.get("args") or [])[1:]:
             extra = _strip(_start(scope, extra))
             if extra.get("k") == "obj":
                 kind = _type_in_headers(scope, extra) or kind
         if kind is None:
-            return None
+            if not _middleware_html(model):
+                return None
+            kind = UNKNOWN_TYPE
     else:
         kind, other = _response_type(model, flow, expr, root, symbol.startswith("npm:fastify#"))
         if other:
@@ -968,7 +991,10 @@ def _judge_one(model, flow, expr, value) -> Optional[list]:
         if symbol.startswith("npm:koa#"):
             html = _starts_html(scope, value, flow)
             if html is False:
-                return None
+                # not HTML by its text, unless a branch or middleware says it is
+                if _response_type(model, flow, expr, root, True)[0] is None and not _middleware_html(model):
+                    return None
+                doubts.append("which content type the response has is not known")
             if html is None:
                 doubts.append("Koa sends it as HTML only when it starts with `<`, which is not known")
         elif write or symbol.startswith("npm:next#"):
