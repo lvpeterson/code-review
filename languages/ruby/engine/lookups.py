@@ -5,12 +5,19 @@ summarised) becomes a hit of kind "lookup", so it goes through method summaries 
 `rules_idor.py` judges the call itself; this module does not decide whether it is scoped."""
 from __future__ import annotations
 
+import re
+
 from checks.idor import _is_id_like
 from languages.ruby.engine.ir import Expr
 from languages.ruby.engine.taint_tables import HTTP_CALLS
 from languages.ruby.engine.taint_values import Flow, Origin
 
 LOOKUP = "lookup"
+COLUMN = "column:"          # label prefix of a lookup through another column (slug, name ..)
+_BY_COLUMN = frozenset("find_by find_by! where destroy_by delete_by find_or_create_by find_or_create_by! "
+                       "find_or_initialize_by find_sole_by".split())
+# only who was given such a value has it: the lookup is the check itself
+_SECRET = re.compile(r"(?:\w*_)?token|\w*_digest|api_key|secret|code")
 _POSITIONAL = frozenset("find find! get get! [] exists? find_sole with_pk with_pk! find_one destroy delete update "
                         "update!".split())
 _KEYED = frozenset("find_by find_by! where exists? destroy_by delete_by find_or_create_by find_or_create_by! "
@@ -64,6 +71,44 @@ def lookup_keys(e: Expr) -> list:
     return out
 
 
+def _sql_columns(e: Expr) -> list:
+    """`where("slug = ?", x)`, `where("lower(name) = #{x}")`: the columns the text compares."""
+    text = str(e.value) if e.kind == "str" else " = ".join(str(p.value) for p in e.parts if p.kind == "str") \
+        if e.kind == "interp" else ""
+    for mark in ("(", ")", ".", '"', "`"):
+        text = text.replace(mark, " ")
+    words = text.replace("=", " = ").split()
+    return [w for i, w in enumerate(words[:-1]) if words[i + 1].lower() in ("=", "in") and w.isidentifier()]
+
+
+def column_keys(e: Expr) -> list:
+    """[(the column, its expression)] when `e`, as written, may pick a record by something other than an id."""
+    name, r = e.name, e.receiver
+    by_name = name.startswith("find_by_") and name != "find_by_sql"
+    if e.kind != "call" or not (by_name or name in _BY_COLUMN) \
+            or r is not None and r.kind == "call" and r.receiver is None and r.name in _REQUEST_ROOTS:
+        return []
+    kwargs = dict(e.kwargs)
+    positional = []
+    for a in e.args:
+        if a.kind == "hash":
+            kwargs.update(a.kwargs)
+        else:
+            positional.append(a)
+    if by_name:
+        out = list(zip(name[len("find_by_"):].rstrip("!").split("_and_"), positional))
+    else:
+        out = [(k.lstrip(":").strip("\"'"), v) for k, v in kwargs.items()]
+        if name == "where" and positional and positional[0].kind in ("str", "interp"):
+            values = [*positional[1:], *kwargs.values(), *(p for p in positional[0].parts if p.kind != "str")]
+            out += [(c, v) for c in _sql_columns(positional[0]) for v in values]
+    return [(k, v) for k, v in out if not _is_id_like(k)]
+
+
+def secret_column(name: str) -> bool:
+    return _SECRET.fullmatch(name) is not None
+
+
 def chain_root(e: Expr | None) -> Expr | None:
     while e is not None and e.kind == "call" and e.receiver is not None:
         e = e.receiver
@@ -98,9 +143,9 @@ def _of_records(ev, e: Expr, recv) -> bool:
 
 
 def record(ev, e: Expr, recv, args: list, kwargs: dict) -> None:
-    """Add a hit for each request value `e` uses as the id of a lookup."""
-    keys = lookup_keys(e)
-    if not keys or not _of_records(ev, e, recv):
+    """Add a hit for each request value `e` uses to pick a record: by an id, else through another column."""
+    keys, columns = lookup_keys(e), column_keys(e)
+    if not (keys or columns) or not _of_records(ev, e, recv):
         return
     if e.block is not None and e.name in ("find", "find!"):
         return
@@ -110,17 +155,34 @@ def record(ev, e: Expr, recv, args: list, kwargs: dict) -> None:
     for i, a in enumerate(e.args):
         if a.kind == "hash":
             values.update({id(x): args[i].fields.get(k.lstrip(":")) for k, x in a.kwargs.items()})
-    label = f"{e.name}"
+    found: list = []
     for _, x in keys:
-        v = values.get(id(x))
-        flows = {} if v is None else {o: f for o, f in v.flows.items() if o.kind in ("source", "param", "ivar")}
-        if not flows:       # a route requirement or a check made the key harmless for sinks, not for ownership
-            direct = _param_read(x)
-            if direct:
-                flows = {Origin("source", direct, ev.frame.file, e.line): Flow()}
-        for origin, flow in flows.items():
-            if not any(s in origin.detail for s in _SEALED):
-                ev.add_hit(LOOKUP, label, ev.frame.file, e.line, origin, flow, flow.weak, "")
+        found += _request_values(ev, e, x, values)
+    label = e.name
+    if not found:
+        # a secret only its holder has, given from a variable or the request, is the check
+        if any(secret_column(k) and x.kind not in ("str", "sym", "int", "nil", "true", "false") for k, x in columns):
+            return
+        label = COLUMN + e.name
+        for _, x in columns:
+            found += _request_values(ev, e, x, values)
+    for origin, flow in found:
+        key = (LOOKUP, ev.frame.file, e.line, origin)
+        old = ev.hits.get(key)
+        if old is not None and old.label.startswith(COLUMN) and not label.startswith(COLUMN):
+            del ev.hits[key]        # the id lookup on the same line is the one to keep
+        ev.add_hit(LOOKUP, label, ev.frame.file, e.line, origin, flow, flow.weak, "")
+
+
+def _request_values(ev, e: Expr, x: Expr, values: dict) -> list:
+    """[(origin, flow)] of the request data, or of a method's input, in the key expression `x`."""
+    v = values.get(id(x))
+    flows = {} if v is None else {o: f for o, f in v.flows.items() if o.kind in ("source", "param", "ivar")}
+    if not flows:       # a route requirement or a check made the key harmless for sinks, not for ownership
+        direct = _param_read(x)
+        if direct:
+            flows = {Origin("source", direct, ev.frame.file, e.line): Flow()}
+    return [(o, f) for o, f in flows.items() if not any(s in o.detail for s in _SEALED)]
 
 
 def _param_read(x: Expr) -> str:

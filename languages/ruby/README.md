@@ -507,7 +507,7 @@ and role checks guarding a deny.
 | RB-AUTHZ-003 | low, REVIEW | one finding per scanned project that lists every controller that includes Pundit without `after_action :verify_authorized` (or with it skipped by `skip_after_action` / `skip_after_filter` / `skip_callback :process_action, :after`), with the reason per controller; one finding per controller that uses CanCanCan without `check_authorization` (or with `skip_authorization_check`) |
 | RB-AUTHZ-004 | high / medium REVIEW | a known admin tool (Sidekiq::Web, Resque, RailsAdmin, Flipper, PgHero, Blazer ...) mounted without authentication (`unprotected`), or with authentication that could not be determined (`unknown`) |
 | RB-CSRF-001 | low to medium, REVIEW | no `protect_from_forgery` where the Rails version does not default it on (before 5.2), or `ActionController::API` with the forgery module; `skip_forgery_protection` / `skip_before_action :verify_authenticity_token` on a state-changing action; conditional `protect_from_forgery`; `with: :null_session` on a session-authenticated controller; a routed controller that is not a project class; a state-changing-looking action reachable by GET; a Sinatra app with sessions and no token-based protection |
-| RB-IDOR-001 | medium, or low REVIEW | a record looked up by an id from the request with no ownership check found (see below) |
+| RB-IDOR-001 | medium, or low REVIEW | a record looked up by an id from the request, or by another value and then changed, with no ownership check found (see below) |
 
 ## Records looked up by an id (RB-IDOR-001)
 
@@ -593,6 +593,30 @@ Known limits (these stay quiet or unseen):
   `Ability.class_eval`, an `ApplicationPolicy#initialize` that replaces `@user`, and an error handler that renders
   `e.record` or rescues `Pundit::Error`. A `current_<noun>` chosen through an aliased session or a cache (`Rails.cache`,
   Redis) is still an owner, and an all-capitals model (`FAQ`) keeps only the low route finding.
+
+### Records found by another column
+
+A slug, a name or a user name can be guessed or read from a page, so `find_by` / `find_by!`, `find_by_<column>`,
+`where(column: value)` (also `"column = ?"` text), `destroy_by` / `delete_by` and `find_or_create_by` /
+`find_or_initialize_by` with a request value are judged too. Always REVIEW.
+
+- Reported only when the record, or something reached from it, is changed or destroyed: `update*`, `save`, `destroy`,
+  `delete`, `toggle!`, `increment!`, `create` or `build` + `save` on its relations, another bang method, a model method
+  that writes, or a call that says so by its name (`DeletePostJob.perform_later(post)`). **A read alone is quiet**, so a
+  public page shown by its slug is not reported.
+- Quiet when the record is scoped or checked in one of the ways listed above for ids.
+- Quiet when the lookup uses a column only its holder knows (`token`, `*_token`, `*_digest`, `api_key`, `secret`,
+  `code`). `uuid` counts as an id, as before.
+- Quiet for `email`, `username`, `login` or `phone` when `authenticate`, `valid_password?`, `authenticated?` or a
+  secret of the record is checked on every path before each change. A reset-request step that changes the record
+  without such a check stays REVIEW.
+- A lookup by an id and another column is the id's finding.
+
+Not seen (quiet although the record may be changed): a change made by a service or presenter whose name and method do
+not say so; a model method without `!` that writes through another object, or whose model is not under `models/`; an
+attribute set without `save`; a record passed on through an instance variable of another object; a lookup whose columns
+come as a whole hash (`find_by(params.permit(:slug))`). The change is followed by variable name without regard to order,
+so it may name a line that runs on another path.
 
 ## Rules over the route list
 
@@ -1013,8 +1037,6 @@ are common. No note in the report points to them, so search for them by hand:
 
 - Common: `expose(:x) { params[:x] }` (`decent_exposure`). A value from such a block is followed to **no** dangerous call.
 - Common: the path a project returns from Devise's `after_sign_in_path_for` is not read as a redirect target.
-- Common: a record found by a slug or another column (`find_by!(slug: params[:slug])`) and changed without an owner check.
-  RB-IDOR-001 looks at ids only.
 - Common: `redirect_to request.env["omniauth.origin"]`, also with `omniauth.params`.
 - Common: a role or another sensitive column nested in `permit` (`permit(membership: [:role])`). RB-MASS-001 reads the top
   level only.

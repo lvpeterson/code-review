@@ -10,11 +10,11 @@ import re
 from checks.idor import _is_id_like
 from core.models import Finding, Route
 from core.paths import extract_path_param_names
-from languages.ruby.engine import idor_proof
+from languages.ruby.engine import idor_proof, idor_writes
 from languages.ruby.engine.findings import rb_finding
 from languages.ruby.engine.idor_owner import walk_all_stmts
 from languages.ruby.engine.idor_scope import Code, Judge, facts, inner
-from languages.ruby.engine.lookups import LOOKUP, lookup_keys
+from languages.ruby.engine.lookups import COLUMN, LOOKUP, chain_root, column_keys, lookup_keys
 from languages.ruby.engine.rules_taint import _RAW, _doubt as _value_doubt, _route_name
 
 _NAMED = 10
@@ -122,22 +122,25 @@ class _Methods:
     def __init__(self, project):
         self.project, self.found = project, {}
 
-    def sites(self, file: str, line: int) -> tuple:
+    def around(self, file: str, line: int) -> tuple:
+        """(the method holding the line, its class), (None, None) outside every method."""
         fir = self.project.files.get(file)
         if fir is None:
-            return [], None
+            return None, None
         methods = [(m, c.name) for c in fir.classes for m in (*c.methods, *c.concern_class_methods)]
         methods += [(m, None) for m in fir.top_methods]
-        for m, cls in methods:
-            if m.line <= line <= m.end_line:
-                key = (file, m.line, cls)
-                if key not in self.found:
-                    body = _Body(m)
-                    code = Code(self.project, None, cls, [body])
-                    self.found[key] = code, Judge(code, self.project)
-                code, judge = self.found[key]
-                return code.sites.get((file, line), []), judge
-        return [], None
+        return next(((m, cls) for m, cls in methods if m.line <= line <= m.end_line), (None, None))
+
+    def sites(self, file: str, line: int) -> tuple:
+        m, cls = self.around(file, line)
+        if m is None:
+            return [], None
+        key = (file, m.line, cls)
+        if key not in self.found:
+            code = Code(self.project, None, cls, [_Body(m)])
+            self.found[key] = code, Judge(code, self.project)
+        code, judge = self.found[key]
+        return code.sites.get((file, line), []), judge
 
 
 class _Body:
@@ -151,19 +154,48 @@ def _lookup_sites(sites: list) -> list:
     return [s for s in sites if s.expr.kind == "call" and lookup_keys(s.expr)]
 
 
+def _column_write(project, at: _Route | None, methods: _Methods, hit) -> tuple:
+    """(why, the line of the write, the lookup) when a record found through another column is changed with nothing
+    showing whose it is; None for a read, an owned record or a checked login."""
+    sites, judge, own = [], None, False
+    if at is not None:
+        sites = [s for s in at.code.sites.get((hit.file, hit.line), []) if column_keys(s.expr)]
+        judge, own = at.judge, bool(sites)
+    if not sites:
+        found, judge = methods.sites(hit.file, hit.line)
+        sites = [s for s in found if s.expr.kind == "call" and column_keys(s.expr)]
+    if not sites:           # a view only shows what it finds; other code that is not seen keeps the finding
+        return ("the code around the lookup was not followed", 0, None) if hit.file.endswith(".rb") else None
+    run = at.run if at is not None else None
+    for site in sites:
+        if judge.scoped(site):
+            continue
+        method, cls = (None, None) if own else methods.around(hit.file, hit.line)
+        written = idor_writes.written(project, run, at.code if run is not None else None, site, method, cls)
+        if written is None:
+            continue
+        why = (_circumstances(project, run) if run is not None else "no route reaches this code") \
+            or "such a value can be guessed or read from a page, and nothing found checks whose record it is"
+        return why, written, site.expr
+    return None
+
+
 class _Sink:
+    column = False
+
     def __init__(self, file: str, line: int):
         self.file, self.line = file, line
         self.label = ""
         self.sources: dict = {}
         self.routes: dict = {}      # id(route) -> (route, why it is not certain, the line of the write)
         self.why = ""               # when no route reaches it
+        self.written = 0
 
     def add(self, hit, label: str, route: Route | None, why: str, written: int) -> None:
         self.label = self.label or label
         self.sources[hit.origin.detail] = None
         if route is None:
-            self.why = why
+            self.why, self.written = why, written
             return
         old = self.routes.get(id(route))
         if old is None or old[1] and not why:
@@ -174,6 +206,11 @@ class _Sink:
                                                             t[0].path, t[0].methods, t[0].file, t[0].line))
         sources = ", ".join(sorted(self.sources)[:3])
         text = [f"{self.label} takes {sources} as the id of a record, with no ownership check found."]
+        if self.column:
+            written = every[0][2] if every else self.written
+            changed = f"the record is changed (line {written})" if written else "the record may be changed"
+            text = [f"{self.label} picks a record by {sources}, not by an id, and {changed} with no ownership check "
+                    "found."]
         certain = bool(every) and not every[0][1]
         if certain:
             route, _, written = every[0]
@@ -186,9 +223,29 @@ class _Sink:
             more = f" and {len(names) - _NAMED} more" if len(names) > _NAMED else ""
             text.append(f"Reached from {', '.join(names[:_NAMED])}{more}.")
         usable = [r for r, _, _ in every if r.meta.get("framework") in running]
-        return rb_finding("RB-IDOR-001", "medium", "Record looked up by a request id without an ownership check",
+        title = "Record looked up by a request value and changed without an ownership check" if self.column \
+            else "Record looked up by a request id without an ownership check"
+        return rb_finding("RB-IDOR-001", "medium", title,
                           " ".join(text), self.file, self.line, route=usable[0] if usable else None,
                           confidence=None if certain else "REVIEW")
+
+
+def _circumstances(project, run) -> str:
+    """What about the route leaves open whether this person may act on every record; "" when nothing does."""
+    route = run.route
+    if _conditional(project, route):
+        return _conditional(project, route)
+    if _other_login(route, run):
+        return "a login of another kind than the plain user: what such a person may act on is not known"
+    if _other_person(project):
+        return "the logged-in person may not be the `User` the records belong to"
+    if _two_logins(project, run):
+        return "more than one login mechanism runs for this route"
+    if _role_guarded(route, run):
+        return "an admin-only or role-guarded route: whether that role may act on every record is not known"
+    if route.meta.get("auth", {}).get("authorization"):
+        return "an authorization check is present that does not clearly cover this lookup"
+    return ""
 
 
 def _doubt(project, at: _Route, hit, sites: list) -> tuple[str, int]:
@@ -196,18 +253,9 @@ def _doubt(project, at: _Route, hit, sites: list) -> tuple[str, int]:
     run, route = at.run, at.run.route
     auth = route.meta.get("auth", {})
     found = {id(s.expr) for s in sites}
-    if _conditional(project, route):
-        return _conditional(project, route), 0
-    if _other_login(route, run):
-        return "a login of another kind than the plain user: what such a person may act on is not known", 0
-    if _other_person(project):
-        return "the logged-in person may not be the `User` the records belong to", 0
-    if _two_logins(project, run):
-        return "more than one login mechanism runs for this route", 0
-    if _role_guarded(route, run):
-        return "an admin-only or role-guarded route: whether that role may act on every record is not known", 0
-    if auth.get("authorization"):
-        return "an authorization check is present that does not clearly cover this lookup", 0
+    other = _circumstances(project, run)
+    if other:
+        return other, 0
     written = idor_proof.straight(project, at.code, run, found) if found else 0
     if not written:
         writes = any(x.kind == "call" and x.name in idor_proof.WRITES and x.receiver is not None
@@ -239,9 +287,32 @@ def idor_findings(project, results: list, unreached: list, routes: list[Route], 
     covered: dict = {}          # id(route) -> the ids a lookup finding names it for
     methods = _Methods(project)
     by_route: dict = {}
+    columns: dict = {}          # as `sinks`, for lookups through another column
+
+    def add_column(hit, at: _Route | None) -> None:
+        try:
+            got = _column_write(project, at, methods, hit)
+        except Exception as e:  # noqa: BLE001 -- what cannot be followed keeps its finding, and the id findings stay
+            project.gap(hit.file, hit.line, f"IDOR: a lookup by another column was not followed ({type(e).__name__})")
+            got = "following the record failed", 0, None
+        if got is None:
+            return
+        why, written, expr = got
+        key = (hit.file, hit.line)
+        if key not in columns:
+            columns[key] = _Sink(*key)
+            columns[key].column = True
+        name = hit.label[len(COLUMN):]
+        receiver = chain_root(expr.receiver) if expr is not None else None
+        model = str(receiver.value) if receiver is not None and receiver.kind == "const" else ""
+        columns[key].add(hit, f"{model}.{name}" if model else name, at.run.route if at is not None else None, why,
+                         written)
 
     def add(hit, at: _Route | None) -> None:
         if hit.kind != LOOKUP or hit.origin.kind != "source":
+            return
+        if hit.label.startswith(COLUMN):
+            add_column(hit, at)
             return
         sites, judge, own = [], None, False
         if at is not None:
@@ -276,6 +347,7 @@ def idor_findings(project, results: list, unreached: list, routes: list[Route], 
             add(hit, at)
     for hit in unreached:
         add(hit, None)
+    sinks.update({k: v for k, v in columns.items() if k not in sinks})      # one finding a line: the id's
     out = [sinks[k].finding(running) for k in sorted(sinks)]
     for route in routes:
         names = [n for n in id_names(route) if n not in covered.get(id(route), ())]
