@@ -373,8 +373,13 @@ Only these. Anything else is reported.
    case, lambda or `try` with a `catch`, and not joined with something that can
    skip it (`!force && !mine`). A `finally` block is judged as if the check had
    not run. The current user is the servlet principal, `SecurityContextHolder`,
-   a principal parameter, or what a method of the project returns when every
-   return gives just that; a `getUserId()` that reads a header is not. A user id
+   a principal parameter, followed only by plain getters; a local variable set
+   once from that; a lookup by it (`findByUsername(principal.getName())`); or
+   what a method of the project returns when it has one return that gives just
+   that and reads nothing of the request. A second assignment, a ternary,
+   `orElse` or a converted value (`Long.valueOf(..)`) is not the current user.
+   The checked object and the id it was loaded by must also come from one
+   place: assigned once, and not one of two that a helper may return. A user id
    sent by the client (also a field of the same request object) says nothing
    about another field. A refusing `return` must be a refusal as a whole, so
    `.orElse(notFound())` and `o == null ? notFound() : ok(o)` are no check.
@@ -405,8 +410,12 @@ with no owner at all, a check in a custom bean, voter or aspect.
   not assignable.
 - 010: a field is left out when the one object returned surely has it set to a
   constant before the return, or is made with `new` there and never set, and
-  nothing but that object and constants goes out with it. Blanking one field
-  says nothing about an entity the object holds.
+  nothing but that object and constants goes out with it. After the blanking the
+  object may only be read or set to constants, and it may have no second name.
+  Blanking one field says nothing about an object it holds, also not one of the
+  same class.
+- 009: a constant counts only when no later call takes the request object, apart
+  from the save itself.
 
 ### What can be missed
 
@@ -414,6 +423,12 @@ with no owner at all, a check in a custom bean, voter or aspect.
   `convertValue`, `updateValue` and MapStruct methods onto a declared class.
   Builders, constructors, one-field setters such as `setEnabled(dto.isEnabled())`
   and a `Map` patched onto an object are not reported.
+- 004: ids inside a request body are seen through getters, record components and
+  `map.get("name")` with a literal name. A key that is a constant or a variable,
+  ids taken with a method reference (`map(Item::getId)`) and
+  `map.values()` are not seen.
+- 004: a check still counts when request data was copied onto the checked object
+  before it (`copyProperties(req, order)`); 009 may report the copy.
 - A check is matched by shape, not meaning: a comparison of the wrong field with
   the current user still counts.
 

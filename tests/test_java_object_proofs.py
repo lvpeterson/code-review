@@ -24,6 +24,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.data.jpa.repository.JpaRepository;
 import com.fasterxml.jackson.annotation.*;
 import org.modelmapper.ModelMapper;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.persistence.*;
 import lombok.*;
 import java.security.Principal;
@@ -432,3 +433,165 @@ def test_a_certain_looking_role_decision_is_review(tmp_path):
  @PostMapping("/a") public void a(@RequestParam boolean isAdmin) { if (isAdmin) { all.clear(); delete(); } }
  void delete() {} }"""})
     assert [(f.severity, f.confidence) for f in found if f.check_id == "JAVA-AUTHZ-006"] == [("low", "REVIEW")]
+
+
+# -- the strict rules: one place a value comes from, and nothing written afterwards --------------------
+
+_STRICT = {
+    "Me": "@Entity public class Me { @Id Long id; Long userId; public Long getId() { return id; }"
+          " public Long getUserId() { return userId; } public void setId(Long i) { id = i; } }",
+    "Order": "@Entity @Data public class Order { @Id Long id; Long userId; }",
+    "OrderRepo": "public interface OrderRepo extends JpaRepository<Order, Long> {"
+                 " Order findByIdAndUserId(Long id, Long userId); }",
+    "MeRepo": "public interface MeRepo extends JpaRepository<Me, Long> { Optional<Me> findByUsername(String u); }",
+    "Item": "public class Item { Long id; public Long getId() { return id; } }",
+    "Nest": "public class Nest { Item item; public Item getItem() { return item; } }",
+    "Rec": "public record Rec(Long id, String note) {}",
+}
+
+_LOAD = "Order o = orders.findById(id).orElseThrow(); "
+
+
+def _guard(who: str) -> str:
+    return _LOAD + f"if (!o.getUserId().equals({who})) {{ throw new RuntimeException(); }} orders.delete(o);"
+
+
+def _strict(tmp_path, body: str, params: str = "@PathVariable Long id") -> list:
+    controller = f"""@RestController public class C {{ OrderRepo orders; MeRepo mes; HttpServletRequest request;
+ private Long cookieId() {{ return Long.valueOf(request.getHeader("X-U")); }}
+ private Long plain(Me m) {{ return m.getId(); }}
+ private Long two(Me m) {{ if (m != null) {{ return m.getId(); }} return cookieId(); }}
+ private Long late(Me m) {{ Long u = m.getId(); if (u == null) {{ u = cookieId(); }} return u; }}
+ private Long chained(Me m) {{ return Optional.ofNullable(m).map(x -> x.getId()).orElse(cookieId()); }}
+ private Order either(Long id, Long oid, boolean lax) {{ Order o = orders.findById(id).get();
+   if (lax) {{ o = orders.findById(oid).get(); }} return o; }}
+ private Order pick(Long id, Long oid, boolean lax) {{ if (lax) {{ return orders.findById(oid).get(); }}
+   return orders.findById(id).get(); }}
+ @PostMapping("/c/{{id}}") public void h({params}, @RequestParam Long oid, @RequestParam String as,
+   @RequestParam boolean lax, @AuthenticationPrincipal Me me) {{ {body} }} }}"""
+    found = scan(tmp_path, {**_STRICT, "C": controller})
+    return named(found, "JAVA-AUTHZ-004", "h")
+
+
+@pytest.mark.parametrize("body", [
+    _guard("me.getId()"),
+    "Long uid = me.getId(); " + _guard("uid"),
+    _guard("plain(me)"),
+    "Me who = mes.findByUsername(me.getName()).get(); " + _guard("who.getId()"),
+    "Order o = orders.findByIdAndUserId(id, me.getId());",
+])
+def test_one_source_of_the_user_is_a_proof(tmp_path, body):
+    assert not _strict(tmp_path, body)
+
+
+@pytest.mark.parametrize("body", [
+    "Me who = me; if (as != null) { who = mes.findByUsername(as).get(); } " + _guard("who.getUserId()"),
+    "Long uid = me.getId(); if (lax) { uid = cookieId(); } " + _guard("uid"),
+    "Long uid; if (lax) { uid = me.getId(); } else { uid = cookieId(); } " + _guard("uid"),
+    "Long uid = me != null ? me.getId() : cookieId(); " + _guard("uid"),
+    "Me who = lax ? me : mes.findByUsername(as).get(); " + _guard("who.getUserId()"),
+    "if (lax) { me = mes.findByUsername(as).get(); } " + _guard("me.getId()"),
+    "me.setId(oid); " + _guard("me.getId()"),
+    _guard("two(me)"), _guard("late(me)"), _guard("chained(me)"),
+    _guard("Optional.ofNullable(me).map(Me::getId).orElse(cookieId())"),
+    _guard("Optional.ofNullable(me).map(x -> x.getId()).orElseGet(() -> cookieId())"),
+    _guard("mes.findByUsername(as).orElse(me).getId()"),
+    "Long uid = me.getId(); if (lax) { uid = cookieId(); } Order o = orders.findByIdAndUserId(id, uid);"
+    "",
+])
+def test_a_second_source_of_the_user_is_no_proof(tmp_path, body):
+    assert _strict(tmp_path, body)
+
+
+_CHECK = "if (!o.getUserId().equals(me.getId())) { throw new RuntimeException(); } "
+
+
+@pytest.mark.parametrize("body", [
+    "Order o = either(id, oid, lax); " + _CHECK + "orders.deleteById(id);",
+    "Order o = pick(id, oid, lax); " + _CHECK + "orders.deleteById(id);",
+    "Order o = orders.findById(id).get(); if (lax) { o = orders.findById(oid).get(); } " + _CHECK
+    + "orders.deleteById(id);",
+    "Order o = lax ? orders.findById(oid).get() : orders.findById(id).get(); " + _CHECK + "orders.deleteById(id);",
+    "Order o = orders.findById(oid).orElse(orders.findById(id).get()); " + _CHECK + "orders.deleteById(id);",
+    "Long x = id; Order o = orders.findById(x).get(); " + _CHECK + "x = oid; orders.deleteById(x);",
+    _LOAD + _CHECK + "id = oid; orders.deleteById(id);",
+])
+def test_the_checked_object_and_its_id_are_assigned_once(tmp_path, body):
+    assert _strict(tmp_path, body)
+
+
+@pytest.mark.parametrize("params, body", [
+    ("@RequestBody Rec req", "orders.deleteById(req.id());"),
+    ("@RequestBody Rec req", "orders.findById(req.id()).ifPresent(orders::delete);"),
+    ("@RequestBody Map<String, Long> req", 'orders.deleteById(req.get("id"));'),
+    ("@RequestBody Map<String, String> req", 'orders.deleteById(Long.valueOf(req.get("orderId")));'),
+    ("@RequestBody Nest req", "orders.deleteById(req.getItem().getId());"),
+    ("@RequestBody Nest req", "Item i = req.getItem(); orders.deleteById(i.getId());"),
+])
+def test_ids_inside_a_request_body_are_seen(tmp_path, params, body):
+    assert _strict(tmp_path, body, params)
+
+
+_SECRETS = {
+    "User": "@Entity @Data public class User { @Id Long id; String name; String password; String status; }",
+    "Boss": "@Entity @Data public class Boss { @Id Long id; String password; @ManyToOne Boss manager; }",
+    "UserRepo": "public interface UserRepo extends JpaRepository<User, Long> {}",
+    "BossRepo": "public interface BossRepo extends JpaRepository<Boss, Long> {}",
+    "Fill": "@Service public class Fill { public void fill(User u) {} public void apply(User u, String s)"
+            " { u.setStatus(s); } }",
+}
+
+
+def _returned_user(tmp_path, body: str, kind: str = "User") -> list:
+    controller = f"""@RestController public class C {{ UserRepo users; BossRepo bosses; Fill fill;
+ @GetMapping("/c") public {kind} h() {{ {body} }} }}"""
+    return named(scan(tmp_path, {**_SECRETS, "C": controller}), "JAVA-AUTHZ-010", "h")
+
+
+_ONE = "User u = users.findById(1L).get(); "
+
+
+@pytest.mark.parametrize("body", [
+    _ONE + 'u.setPassword(""); return u;',
+    _ONE + 'u.setPassword(""); u.setStatus("x"); return u;',
+    'User r = new User(); r.setPassword(""); return r;',
+])
+def test_a_blanked_field_with_nothing_after_it_is_left_out(tmp_path, body):
+    assert not _returned_user(tmp_path, body)
+
+
+@pytest.mark.parametrize("body", [
+    _ONE + 'u.setPassword(""); fill.fill(u); return u;',
+    _ONE + 'User r = new User(); r.setPassword(""); BeanUtils.copyProperties(u, r); return r;',
+    _ONE + 'u.setPassword(""); u.setStatus(u.getName()); return u;',
+    _ONE + 'User v = u; u.setPassword(""); fill.fill(v); return u;',
+    'List<User> us = users.findAll(); for (User x : us) { x.setPassword(""); fill.fill(x); } return us.get(0);',
+])
+def test_a_write_after_the_blanking_reports_again(tmp_path, body):
+    assert _returned_user(tmp_path, body)
+
+
+def test_a_nested_object_of_the_same_class_keeps_its_secret(tmp_path):
+    body = "Boss b = bosses.findById(1L).get(); b.setPassword(null); return b;"
+    assert _returned_user(tmp_path, body, "Boss")
+
+
+def test_a_constant_set_before_the_object_is_taken_does_not_count(tmp_path):
+    mappers = {
+        "SysUser": "@Data public class SysUser { Long id; String name; String status; }",
+        "SysUserMapper": '@org.apache.ibatis.annotations.Mapper public interface SysUserMapper {'
+                         ' @org.apache.ibatis.annotations.Insert("insert into u values(#{name},#{status})")'
+                         " int insert(SysUser u); }",
+        "H": "@Service public class H { public void apply(SysUser u, String s) { u.setStatus(s); }"
+             ' public void clean(SysUser u) { u.setStatus("0"); } }',
+    }
+    handlers = {"good": 'u.setStatus("0"); m.insert(u);', "cleaned": "h.clean(u); m.insert(u);",
+                "applied": 'u.setStatus("0"); h.apply(u, status); m.insert(u);',
+                "unread": 'u.setStatus("0"); Unknown.fill(u); m.insert(u);',
+                "wrapped": 'u.setStatus("0"); new Filler(u); m.insert(u);'}
+    for name, body in handlers.items():
+        mappers[f"M{name}"] = (f"@RestController public class M{name} {{ SysUserMapper m; H h;\n"
+                               f' @PostMapping("/m/{name}") public void {name}(@RequestBody SysUser u,'
+                               f" @RequestParam String status) {{ {body} }} }}")
+    found = scan(tmp_path, mappers)
+    assert {n for n in handlers if named(found, "JAVA-AUTHZ-009", n)} == {"applied", "unread", "wrapped"}

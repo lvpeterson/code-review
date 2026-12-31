@@ -30,6 +30,15 @@ _MAX_DEPTH = 4
 _USER = ("user",)
 _DIRTY = ("dirty",)         # a comparison of this value proves nothing
 _NONE: frozenset = frozenset()
+_MULTI = ("multi",)         # more than one object or id may be behind the value: no check covers it
+# a repository method that answers the signed-in user's own record when it is given the principal
+_SELF_LOOKUP = re.compile(r"^(find|get|load|read)(One)?By(Username|UserName|Name|Email|Login|LoginName|Id|UserId)$")
+_REQUEST_READS = {"getParameter", "getParameterValues", "getParameterMap", "getHeader", "getHeaders",
+                  "getCookies", "getQueryString", "getInputStream", "getReader", "getFirst", "queryParam",
+                  "pathVariable", "getPart"}
+_EITHER = {"orElse", "orElseGet", "or", "requireNonNullElse", "requireNonNullElseGet", "firstNonNull",
+           "defaultIfNull"}
+_MAP_BODIES = {"Map", "JsonNode", "ObjectNode", "JSONObject"}
 
 _STORE_TYPES = {"EntityManager", "Session", "JdbcTemplate", "NamedParameterJdbcTemplate", "JdbcClient",
                 "SqlSession", "SqlSessionTemplate", "MongoTemplate"}
@@ -113,6 +122,33 @@ def _ids(tags) -> frozenset:
     return frozenset(t[1] for t in tags if t[0] in ("id", "obj"))
 
 
+def _not_user(tags: frozenset) -> frozenset:
+    """The same value, no longer known to be the signed-in user."""
+    return (tags - {_USER}) | {("other",)} if _USER in tags else tags
+
+
+def _several(tags: frozenset) -> frozenset:
+    """A value that may be one of several: not the user, and no comparison of it proves anything."""
+    tags = _not_user(tags)
+    return tags | {_DIRTY, _MULTI} if any(t[0] in ("id", "obj", "req") for t in tags) else tags
+
+
+def _assigned_twice(m) -> frozenset:
+    """The names that get a value more than once anywhere in the method."""
+    count: dict = {p.name: 1 for p in m.params}
+    for n in sites.walk(m.body or []):
+        k, name = n.get("k"), None
+        if k == "local" and n.get("init") is not None or k == "foreach":
+            name = n.get("name")
+        elif k == "assign":
+            name = (n.get("target") or {}).get("id")
+        elif k == "unary" and str(n.get("op")).endswith(("++", "--")):
+            name = (n.get("e") or {}).get("id")
+        if name:
+            count[name] = count.get(name, 0) + 1
+    return frozenset(n for n, c in count.items() if c > 1)
+
+
 @dataclass
 class _Sink:
     labels: frozenset
@@ -122,6 +158,7 @@ class _Sink:
     checked: frozenset = _NONE
     store: tuple | None = None     # (receiver type, method, FileIR) of a store call
     state: str = ""                # of a read: "bad" (given out unchecked), "safe" or undecided
+    loose: bool = False            # one of several ids reaches it: no check is a proof
 
 
 @dataclass
@@ -400,6 +437,7 @@ class _Walk:
         self.inside: list = []          # what is checked at each way out of the lambda being read
         self.held: set = set()          # what every way out of the last lambda had checked
         self.done: dict = {}            # req key -> the fields set on every path up to here
+        self.twice = _assigned_twice(body.m)
 
     # -- statements -------------------------------------------------------
 
@@ -446,7 +484,7 @@ class _Walk:
         elif k == "if":
             self.condition(s["c"], s.get("then"), s.get("else"))
         elif k == "foreach":
-            self.env[s["name"]] = self.value(s.get("iter"))
+            self.env[s["name"]] = _not_user(self.value(s.get("iter")))
             self.partly(s.get("body"))
         elif k == "switch":
             self.value(s.get("e"))
@@ -549,7 +587,8 @@ class _Walk:
             return _NONE
         k = e.get("k")
         if k == "name":
-            return self.env.get(e["id"], _NONE)
+            got = self.env.get(e["id"], _NONE)
+            return _several(got) if e["id"] in self.twice else got
         if k == "lit":
             return _NONE
         if k == "call":
@@ -565,14 +604,16 @@ class _Walk:
             if self.branch:      # a flag set on one path only proves nothing
                 got = got - checks(got)
             if target.get("k") == "name":
-                self.env[target["id"]] = self.assigned(e.get("op"), self.env.get(target["id"], _NONE), got)
+                self.env[target["id"]] = _not_user(self.assigned(e.get("op"),
+                                                             self.env.get(target["id"], _NONE), got))
             else:
                 self.value(target)
                 self.handed(got)
+                self.taken([got])
                 base = target.get("obj") or {}
                 if target.get("k") == "field" and base.get("k") == "name":
                     self.env[base["id"]] = self.env.get(base["id"], _NONE) | {("set", target.get("name"))}
-            return got
+            return _not_user(got)
         if k == "bin":
             if e.get("op") in ("&&", "||"):
                 left = self.value(e.get("l"))
@@ -580,7 +621,7 @@ class _Walk:
                 right = self.value(e.get("r"))          # may be skipped
                 self.out.checked, self.out.thrown = before
                 got = left | right
-                return (got - checks(got)) | object_proofs.combine(e["op"], left, right)
+                return _not_user(got - checks(got)) | object_proofs.combine(e["op"], left, right)
             if e.get("op") in ("==", "!="):
                 return self.compare(self.value(e.get("l")), self.value(e.get("r")), e["op"] == "!=")
             parts, stack = [], [e]
@@ -591,16 +632,19 @@ class _Walk:
                 else:
                     parts.append(n)
             got = frozenset().union(*[self.value(x) for x in parts])
-            return got - checks(got)
+            return _not_user(got - checks(got))
         if k == "unary":
             got = self.value(e.get("e"))
             if e.get("op") == "!":
-                return frozenset(("check", t[1], not t[2]) if t[0] == "check" else t for t in got)
-            return got
+                return frozenset(("check", t[1], not t[2]) if t[0] == "check" else t for t in _not_user(got))
+            return _not_user(got)
         if k == "cond":
             self.value(e.get("c"))
-            got = self.arm(e.get("a")) | self.arm(e.get("b"))
-            return got - checks(got)
+            arms = [self.arm(e.get("a")), self.arm(e.get("b"))]
+            got = arms[0] | arms[1]
+            got -= checks(got)
+            nothing = any((e.get(x) or {}).get("t") == "null" for x in ("a", "b"))
+            return _not_user(got) if nothing else _several(got)
         if k in ("cast", "instanceof"):
             return self.value(e.get("e"))
         if k == "index":
@@ -608,7 +652,9 @@ class _Walk:
             return self.value(e.get("obj"))
         if k in ("new", "newarray", "array"):
             got = [self.value(x) for x in (e.get("args") or e.get("items") or [])]
-            return frozenset().union(*got) if got else _NONE
+            if k == "new":
+                self.taken(got)
+            return _not_user(frozenset().union(*got)) if got else _NONE
         if k == "lambda":
             self.lambda_value(e, _NONE)
             return _NONE
@@ -619,7 +665,7 @@ class _Walk:
             for case in e.get("cases") or []:
                 self.partly(_arm(case, "yield"))
             got, self.out.returns, self.out.compared = self.out.returns, returns, compared
-            return got - checks(got)
+            return _several(got - checks(got))
         return _NONE
 
     def assigned(self, op: str, old: frozenset, got: frozenset) -> frozenset:
@@ -658,7 +704,14 @@ class _Walk:
                 out.add(("in", prop))
                 if _idish(prop):
                     out.add(("id", _field_label(t[1], prop)))
-            elif t[0] in ("id", "obj", "user", "in", "many", "dirty"):
+                else:
+                    out.add(("sub", f"{t[1] if isinstance(t[1], str) else 'argument'}.{prop}"))
+            elif t[0] == "sub":         # a property of an object inside the request body
+                prop = name[0].lower() + name[1:]
+                out.add(("in", prop))
+                path = f"{t[1]}.{prop}"
+                out.add(("id", path) if _idish(prop) else ("sub", path))
+            elif t[0] in ("id", "obj", "user", "in", "many", "dirty", "multi"):
                 out.add(t)
         return frozenset(out)
 
@@ -677,7 +730,7 @@ class _Walk:
         names = lam.get("params") or []
         saved = {n: self.env.get(n) for n in names}
         for n in names:
-            self.env[n] = seed
+            self.env[n] = _not_user(seed)
         returns, self.out.returns = self.out.returns, _NONE
         body = lam.get("body")
         before = set(self.out.checked), set(self.out.thrown)
@@ -738,6 +791,12 @@ class _Walk:
         values = [v - checks(v) for v in values]
         if self.current_user(e, type_q, recv):
             return frozenset({_USER})
+        inside = any(t[0] in ("req", "sub") for t in recv)
+        if inside and not args and self.component(type_q, name):
+            return self.member(recv, name)
+        if inside and name in ("get", "getOrDefault", "path") and args \
+                and isinstance(sites.literal(args[0]), str):
+            return self.member(recv, sites.literal(args[0]))
         if name in ("getParameter", "queryParam", "pathVariable") and len(args) == 1 \
                 and _simple(type_q).endswith("Request"):
             lit = sites.literal(args[0])
@@ -749,7 +808,11 @@ class _Walk:
         if obj is not None and not args and (name.startswith("get") and len(name) > 3
                                              or name.startswith("is") and len(name) > 2) \
                 and not (name in _USER_CALLS and not recv and self.has_body(e)):
+            if _USER in recv and not self.plain_getter(e):
+                recv = _not_user(recv)
             return self.member(recv, name[3:] if name.startswith("get") else name[2:])
+        if recv == {_USER} and not args and self.component(type_q, name):
+            return recv
         if name.startswith("set") and len(name) > 3 and len(args) == 1 and obj is not None:
             self.setter(e, obj, recv, name[3].lower() + name[4:], args[0], values[0])
         if name == "copyProperties" and len(args) >= 2 and \
@@ -761,6 +824,9 @@ class _Walk:
         store = self.p.store(type_q, self.body.f) if obj is not None else ""
         if not store and not with_body and obj is not None and self.p.plus_store(type_q, self.body.f):
             store = "mapper"        # a method inherited from MyBatis-Plus
+        if with_body or not store:      # whatever takes a request object may write its fields
+            own = obj is not None and name.startswith(("get", "set", "is"))
+            self.taken(values if own else [recv, *values])
         if not store or not (_READ.match(name) or _WRITE.match(name) or _DELETE.match(name)):
             self.converted(e, type_q, args, values, targets)
         if with_body:
@@ -775,12 +841,46 @@ class _Walk:
             return self.store_call(e, store, type_q, values, targets)
         self.handed(flowing if obj is None else frozenset().union(_NONE, *values))
         self.unread(e, type_q, recv, values, targets)
-        return flowing
+        if recv == {_USER} and name in ("get", "orElseThrow"):
+            return recv
+        got = frozenset().union(recv, *[frozenset(t for t in v if t[0] != "sub") for v in values])
+        got -= checks(got)
+        either = name in _EITHER and any(a.get("t") != "null" for a in args)
+        return _several(got) if either or len(_ids(got)) > 1 else _not_user(got)
 
     def has_body(self, e: dict) -> bool:
         """The call is one of the project's own methods, so it can be read."""
         return any(m.body is not None and id(m) in self.p.bodies
                    for _, m in self.p.index.resolve_call(self.body.f, self.body.t, self.body.m, e))
+
+    def component(self, type_q: str | None, name: str) -> bool:
+        """`name()` reads a component of a record."""
+        t = self.p.index.resolve_type(type_q, self.body.f) if type_q else None
+        return t is not None and t.kind == "record" and name in self.p.fields(t) \
+            and not any(m.name == name and not m.params and m.synthetic != "accessor" for m in t.methods)
+
+    def plain_getter(self, e: dict) -> bool:
+        """Not one of the project's own methods that does more than hand out a field."""
+        for _, m in self.p.index.resolve_call(self.body.f, self.body.t, self.body.m, e):
+            if m.body is None:
+                continue
+            got = (m.body[0].get("e") or {}) if len(m.body) == 1 and m.body[0].get("k") == "return" else {}
+            # `return id;`, `return 1L;`, `return this.user.getId();`
+            while got.get("k") == "cast" or got.get("k") == "call" and not got.get("args") \
+                    and got.get("obj") is not None and str(got.get("name")).startswith(("get", "is")):
+                got = (got.get("e") if got["k"] == "cast" else got["obj"]) or {}
+            if got.get("k") not in ("name", "field", "lit", "this"):
+                return False
+        return True
+
+    def taken(self, values: list) -> None:
+        """A request object is given to something that may write it: what was set before does not count."""
+        for v in values:
+            for t in v:
+                if t[0] == "req":
+                    self.done.pop(t[1], None)
+                    for n in self.out.sets.get(t[1], {}):
+                        self.out.sets[t[1]][n] = False
 
     def handed(self, tags) -> None:
         """Values given to code that was not read, or stored in a field."""
@@ -798,10 +898,11 @@ class _Walk:
         if name in ("getUserPrincipal", "getRemoteUser", "getCallerPrincipal"):
             return True
         if _simple(type_q) == "SecurityContextHolder" or \
-                (name == "getAttribute" and _simple(type_q).endswith("Session")):
+                (name == "getAttribute" and _simple(type_q).endswith("Session")
+                 and sites.strings(self.body, (e.get("args") or [None])[0], self.p.model) is not None):
             return True
         # anything else is followed into its code, or is not known to be the user
-        return name in _USER_CALLS and not e.get("args") and _USER in recv
+        return name in _USER_CALLS and not e.get("args") and recv == {_USER} and self.plain_getter(e)
 
     def setter(self, e, obj, recv, prop: str, arg: dict, value: frozenset) -> None:
         if arg.get("k") == "lit" and arg.get("t") == "null":
@@ -885,19 +986,23 @@ class _Walk:
         if not store or not (_READ.match(ref["name"]) or _WRITE.match(ref["name"])):
             self.converted(fake, type_q, fake["args"], [seed], targets)
         if with_body:
+            self.taken([seed])
             return self.follow(fake, with_body, [seed])
         if store:
             return self.store_call(fake, store, type_q, [seed], targets)
         self.handed(seed)
-        return seed
+        self.taken([seed])
+        return _not_user(seed)
 
-    def sink(self, labels: frozenset, kind: str, text: str, entity, store=None) -> None:
-        self.out.sinks.append(_Sink(labels, kind, text, entity, frozenset(self.out.checked), store))
+    def sink(self, labels: frozenset, kind: str, text: str, entity, store=None, values: list = ()) -> None:
+        self.out.sinks.append(_Sink(labels, kind, text, entity, frozenset(self.out.checked), store,
+                                    loose=any(_MULTI in v for v in values)))
 
     def store_call(self, e, store: str, type_q: str, values: list, targets: list) -> frozenset:
         name = e.get("name") or ""
         labels = frozenset().union(_NONE, *[_ids(v) for v in values])
         user = any(v == {_USER} for v in values)
+        several = any(_MULTI in v for v in values)
         for v in values:
             for t in v:
                 if t[0] == "req":
@@ -921,15 +1026,17 @@ class _Walk:
             kind = {"find": "read", "getReference": "read", "get": "read", "load": "read",
                     "remove": "delete", "merge": "write", "delete": "delete", "update": "write"}.get(name, "")
         scoped = object_proofs.scoped_query(name)
-        if labels and user and scoped and name.startswith("exists"):
+        if labels and user and scoped and name.startswith("exists") and not several:
             return frozenset(("check", label, False) for label in labels)     # a guard may rest on it
+        # what comes back: never the user, unless it is the principal's own record
+        flowing = _not_user(frozenset(t for v in values for t in v if t[0] != "sub"))
         if not kind:
-            return _NONE if name.startswith(("exists", "count")) else frozenset().union(_NONE, *values)
+            return _NONE if name.startswith(("exists", "count")) else flowing
         many = self.listed(e, type_q, targets) if kind == "read" and not user else _NONE
         if labels and user and scoped:
             return frozenset(("obj", x) for x in labels) | {_USER}       # the query is scoped to the user
         # an id already compared with the user scopes the query like the user itself
-        if labels and labels - self.out.checked and scoped and any(
+        if labels and labels - self.out.checked and scoped and not several and any(
                 _ids(v) and _ids(v) <= self.out.checked for v in values):
             return frozenset(("obj", x) for x in labels) | many
         if labels:
@@ -938,9 +1045,12 @@ class _Walk:
                                "object to that user"] = None
             entity = self.p.entity_of(type_q, self.body.f, e, targets) if type_q else None
             self.sink(labels, kind, f"{_simple(type_q)}.{name}() ({self.where(e)})", entity,
-                      (type_q, name, self.body.f))
-            return frozenset(("obj", x) for x in labels) | many
-        return frozenset({_USER}) if user else frozenset().union(many, *values)
+                      (type_q, name, self.body.f), values)
+            got = frozenset(("obj", x) for x in labels) | many
+            return got | {_DIRTY, _MULTI} if several else got
+        if _SELF_LOOKUP.match(name) and values and all(v == {_USER} for v in values):
+            return frozenset({_USER})
+        return many | flowing
 
     def listed(self, e: dict, type_q: str | None, targets: list) -> frozenset:
         """("many", class) when the store call returns several objects."""
@@ -966,7 +1076,7 @@ class _Walk:
             "read" if _READ.match(name) else ""
         if kind and (targets or re.search(r"(Service|Client|Manager|Facade|Gateway)$", _simple(type_q))):
             self.sink(labels, kind, f"{_simple(type_q)}.{name}() ({self.where(e)}), which could not be "
-                                    "followed", None)
+                                    "followed", None, values=values)
 
     def follow(self, e, targets: list, values: list) -> frozenset:
         name = e.get("name") or ""
@@ -979,8 +1089,8 @@ class _Walk:
                 "read" if _READ.match(name) else ""
             if labels and kind:
                 self.sink(labels, kind, f"{name}() ({self.where(e)}), more than {_MAX_DEPTH} calls deep "
-                                        "and not followed", None)
-            return frozenset().union(_NONE, *values)
+                                        "and not followed", None, values=values)
+            return _not_user(frozenset().union(_NONE, *values))
         results = [self.one(t, m, values) for t, m in targets]
         out = self.out
         kinds_of = [_ids(v) for v in values]
@@ -1011,7 +1121,7 @@ class _Walk:
             out.sinks += [_Sink(frozenset(mapped(s.labels)), s.kind, s.text, s.entity,
                                 frozenset(mapped(s.checked)) | here, s.store,
                                 "safe" if mapped(s.labels) <= here          # checked before the call
-                                else "" if s.state == "bad" and s.labels & given else s.state)
+                                else "" if s.state == "bad" and s.labels & given else s.state, s.loose)
                           for s in r.sinks if mapped(s.labels)]
             out.used |= r.used
             out.notes.update(r.notes)
@@ -1040,6 +1150,9 @@ class _Walk:
                 if tag[0] == "in" or (tag == _USER and r.other_return):
                     if tag[0] == "in":
                         returned.add(tag)
+                    continue
+                if tag[0] in ("multi", "dirty", "sub"):
+                    returned.add(tag)
                     continue
                 if tag[0] in ("id", "obj"):
                     returned |= {(tag[0], x) for x in back(tag[1])}
@@ -1072,12 +1185,24 @@ class _Walk:
         if labels and _CHECK_NAME.match(name) and not everywhere and not checks(returned):
             out.notes[f"{name}() is called with the id ({self.where(e)}); it was not recognised as an "
                       "ownership check"] = None
-        return frozenset(returned)
+        got = frozenset(returned)
+        # a helper is the user only with one return that is, and no read of the request
+        if not all(r.returns == {_USER} and self.one_source(m) for r, (_, m) in zip(results, targets)):
+            got = _not_user(got)
+        if any(sum(n["k"] == "return" and not refusal(n.get("e")) for n in object_proofs._returns(m.body)) > 1
+               for _, m in targets):
+            got = _several(got)         # it may hand back one object or another
+        return got
+
+    def one_source(self, m) -> bool:
+        return sum(n["k"] == "return" for n in object_proofs._returns(m.body)) == 1 \
+            and not any(n.get("k") == "call" and n.get("name") in _REQUEST_READS for n in sites.walk(m.body))
 
     def one(self, t, m, values: list) -> _Out:
         """The summary of one method for arguments of these kinds; labels are ("p", i)."""
-        sig = tuple(frozenset(x if x[0] in ("many", "in", "set") else x[0] for x in v
-                              if x[0] in ("id", "obj", "user", "req", "in", "many", "set", "dirty"))
+        sig = tuple(frozenset(x if x[0] in ("many", "in", "set", "sub") else x[0] for x in v
+                              if x[0] in ("id", "obj", "user", "req", "in", "many", "set", "dirty", "multi",
+                                          "sub"))
                     for v in values)
         keys = tuple(sorted((i, str(self.fields.get(x[1]) and self.fields[x[1]].qualified))
                             for i, v in enumerate(values) for x in v if x[0] == "req"))
@@ -1092,7 +1217,7 @@ class _Walk:
             for x in value:
                 if x[0] in ("id", "obj", "req"):
                     tags.add((x[0], ("p", i)))
-                elif x[0] in ("user", "in", "many", "set", "dirty"):
+                elif x[0] in ("user", "in", "many", "set", "dirty", "multi", "sub"):
                     tags.add(x)
                 if x[0] == "req" and self.fields.get(x[1]) is not None:
                     fields[("p", i)] = self.fields[x[1]]
@@ -1171,7 +1296,7 @@ def _apply_spel(p: _Project, out: _Out, t, controller, m, params: dict) -> None:
         if name == "PostAuthorize" and any(root == "returnObject" for root, _ in found):
             named |= _ids(out.returns)
         out.sinks = [s for s in out.sinks
-                     if not (s.labels <= named and (name == "PreAuthorize" or s.kind == "read"))]
+                     if s.loose or not (s.labels <= named and (name == "PreAuthorize" or s.kind == "read"))]
 
 
 # -- handlers ---------------------------------------------------------------
@@ -1245,7 +1370,7 @@ def _inputs(p: _Project, route, t, m, f, env: dict, fields: dict, out: _Out) -> 
                 bound.append((param, declared, how))
             elif simple_value and _idish(param.name):
                 env[param.name] = frozenset({("id", param.name)})
-            elif kind == "Map" and binding == "RequestBody":
+            elif kind in _MAP_BODIES and binding == "RequestBody":
                 env[param.name] = frozenset({("req", param.name)})
     return bound
 
@@ -1387,7 +1512,7 @@ def _idor(p: _Project, handlers: list) -> list:
             continue
         r = h.out
         open_ = [s for s in r.sinks
-                 if (s.state != "safe" if s.kind == "read" else not s.labels <= s.checked)]
+                 if s.loose or (s.state != "safe" if s.kind == "read" else not s.labels <= s.checked)]
         if not open_:
             continue
         rank = {"delete": 2, "write": 1, "read": 0}
@@ -1856,9 +1981,49 @@ def _clean(p: _Project, body, m, t) -> set:
             return [e] if e and on(e, name) else []
         return [x["e"] for x in inner if x.get("k") == "expr" and x.get("e") and on(x["e"], var)]
 
+    def bare(e) -> str | None:
+        while isinstance(e, dict) and e.get("k") == "cast":
+            e = e.get("e")
+        return e.get("id") if isinstance(e, dict) and e.get("k") == "name" else None
+
+    def written(nodes, var: str) -> bool:
+        """`var` is used for anything but reading it or setting a constant on it."""
+        stack = [nodes]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, list):
+                stack.extend(n)
+            elif isinstance(n, dict):
+                if n.get("k") == "name" and n.get("id") == var:
+                    return True
+                if n.get("k") == "call" and on(n, var):
+                    args, verb = n.get("args") or [], n.get("name") or ""
+                    if verb.startswith(("get", "is")) and not args or \
+                            verb.startswith("set") and all(constant(a) for a in args):
+                        stack.extend(args)
+                        continue
+                    return True
+                stack.extend(v for v in n.values() if isinstance(v, (dict, list)))
+        return False
+
+    def inside(s) -> tuple:
+        """(variable, statements) that a blanking statement runs."""
+        if s.get("k") == "foreach":
+            return s.get("name"), s.get("body") or []
+        e = s.get("e") or {}
+        if e.get("name") == "forEach":
+            lam = e["args"][0]
+            body = lam.get("body")
+            return lam["params"][0], [{"k": "expr", "e": body}] if isinstance(body, dict) else body or []
+        return name, [s]
+
     top = [c for s in stmts for c in blanking(s)]
     fresh, escaped = False, False
     every = list(sites.walk(stmts[:-1]))
+    # a second name for the object: what is done through it is not followed
+    if any(n.get("k") == "local" and bare(n.get("init")) == name or
+           n.get("k") == "assign" and bare(n.get("value")) == name for n in every):
+        return set()
     for n in every:
         if n.get("k") == "local" and n.get("name") == name:
             init = n.get("init") or {}
@@ -1875,7 +2040,9 @@ def _clean(p: _Project, body, m, t) -> set:
         if any(not constant((n.get("args") or [{}])[0]) for n in setters):
             continue
         blanked = [i for i, s in enumerate(stmts) for c in blanking(s) if c.get("name") == setter]
-        if blanked and not any(i > blanked[-1] for i in reassigned):
+        if blanked and not any(i > blanked[-1] for i in reassigned) \
+                and not any(written(inside(s)[1], inside(s)[0]) if blanking(s) else written(s, name)
+                            for s in stmts[blanked[-1]:-1]):
             out.add(field_name)
         elif fresh and not escaped and not reassigned and p.fields(t)[field_name][0].init is None \
                 and all(n.get("name", "").startswith(("set", "get", "is")) for n in every if on(n, name)):
@@ -1945,8 +2112,9 @@ def _exposure(p: _Project, routes: list, handlers: list) -> list:
             if not fields:       # blanked or not: what the object holds is still serialised with it
                 for name, (fld, holder) in p.fields(t).items():
                     inner = p.index.resolve_type(_inner(fld.type), p.index.file_of(holder))
-                    if inner is not None and inner is not t and p.kind_of_type(inner) and p.exposed(inner) \
-                            and not p.hidden(t, name, fld, "out"):
+                    # blanked: only this object's own fields; a nested one, of the same class too, keeps its own
+                    if inner is not None and (clean or inner is not t and p.kind_of_type(inner)) \
+                            and p.exposed(inner) and not p.hidden(t, name, fld, "out"):
                         out.append(_exposure_finding(route, inner, p.exposed(inner), False,
                                                      f"returns {t.name}.{name}, a"))
                         break
