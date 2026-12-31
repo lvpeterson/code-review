@@ -267,6 +267,36 @@ def _exempt(code: Code, where: Where, way, fn, leaf, value: bool, keys: set) -> 
     return _traced(code, where, fn, leaf, keys)
 
 
+def _is_statement(fn, call) -> bool:
+    """Is the call a statement of its own, so that what it answers is thrown away?"""
+    for s in _walk(fn.body):
+        if s.get("k") == "expr":
+            e = s.get("e")
+            while (e or {}).get("k") == "await":
+                e = e.get("e")
+            if e is call:
+                return True
+    return False
+
+
+def _shown(e) -> str:
+    """A condition about as it is written."""
+    if not isinstance(e, dict):
+        return "?"
+    k = e.get("k")
+    if k == "bin":
+        return f"{_shown(e.get('l'))} {e.get('op')} {_shown(e.get('r'))}"
+    if k == "unary":
+        return f"{e.get('op')}{_shown(e.get('e'))}"
+    if k == "call":
+        return f"{render(e.get('callee') or {})}({', '.join(_shown(a) for a in e.get('args') or [])})"
+    if k == "num":
+        return str(e.get("v"))
+    if k == "member" and e.get("prop") is not None:
+        return f"{_shown(e.get('obj'))}.{e['prop']}"
+    return render(e)
+
+
 def _around(body, node, path=()) -> Optional[tuple]:
     """(`if` statement, its branch) of every `if` that the statement holding `node` is written in."""
     for s in body or []:

@@ -1117,6 +1117,7 @@ class Entry:
         self.unread = None  # a middleware on the route whose code could not be read
         model = code.model
         self.guard_texts = [*(route.auth_decorators or [])]
+        self.guard_shown = {}  # label -> the label with what it is given: `requireRole('seller')`
         fid = route.meta.get("handler_fid")
         self.handler = code.function(fid) if fid else None
         roots = [self.handler] if self.handler else []
@@ -1131,6 +1132,7 @@ class Entry:
                         found = resolve_handler(model, rel, item, fn)
                         if not found or found.fn.id != fid:
                             self.guard_texts.append(render(item.get("callee") or item))
+                            self._show(item.get("callee") or item, item.get("args"))
                             self.guard_texts += [x.get("v", "") for x in item.get("args") or [] if x.get("k") == "str"]
                         if found and found.fn.id != fid:
                             extra.append(found.fn)
@@ -1147,6 +1149,7 @@ class Entry:
                 label = render(d.get("callee") or {})
                 if label != "UseGuards":
                     self.guard_texts.append(label)
+                    self._show(d.get("callee") or {}, d.get("args"))
                 for a in d.get("args") or []:
                     if label not in ("UseGuards", "Roles", "Auth", "Permissions", "CheckPolicies"):
                         continue
@@ -1163,6 +1166,21 @@ class Entry:
 
     def role_guard(self) -> Optional[str]:
         return next((t for t in self.guard_texts if _GUARD_WORDS.search(t or "")), None)
+
+    def _show(self, callee, args):
+        given = [repr(a.get("v")) if a.get("k") == "str" else render(a) for a in args or []
+                 if a.get("k") in ("str", "name", "member")]
+        if given:
+            self.guard_shown[render(callee)] = f"{render(callee)}({', '.join(given)})"
+
+    def role_guards(self) -> str:
+        """Every role check by name in front of the route, each with what it is given."""
+        found: dict = {}  # the login engine names `requireRole(...)`, the route `requireRole`: one check
+        for t in self.guard_texts:
+            if _GUARD_WORDS.search(t or ""):
+                name = t.split("(")[0]
+                found[name] = self.guard_shown.get(name) or t
+        return " and ".join(f"`{shown}`" for shown in found.values())
 
 
 def _root_of(e) -> Optional[str]:

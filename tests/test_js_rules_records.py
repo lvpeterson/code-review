@@ -1442,3 +1442,54 @@ def test_a_field_is_set_by_the_code_only_when_it_always_is(tmp_path, js_mode, bo
 def test_a_write_that_is_not_read_is_review(tmp_path, js_mode, body, expected):
     head = _MASS + "const { defaultsFor } = require('some-defaults');\n"
     _expect(_express(tmp_path, head + _route(body, "put", path="/me")), "JS-AUTHZ-005", expected, js_mode)
+
+
+# -- the one note for routes behind a role check ----------------------------------
+
+_ADMIN = "function admin(req, res, next) { if (req.user.role !== 'admin') return res.sendStatus(403); next(); }\n"
+
+
+def test_the_role_note_names_every_route_and_its_check(tmp_path, js_mode):
+    head = "const { requireRole } = require('some-guards');\n" + _ADMIN
+    routes = "".join(_route(_DEL, guard="login, admin, ", path=f"/a{n}/:id") for n in range(7))
+    routes += _route(_DEL, guard="login, requireRole('customer', 'seller'), ", path="/shop/:id")
+    found = [f for f in _express(tmp_path, head + routes) if f.check_id == "JS-AUTHZ-004"]
+    assert len(found) == 1 and found[0].severity == "low", [f.description for f in found]
+    text = found[0].description
+    assert all(f"/a{n}/:id" in text for n in range(7)) and "/shop/:id" in text and " more" not in text, text
+    assert "requireRole('customer', 'seller')" in text and "behind `admin`" in text, text
+
+
+def test_a_long_role_note_is_one_for_each_file(tmp_path, js_mode):
+    more = ("const router = require('express').Router();\nconst { Order, login, admin } = require('./models');\n"
+            + "".join(f"router.delete('/more{n}/:id', login, checkRole('admin'), async (req, res) => {{\n"
+                      "  await Order.findByIdAndDelete(req.params.id);\n});\n" for n in range(7))
+            + "module.exports = router;\n")
+    code = ("const r = require('./more');\napp.use(r);\n" + _ADMIN
+            + "".join(_route(_DEL, guard="login, admin, ", path=f"/a{n}/:id") for n in range(7)))
+    found = [f for f in _express(tmp_path, code, {"more.js": more}) if f.check_id == "JS-AUTHZ-004"]
+    assert len(found) == 2 and {f.file for f in found} == {"server.js", "more.js"}, [f.description for f in found]
+
+
+@pytest.mark.parametrize("check,role", [
+    ("if (req.user.role !== 'admin') return res.sendStatus(403);\n", True),
+    ("if (!isAdmin(req.user)) return res.sendStatus(403);\n", True),
+    ("requireAdmin(req.user);\n", True),
+    ("if (req.user.role === 'admin') console.log('by staff');\n", False),
+    ("if (req.query.strict) {\n  if (req.user.role !== 'admin') return res.sendStatus(403);\n}\n", False),
+    ("const staff = isAdmin(req.user);\n", False),
+])
+def test_a_role_check_is_one_that_refuses(tmp_path, js_mode, check, role):
+    head = "const { isAdmin, requireAdmin } = require('some-guards');\n"
+    found = _expect(_express(tmp_path, head + _route(check + _DEL)), "JS-AUTHZ-004", "review", js_mode)
+    assert (found.severity == "low") == role and ("role check" in found.description) == role, found.description
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("const u = await User.findById(req.user.id);\nif (req.user.role !== 'admin') return res.sendStatus(403);\n"
+     "u.role = req.body.role;\nawait u.save();", None),
+    ("const u = await User.findById(req.user.id);\nif (u.role !== req.body.role) {\n  u.role = req.body.role;\n"
+     "  await u.save();\n}", "review"),
+])
+def test_a_test_against_the_clients_value_is_no_role_check(tmp_path, js_mode, body, expected):
+    _expect(_express(tmp_path, _route(body, "put", path="/me")), "JS-AUTHZ-005", expected, js_mode)

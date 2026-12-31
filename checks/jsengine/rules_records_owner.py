@@ -12,7 +12,8 @@ from checks.jsengine.findings import js_finding
 from checks.jsengine.ir import _walk, iter_calls
 from checks.jsengine.taint_tables_records import OWNERSHIP_RULE, READS
 from checks.jsengine.rules_records_checks import (_passes, _ensures, _exempt, _waited, _user_side, _same_record,
-                                                  _traced, _anchors, _on_every_path, _SENDS)
+                                                  _traced, _anchors, _on_every_path,
+                                                  _is_statement, _shown, _SENDS)
 from checks.jsengine.rules_records_common import (_GUARD_WORDS, _PERMISSION_CALL, _ID_KEY, _LISTED, _ROLE_FIELD,
                                                   _method, _links, _OWNER_FIELD, Code, Where, Access, _chain_of,
                                                   _access, _is_record, Schemas, _state, _name, Entry, _root_of)
@@ -308,11 +309,21 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way, anchors: 
                 cond = s.get("e")
             elif k == "cond":
                 cond = s.get("test")
-            if k == "if" and cond and (_leaves(s.get("then")) or _leaves(s.get("else"))):
+            # a role check counts only when it decides whether the write is reached, on every path
+            def refusing():
+                return (_decides(way, fn, s, True) or _decides(way, fn, s, False)) \
+                    and _on_every_path(code, where, way, fn, s, keys, target)
+            if k == "if" and cond:
                 # `if (!req.user.isAdmin) return ..`: a role check, with no comparison in it
                 if any(d.get("k") == "member" and _ROLE_FIELD.search(d.get("prop") or "")
-                       and where.is_user(fn, d.get("obj")) for d in _walk(cond)):
-                    role = role or f"a check of the user at line {s.get('line')}"
+                       and where.is_user(fn, d.get("obj")) for d in _walk(cond)) and refusing():
+                    role = role or f"`{_shown(cond)}`"
+                # `if (!isAdmin(req.user)) return ..`
+                for c in _walk(cond):
+                    if c.get("k") == "call" and c.get("args") and not code.called(fn, c) \
+                            and _GUARD_WORDS.search(_method(c)) and not _PERMISSION_CALL.search(_method(c)) \
+                            and refusing():
+                        role = role or f"`{_shown(c)}`"
             found, ties = [], {}  # the comparisons that may tie; node -> what it is when the two are the same
             for left, right, matches, node in _comparisons(cond) if cond else ():
                 pairs = [(fn, left, fn, right, matches)]
@@ -329,7 +340,8 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way, anchors: 
                     kind = (other or {}).get("k")
                     side = _user_side(code, me, mine)
                     if side == "role":
-                        role = role or f"a check of the user at line {s.get('line')}"
+                        if refusing():
+                            role = role or f"`{_shown(cond)}`"
                     elif kind in ("name", "member", "call", "unary"):
                         verdict = _same_record(code, where, of, other, keys, side, anchors)
                         if verdict == "tie":
@@ -355,8 +367,10 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way, anchors: 
             called = code.called(fn, c)
             if not called and args and (_PERMISSION_CALL.search(name) or _PERMISSION_CALL.search(label.split(".")[0])):
                 unread = unread or label
-            elif not called and args and _GUARD_WORDS.search(name):
-                role = role or label
+            elif not called and args and _GUARD_WORDS.search(name) and _is_statement(fn, c) \
+                    and way.before(fn, c.get("line", 0)) \
+                    and _on_every_path(code, where, way, fn, c, keys, target):
+                role = role or f"`{_shown(c)}`"
             if not called and (c.get("callee") or {}).get("k") == "name" and name != "next" \
                     and any(where.request_path(fn, a) == () for a in args):
                 hidden = hidden or label
@@ -414,6 +428,7 @@ class Item(NamedTuple):
     line: int
     route: object
     group: Optional[tuple]  # findings with one group are reported together
+    check: str = ""  # the role check in front of the route
 
 
 def _handed_in(code: Code, fn, value) -> bool:
@@ -538,10 +553,8 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping, via=No
         route = entry.route
         state = _state(route)
         notes, group = [], None
-        role = entry.role_guard() or ties.role
+        role = entry.role_guards() or ties.role
         if role:
-            notes.append(f"An admin or role check appears on the route ({role}); if it lets through only people "
-                         "who may use every record, this is as intended")
             group = ("role",)
         if ties.unclear and not role:
             notes.append(f"A comparison with the user at line {ties.unclear} may be meant as the check, but it was "
@@ -583,10 +596,11 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping, via=No
                 and not ties.hidden)
         severity = "low" if op == "read" else "high" if bare else "medium"
         file, line = via or (flow.file, flow.line)
-        out.append(Item(severity, op, label, ". ".join(notes), reads[0][1], file, line, route, group))
+        out.append(Item(severity, op, label, ". ".join(notes), reads[0][1], file, line, route, group, role or ""))
     return out
 
 
+_ONE_NOTE = 12  # routes that one note for the whole app names and stays readable
 _VERB = {"read": ("loaded", "read"), "write": ("changed", "change"), "delete": ("deleted", "delete")}
 _RANK = {"delete": 2, "write": 1, "read": 0}
 _HIGH = {"high": 2, "medium": 1, "low": 0}
@@ -605,6 +619,11 @@ def _ownership_findings(model, items: list) -> list:
     groups: dict = {}
     for i in sorted(best.values(), key=lambda x: (x.file, x.line, _name(x.route))):
         groups.setdefault(i.group or ("one", _route_key(i.route)), []).append(i)
+    behind = groups.get(("role",), [])
+    if len(behind) > _ONE_NOTE:  # too long to read: one note for each file of routes
+        del groups[("role",)]
+        for i in behind:
+            groups.setdefault(("role", i.route.file), []).append(i)
     out = []
     for key, found in groups.items():
         i = max(found, key=lambda x: (_HIGH[x.severity], _RANK[x.op]))
@@ -613,7 +632,15 @@ def _ownership_findings(model, items: list) -> list:
                 "with them that stops the request, was found that ties the record to them, in the handler, the "
                 f"middleware in front of it or what they call. Check that one user cannot {verb} another's record "
                 "by changing the id.")
-        if len(found) > 1:
+        if key[0] == "role":
+            checks: dict = {}
+            for x in found:
+                checks.setdefault(x.check, []).append(f"{_name(x.route)} ({x.file}:{x.line})")
+            listed = "; ".join(f"behind {check or 'no check in particular'}: {', '.join(dict.fromkeys(names))}"
+                               for check, names in checks.items())
+            many = f"The same on {len(found)} routes" if len(found) > 1 else "The route is"
+            text += (f" {many} behind an admin or role check, each with its own: {listed}. If a check lets through only people who may use every record, this is as intended.")
+        elif len(found) > 1:
             names = list(dict.fromkeys(f"{_name(x.route)} ({x.file}:{x.line})" for x in found))
             more = f" and {len(names) - _LISTED} more" if len(names) > _LISTED else ""
             text += f" The same on {len(found)} routes: {', '.join(names[:_LISTED])}{more}."

@@ -16,6 +16,7 @@ from checks.jsengine.rules_records_common import (_PRIVILEGE, _ROLE_FIELD, _meth
                                                   _value_of, _props, _prop, _is_record, _strings_of, _state, _name,
                                                   Entry, _key_of)
 from checks.jsengine.rules_records_owner import _route_key, _names_of
+from checks.jsengine.rules_records_checks import _is_statement
 from checks.jsengine.rules_records_exposure import _place, _statements, _under_condition
 
 
@@ -653,22 +654,52 @@ def _unread_write(code, where: Where, fn, call, data) -> Optional[str]:
     return None
 
 
-def _is_statement(fn, call) -> bool:
-    """Is the call a statement of its own, so that what it answers is thrown away?"""
-    for _, s in _statements(fn.body):
-        e = s.get("e") if s.get("k") == "expr" else s
-        while (e or {}).get("k") == "await":
-            e = e.get("e")
-        if e is call:
+def _refuses(body) -> bool:
+    """Does the block turn the request away: a throw, `next(err)`, a 4xx or a redirect?"""
+    for s in _walk(body or []):
+        if s.get("k") == "throw":
+            return True
+        if s.get("k") == "call":
+            name, args = _method(s), s.get("args") or []
+            if name in ("abort", "forbidden", "unauthorized", "notFound", "redirect", "throw") \
+                    or name == "next" and args or name in ("sendStatus", "status", "code") and args \
+                    and args[0].get("k") == "num" and 400 <= float(args[0]["v"]) < 500:
+                return True
+    return False
+
+
+def _names_a_role(where: Where, fn, cond) -> bool:
+    """Does the test hold a role written in the code: a string, a constant, or a flag of the user by itself?"""
+    for d in _walk(cond):
+        k = d.get("k")
+        if k == "str" or k in ("name", "member") and re.match(r"^[A-Z][A-Z_0-9]+$|^Roles?\.\w+$", render(d)):
+            return True
+    flags = [cond]
+    while flags:
+        e = flags.pop() or {}
+        if e.get("k") == "unary" and e.get("op") == "!":
+            flags.append(e.get("e"))
+        elif e.get("k") == "bin" and e.get("op") in ("&&", "||"):
+            flags += [e.get("l"), e.get("r")]
+        elif e.get("k") == "member" and re.search(r"(?i)admin|superuser|staff", e.get("prop") or "") \
+                and where.is_user(fn, e.get("obj")):
             return True
     return False
 
 
 def _role_checked(where: Where) -> bool:
-    """Does anything on the way test a role or a flag of the user?"""
-    return any(d.get("k") == "member" and _ROLE_FIELD.search(d.get("prop") or "") and where.is_user(fn, d.get("obj"))
-               for fn in where.fns for s in _walk(fn.body) if s.get("k") in ("if", "cond")
-               for d in _walk(s.get("cond") or s.get("test")))
+    """Does anything on the way test a role or a flag of the user, and refuse on it or name the role? A test
+    of the user's own record against what the client sends is neither."""
+    for fn in where.fns:
+        for s in _walk(fn.body):
+            if s.get("k") not in ("if", "cond"):
+                continue
+            cond = s.get("cond") or s.get("test")
+            if any(d.get("k") == "member" and _ROLE_FIELD.search(d.get("prop") or "")
+                   and where.is_user(fn, d.get("obj")) for d in _walk(cond)) \
+                    and (_refuses(s.get("then")) or _refuses(s.get("else")) or _names_a_role(where, fn, cond)):
+                return True
+    return False
 
 
 def _body_of(where: Where, fn, e) -> Optional[str]:
