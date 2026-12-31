@@ -343,6 +343,26 @@ more time, at least 5 seconds, over all such methods): sinks that walk reaches
 are REVIEW, sinks behind calls not yet analysed are not reported, and the note
 counts the unfinished methods.
 
+## Configuration rules
+
+`checks/javaengine/rules_config.py`, for every Java project. Settings are read
+per module as production would see them; dev, test and local profiles, and code
+under a `@Profile` that production does not match, are left out.
+
+| Rule | Reports | REVIEW when | Can be missed |
+|---|---|---|---|
+| `JAVA-CFG-001` CORS | any origin (or `null`) with credentials, or a reflected `Origin` header with credentials; `@CrossOrigin`, registry and `CorsConfiguration` code, response headers, actuator, gateway, Quarkus and XML settings | any origin without credentials, `"*"` origins with credentials (Spring 5.3+ rejects it), origins or credentials that cannot be read, a weak origin check, a condition | `web.xml` CORS filters, origins from `@ConfigurationProperties` without credentials in the same place, settings split across methods |
+| `JAVA-CFG-002` headers | all headers or frame options turned off (Java and XML) | no HTML found, a condition, HTML pages with no Content-Security-Policy (once per module) | headers removed by a filter; a missing CSP without Spring Security |
+| `JAVA-CFG-003` actuator | sensitive endpoints exposed and reachable without login, health details shown to all | login cannot be told, placeholder values, own management port, no actuator dependency found, `show-values=always` behind a login | `EndpointRequest` matchers give REVIEW; settings made in code; Quarkus management endpoints |
+| `JAVA-CFG-004` dev features | H2 console, `debug`/`trace`, an H2 server open to others | devtools as a runtime dependency, remote devtools or Quarkus remote development, H2 not found in the build | other dev tools |
+| `JAVA-CSRF-001` | CSRF off (or `/**` exempted) on a chain with form, OAuth2, SAML or remember-me login | the login cannot be told, HTTP Basic, client certificates, a filter that reads cookies, a condition, a session login with no CSRF defence at all. A STATELESS or bearer-token chain is not reported | custom `requireCsrfProtectionMatcher`, narrower exemptions, a token filter that reads a cookie through another class |
+| `JAVA-INV-001` | API description, GraphiQL or introspection on in production (certain only when a setting turns it on and no login guards it) | on by default, or login unknown | UIs added by hand, Quarkus `/q/openapi` |
+| `JAVA-INV-002` | the same route mapped under an older version; debug and test controllers (always REVIEW) | always | versions in headers or parameters |
+| `JAVA-CRY-002` | HSTS turned off, requests forced to HTTP | no login found, a condition; form or Basic login with no TLS setting or redirect (once per application) | TLS set up in `web.xml`, the container or a proxy (the reason it is REVIEW) |
+
+`AUTH-003..005` and `CONFIG-002` are dropped only where one of these findings
+sits on the same line.
+
 ## What's not covered at all
 
 Real gaps, not built this session, worth knowing about explicitly rather
