@@ -1101,3 +1101,100 @@ def test_another_pipe_is_not_the_validation_pipe(tmp_path, js_mode, decorator, m
     extra = {"main.ts": "import { ZodValidationPipe } from 'nestjs-zod';\n" + main}
     found = _expect(_nest(tmp_path, controller, service, extra), "JS-AUTHZ-005", "review", js_mode)
     assert "whitelist" not in found.description, found.description
+
+
+# -- certain only when nothing on the way can take the field out -----------------
+
+_FIELDS = {"fields.js": "exports.PUBLIC = ['name'];\nexports.SAFE = '-password';\n"}
+
+
+@pytest.mark.parametrize("body,expected", [
+    (_ID + "const { password, ...rest } = u._doc;\nres.json(rest);", None),
+    (_ID + "res.json({ ...u._doc, password: undefined });", None),
+    (_ID + "delete u._doc.password;\nres.json(u);", None),
+    (_ID + "delete u.dataValues.password;\nres.json(u);", None),
+    (_ID + "res.json(u.dataValues);", "certain"),
+    ("let u = await User.findById(req.user.id);\nu = u.toObject();\ndelete u.password;\nres.json(u);", None),
+    ("let u = await User.findById(req.user.id);\nu = u.toObject();\nres.json(u);", "certain"),
+    ("let u = await User.findById(req.user.id);\nif (req.query.plain) u = u.toObject();\ndelete u.password;\n"
+     "res.json(u);", "review"),
+    ("let u = await User.findById(req.user.id);\ndelete u.password;\nu = u.toObject();\nres.json(u);", "certain"),
+    (_ID + "u.set('password', undefined);\nres.json(u);", None),
+    (_ID + "u.set('password', await hash('x'));\nres.json(u);", "certain"),
+    ("const { PUBLIC } = require('./fields');\nres.json(await User.find().select(PUBLIC));", None),
+    ("const { PUBLIC } = require('./fields');\nres.json(await User.find({}, PUBLIC));", None),
+    ("const { PUBLIC } = require('./fields');\nres.json(await User.find().select(PUBLIC.join(' ')));", None),
+    ("const { SAFE } = require('./fields');\nres.json(await User.find().select(SAFE));", None),
+    ("const { NONE } = require('./other');\nres.json(await User.find().select(NONE));", "review"),
+    ("const { NONE } = require('./other');\nres.json(await User.find({}, NONE));", "review"),
+    ("res.json(await User.find().select(columnsFor(req)));", "review"),
+    ("res.json(await User.find().select('password name'));", "certain"),
+])
+def test_exposure_is_certain_only_when_all_was_read(tmp_path, js_mode, body, expected):
+    head = "const { hash } = require('bcrypt');\nconst { columnsFor } = require('columns');\n"
+    _expect(_express(tmp_path, head + _route(body, "get", path="/me"), _FIELDS), "JS-AUTHZ-006", expected, js_mode)
+
+
+@pytest.mark.parametrize("select,expected", [
+    ("require('./fields').PUBLIC", None),
+    ("makeSelect()", "review"),
+])
+def test_a_prisma_select_held_elsewhere(tmp_path, js_mode, select, expected):
+    head = ("const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n"
+            "const { makeSelect } = require('selects');\n")
+    extra = {"prisma/schema.prisma": "model User {\n  id Int @id\n  name String\n  password String\n}\n",
+             "fields.js": "exports.PUBLIC = { id: true, name: true };\n"}
+    body = f"res.json(await prisma.user.findMany({{ select: {select} }}));"
+    _expect(_express(tmp_path, head + _route(body, "get"), extra), "JS-AUTHZ-006", expected, js_mode)
+
+
+def test_a_response_that_is_rewritten_for_the_whole_app(tmp_path, js_mode):
+    code = ("app.use((req, res, next) => { const send = res.json.bind(res); res.json = (b) => send(clean(b)); "
+            "next(); });\n" + _route("res.json(await User.findById(req.user.id));", "get", path="/me"))
+    _expect(_express(tmp_path, code), "JS-AUTHZ-006", "review", js_mode)
+
+
+_PEOPLE = ("import { Controller, Get, Param, UseInterceptors, HttpCode } from '@nestjs/common';\n"
+           "import { InjectModel } from '@nestjs/mongoose';\nimport { Model } from 'mongoose';\n"
+           "import { Serialize } from './serialize';\nimport { Log } from './log';\n")
+
+
+@pytest.mark.parametrize("decorator,main,expected", [
+    ("", "", "certain"),
+    ("  @HttpCode(200)\n", "", "certain"),
+    ("  @UseInterceptors(new SerializeInterceptor(UserDto))\n", "", "review"),
+    ("  @Serialize(UserDto)\n", "", "review"),
+    ("", "async function main() { app.useGlobalInterceptors(new StripInterceptor()); }\n", "review"),
+    ("", "@Module({ providers: [{ provide: APP_INTERCEPTOR, useClass: StripInterceptor }] })\n"
+         "export class App {}\n", "review"),
+])
+def test_a_nest_interceptor_may_serialise(tmp_path, js_mode, decorator, main, expected):
+    files = {
+        "users.controller.ts": _PEOPLE + "@Controller('users')\nexport class UsersController {\n"
+        "  constructor(@InjectModel('User') private users: Model<any>) {}\n" + decorator
+        + "  @Get(':id')\n  one(@Param('id') id: string) { return this.users.findById(id); }\n}\n",
+        "user.schema.ts": "import mongoose from 'mongoose';\n"
+        "mongoose.model('User', new mongoose.Schema({ name: String, password: String }));\n",
+        "serialize.ts": "import { UseInterceptors } from '@nestjs/common';\n"
+        "export function Serialize(dto) { return UseInterceptors(new SerializeInterceptor(dto)); }\n",
+        "main.ts": main,
+        "package.json": '{"dependencies": {"@nestjs/core": "10.0.0", "@nestjs/common": "10.0.0"}}',
+    }
+    _expect(_scan(tmp_path, files, routes_nestjs.discover), "JS-AUTHZ-006", expected, js_mode)
+
+
+@pytest.mark.parametrize("response,expected", [
+    ("", "certain"),
+    ("{ 200: { type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' } } } }", None),
+    ("{ 200: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' } } } } }", None),
+    ("{ 200: { type: 'object', properties: { password: { type: 'string' } } } }", "certain"),
+    ("{ 200: { $ref: 'user#' } }", "review"),
+    ("{ 200: Type.Object({ name: Type.String() }) }", "review"),
+])
+def test_a_fastify_response_schema(tmp_path, js_mode, response, expected):
+    schema = f"{{ schema: {{ response: {response} }} }}, " if response else ""
+    code = ("const fastify = require('fastify')();\nconst mongoose = require('mongoose');\n"
+            "const { Type } = require('@sinclair/typebox');\n"
+            "const User = mongoose.model('User', new mongoose.Schema({ name: String, password: String }));\n"
+            f"fastify.get('/users/:id', {schema}async (request) => User.findById(request.params.id));\n")
+    _expect(_scan(tmp_path, {"server.js": code}, routes_fastify.discover), "JS-AUTHZ-006", expected, js_mode)

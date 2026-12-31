@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import NamedTuple, Optional
 
-from checks.jsengine.bindings import resolve_function
+from checks.jsengine.bindings import resolve_function, resolve_value
 from checks.jsengine.exprs import pattern_names, text as render
 from checks.jsengine.findings import js_finding
 from checks.jsengine.ir import _walk, iter_calls
@@ -23,6 +23,7 @@ _SAME_RECORD = {"lean", "exec", "populate", "sort", "limit", "skip", "where", "t
                 "filter", "then", "catch", "orFail", "session", "slice", "reload", "select"}
 _THROUGH = ("map", "flatMap", "then")
 _PLAIN = ("lean", "toObject", "toJSON", "get")
+_RAW = ("_doc", "dataValues")
 # calls that answer a new secret: what they are written to still holds one
 _SECRET_MAKERS = re.compile(r"^(hash|hashSync|sign|randomBytes|randomUUID|uuid|uuidv4|nanoid|generateToken|"
                             r"createHash|createHmac|digest|toString)$")
@@ -44,6 +45,8 @@ class Exposure:
     def __init__(self, code: Code, schemas: Schemas, where: Where):
         self.code, self.schemas, self.where = code, schemas, where
         self.env: dict = {}  # (function, name) -> the records a callback is given under that name
+        self.at = None  # (function, the blocks around, line) of what is being sent
+        self.partly = False  # a list of fields could not be read
 
     def leaked(self, fn, e, depth=0) -> list:
         """[Rec] of the whole records inside what is sent."""
@@ -66,8 +69,8 @@ class Exposure:
         if k == "member":
             key = _key_of(e)
             index = key is None and (e.get("computed") or {}).get("k") == "num" or str(key).isdigit()
-            if key == "_doc":
-                return self.leaked(fn, e.get("obj"), depth + 1)
+            if key in _RAW:  # the plain object under a document
+                return [r._replace(live=False) for r in self.leaked(fn, e.get("obj"), depth + 1)]
             if index or key == "rows" or (e.get("computed") or {}).get("k") == "num":
                 return self.leaked(fn, e.get("obj"), depth + 1)
             return []
@@ -89,6 +92,10 @@ class Exposure:
             if bound is None:
                 bound = [x for c, a in self.where.arguments(owner, index) for x in self.leaked(c, a, depth + 1)]
             return self._without(owner, e.get("id"), bound)
+        if len([1 for value, _ in got if value is not None]) > 1 and not any(keys for _, keys in got):
+            found = self._in_turn(owner, e.get("id"), len(got), depth)
+            if found:
+                return self._without(owner, e.get("id"), found[0], found[1])
         out = []
         for value, keys in got:
             if not keys:
@@ -101,6 +108,31 @@ class Exposure:
             else:
                 out += self._taken(owner, value, keys, e.get("id"), depth)
         return self._without(owner, e.get("id"), out)
+
+    def _in_turn(self, fn, name, count, depth) -> Optional[tuple]:
+        """(records, line of the last value) of `user = await ..; user = user.toObject()`: the value that was
+        given last, and every one that may have been when that cannot be told. None when they are not all
+        statements of their own."""
+        defs = [(blocks, s) for blocks, s in _statements(fn.body)
+                if s.get("k") == "var" and s.get("name") == name
+                or s.get("k") == "assign" and s.get("op") in (None, "=") and (s.get("target") or {}).get("id") == name]
+        if len(defs) != count:
+            return None
+        sent = self.at and self.at[0] is fn
+        cur, since, key = [], 0, (fn.id, name)
+        for blocks, s in defs:
+            value = s.get("init") if s["k"] == "var" else s.get("value")
+            if value is None or sent and s.get("line", 0) > self.at[2]:
+                continue
+            self.env[key] = cur
+            found = self.leaked(fn, value, depth + 1)
+            del self.env[key]
+            around = self.at[1] if sent else blocks[:1]
+            if blocks == around[:len(blocks)]:
+                cur, since = found, s.get("line", 0)
+            else:
+                cur = [r._replace(sure=False) for r in cur + found]
+        return cur, since
 
     def _position(self, fn, name) -> Optional[int]:
         """Where `name` stands in an array pattern: `const [n, users] = ..`."""
@@ -132,12 +164,12 @@ class Exposure:
             return []
         return self.leaked(fn, inner, depth + 1)
 
-    def _without(self, fn, name, found) -> list:
+    def _without(self, fn, name, found, since=0) -> list:
         """What is left of the records held by `name` after what `fn` does to them."""
         gone, deleted, unsure, doubt = set(), set(), set(), False
 
-        def takes(f, held):
-            for into, more in zip((gone, deleted, unsure), self._takes(f, held)):
+        def takes(f, held, after=0):
+            for into, more in zip((gone, deleted, unsure), self._takes(f, held, after)):
                 into.update(more)
         aliases = {name}
         for d in _walk(fn.body):
@@ -150,7 +182,7 @@ class Exposure:
                     and ((d.get("head") or [{}])[0] or {}).get("id") == name:
                 aliases.add(d["body"][0].get("name"))
         for alias in aliases - {None}:
-            takes(fn, alias)
+            takes(fn, alias, since if alias == name else 0)
         for c in iter_calls(fn):
             at = [i for i, a in enumerate(c.get("args") or []) if a.get("id") == name]
             if not at:
@@ -186,22 +218,36 @@ class Exposure:
             return _BLANK if _method(v) == "Boolean" else _SECRET
         return _SECRET if self.where.client_read(f, v) else _OTHER
 
-    def _takes(self, fn, name) -> tuple:
+    def _takes(self, fn, name, since=0) -> tuple:
         """(fields written over, fields deleted, fields given a value that could not be told) of `name`."""
         written, deleted, unsure = set(), set(), set()
         for d in _walk(fn.body):
             if d.get("k") == "unary" and d.get("op") == "delete":
+                if d.get("line", since) < since:  # taken out of what the name held before
+                    continue
                 target, value = d.get("e") or {}, None
+            elif d.get("k") == "call" and _method(d) in ("set", "setDataValue") and d.get("args"):
+                # `user.set('password', undefined)`, `user.set({ password: null })`
+                if render((d.get("callee") or {}).get("obj") or {}) != name:
+                    continue
+                first = d["args"][0]
+                pairs = [(first.get("v"), d["args"][1])] if first.get("k") == "str" and len(d["args"]) > 1 else \
+                    [(p.get("key"), p.get("value")) for p in first.get("props") or []]
+                for key, given in pairs:
+                    puts = self._puts(fn, given or {})
+                    (written if puts == _BLANK else unsure if puts == _OTHER else set()).add(key)
+                continue
             elif d.get("k") == "assign":
                 target, value = d.get("target") or {}, d.get("value") or {}
                 if render(value) == render(target):
                     continue
             else:
                 continue
-            if target.get("k") != "member" or render(target.get("obj") or {}).split(".")[0] != name:
+            path = render(target.get("obj") or {}).split(".") if target.get("k") == "member" else [None]
+            if path[0] != name:
                 continue
-            if value is None:
-                deleted.add(_key_of(target))
+            if value is None:  # a delete from the plain object under a document takes effect
+                (written if path[1:2] and path[1] in _RAW else deleted).add(_key_of(target))
                 continue
             puts = self._puts(fn, value)
             if puts == _BLANK:
@@ -370,12 +416,26 @@ class Exposure:
         name, traced = schemas.of(fn, receiver)
         model = schemas.get(name)
         line = query.get("line", 0)
-        selects = [s for c in after if _method(c) == "select" for a in c.get("args") or []
-                   for s in _strings_of(code, fn, a)]
-        chosen_objects = [a for c in after if _method(c) == "select" for a in c.get("args") or []
-                          if a.get("k") == "obj"]
+        self.partly = False
+        selects, chosen_objects = [], []
+        for c in after:
+            for a in (c.get("args") or []) if _method(c) == "select" else []:
+                g, value = _held(code, fn, a)
+                if (value or {}).get("k") == "obj":
+                    chosen_objects.append(value)
+                    continue
+                listed = self._listed(fn, a)
+                selects += listed or []
+                self.partly = self.partly or listed is None
         args = query.get("args") or []
-        options = next((a for a in args if (_value_of(code, fn, a)[1] or {}).get("k") == "obj"), None)
+        options, options_fn = None, fn
+        for a in args:
+            g, value = _held(code, fn, a)
+            if (value or {}).get("k") == "obj":
+                options, options_fn = value, g
+                break
+            if a.get("k") == "name" and self._first_party(fn, {"callee": a}):
+                self.partly = True  # options that are held elsewhere and could not be read
         if model is None:
             plain = name or render(receiver or {})
             narrowed = any(k in ("select", "omit", "attributes", "projection")
@@ -397,22 +457,27 @@ class Exposure:
             dropped = {p.get("key") for p in obj.get("props") or []} - picked
             fields = fields & picked if picked else fields - dropped
         if model.library == "mongoose" and len(args) > 1 and _method(query) in ("find", "findOne", "findById"):
-            projection = _strings_of(code, fn, args[1])
-            got = _props(code, fn, args[1])
-            if projection:
-                fields = fields - {s[1:] for s in projection} if all(s.startswith("-") for s in projection) \
-                    else fields & set(projection)
-            elif got is not None:
-                fields -= {k for k, _, _ in got}
-        fields = self._options(fn, options, fields)
+            g, value = _held(code, fn, args[1])
+            kind = (value or {}).get("k")
+            if kind == "obj":
+                on = {p.get("key") for p in value.get("props") or [] if (p.get("value") or {}).get("v") not in (0, False)}
+                fields = fields & on if on else fields - {p.get("key") for p in value.get("props") or []}
+            elif kind not in ("func", "null", None) and not (kind == "name" and value.get("id") == "undefined"):
+                projection = self._listed(fn, args[1])
+                if projection is None:
+                    self.partly = True
+                elif projection:
+                    fields = fields - {s[1:] for s in projection} if all(s.startswith("-") for s in projection) \
+                        else fields & set(projection)
+        fields = self._options(options_fn, options, fields)
         methods = {_method(c) for c in after}
         lean = "lean" in methods or any(
             k in ("raw", "lean") and (v or {}).get("v") is True for k, v, _ in _props(code, fn, options) or ())
         live = model.library in ("mongoose", "sequelize") and not lean and not methods & set(_PLAIN) \
             and render(receiver or {}).split(".")[-2:-1] != ["prisma"]
-        rec = self._record(model, fields, traced, line, lean)._replace(live=live)
+        rec = self._record(model, fields, traced and not self.partly, line, lean)._replace(live=live)
         out = [rec] if rec.fields else []
-        return out + self._related(fn, model, after, options, traced, line, live)
+        return out + self._related(options_fn, model, after, options, traced, line, live)
 
     def _other(self, fn, call, depth) -> list:
         """A call that is no query: a helper, or a way of copying what it is given."""
@@ -457,14 +522,39 @@ class Exposure:
     def _imports_database(self, rel) -> bool:
         return any(_DB_PACKAGES.match(i.spec) or i.resolved for i in self.code.model.ir[rel].imports)
 
+    def _listed(self, fn, e, depth=0) -> Optional[list]:
+        """The names a list of fields holds, imports followed; None when not all of it can be read."""
+        fn, v = _held(self.code, fn, e)
+        v = v or {}
+        if v.get("k") == "str":
+            return v.get("v", "").split()
+        if v.get("k") == "arr" and depth < 4:
+            found = [self._listed(fn, i, depth + 1) for i in v.get("items") or []]
+            return None if None in found else [s for part in found for s in part]
+        if v.get("k") == "call" and _method(v) == "join" and depth < 4:
+            return self._listed(fn, (v.get("callee") or {}).get("obj"), depth + 1)
+        return None
+
     def _options(self, fn, options, fields) -> set:
         code = self.code
         for key, value, f in (_props(code, fn, options) or ()) if options is not None else ():
+            if key not in ("select", "projection", "attributes", "columns", "omit"):
+                continue
+            f, value = _held(code, f, value)
             got = _props(code, f, value)
-            if key in ("select", "projection", "attributes", "columns") and got is None:
-                chosen = set(_strings_of(code, f, value))
-                fields = fields & chosen
-            elif key in ("select", "projection", "columns"):
+            if got is not None and any(k is None for k, _, _ in got):
+                self.partly = True
+                continue
+            if got is None:
+                if (value or {}).get("k") in ("bool", "null"):
+                    continue
+                chosen = self._listed(f, value)
+                if chosen is None:
+                    self.partly = True
+                elif key != "omit":
+                    fields = fields & set(chosen)
+                continue
+            if key in ("select", "projection", "columns"):
                 on = {k for k, v, _ in got if (v or {}).get("v") not in (False, 0)}
                 fields = fields & on if on else fields - {k for k, _, _ in got}
             elif key == "omit":
@@ -472,7 +562,9 @@ class Exposure:
             elif key == "attributes":
                 for k, v, g in got:
                     if k == "exclude":
-                        fields = fields - set(_strings_of(code, g, v))
+                        left = self._listed(g, v)
+                        self.partly = self.partly or left is None
+                        fields = fields - set(left or ())
         return fields
 
     def _related(self, fn, model, after, options, traced, line, live) -> list:
@@ -501,7 +593,7 @@ class Exposure:
         for name, fields in wanted:
             other = schemas.get(name)
             if other and fields:
-                rec = self._record(other, fields, traced, line)._replace(live=live)
+                rec = self._record(other, fields, traced and not self.partly, line)._replace(live=live)
                 if rec.fields:
                     out.append(rec)
         return out
@@ -572,6 +664,40 @@ def _all_sensitive(schemas, name, made=False) -> set:
         - {f for m, f in schemas.omitted if m == model.name.lower()}
 
 
+def _held(code: Code, fn, e) -> tuple:
+    """(function, expr) of what a name or a member stands for, imports followed."""
+    fn, e = _value_of(code, fn, e)
+    if isinstance(e, dict) and e.get("k") in ("name", "member", "call"):
+        if e.get("k") != "call" or render(e.get("callee") or {}) == "require":
+            found = resolve_value(code.model, code.rel(fn), e, fn, deep=True)
+            if found and found[0] is not e:
+                return found[2], found[0]
+    return fn, e
+
+
+def _statements(body, blocks=()):
+    """(the blocks around it, statement) of every statement, in source order."""
+    blocks = blocks + (id(body),)
+    for s in body or []:
+        if not isinstance(s, dict):
+            continue
+        yield blocks, s
+        for key in ("then", "else", "body", "catch", "finally"):
+            if isinstance(s.get(key), list):
+                yield from _statements(s[key], blocks)
+        for case in s.get("cases") or []:
+            yield from _statements(case.get("body"), blocks)
+
+
+def _place(fn, e) -> tuple:
+    """(function, the blocks around, line) of the statement that holds `e`."""
+    found = (fn, (id(fn.body),), 10 ** 9)
+    for blocks, s in _statements(fn.body):
+        if any(x is e for x in _walk(s)):
+            found = (fn, blocks, s.get("line", 0))  # the innermost comes last
+    return found
+
+
 def _sent(code: Code, entry: Entry) -> list:
     """[(function, expr, line)] of what the route answers with."""
     out = []
@@ -598,27 +724,130 @@ def _sent(code: Code, entry: Entry) -> list:
     return out
 
 
+def _nest_layers(code: Code, entry: Entry) -> list:
+    """Interceptors and decorators that were not read: any of them may serialise what is returned."""
+    out = []
+    handler = entry.handler
+    rel = code.rel(handler)
+    cls = code.program.class_of(handler.id)
+    for d in list(handler.decorators) + (code.program.classes[cls].decorators if cls else []):
+        label = render(d.get("callee") or {})
+        root = label.split(".")[0]
+        spec = next((i.spec for i in code.model.ir[rel].imports for n in i.names if n.get("local") == root), "")
+        if label == "UseInterceptors":
+            out += [render((a.get("callee") if a.get("k") in ("new", "call") else a) or {})
+                    for a in d.get("args") or []]
+        elif not spec.startswith("@nestjs/"):
+            found = resolve_function(code.model, rel, d.get("callee") or {}, handler)
+            if not found or "Interceptor" in code.source_of(found[1]):
+                out.append(label)
+    text = code.settings()
+    for given in re.findall(r"useGlobalInterceptors\(([^;]*)", text):
+        out += re.findall(r"new\s+([\w.]+)", given)
+    out += re.findall(r"APP_INTERCEPTOR[\s\S]{0,80}?use(?:Class|Value|Factory|Existing)\s*:\s*(?:\([^)]*\)\s*=>\s*)?"
+                      r"(?:new\s+)?(\w+)", text)
+    return [n for n in out if n != "ClassSerializerInterceptor"]
+
+
+_REWRITES = (r"\b(?:res|response|express\.response)\.(?:json|send)\s*=(?!=)", r"['\"]json replacer['\"]",
+             r"['\"]express-mung['\"]", r"addHook\(\s*['\"](?:preSerialization|onSend)['\"]",
+             r"\bset(?:ReplySerializer|SerializerCompiler)\b")
+
+
+def _schema_names(code: Code, fn, e, depth=0) -> Optional[set]:
+    """The properties a JSON schema lets out, however deep; None when not all of it can be read."""
+    fn, e = _held(code, fn, e)
+    if (e or {}).get("k") != "obj" or depth > 6:
+        return None
+    given = {p.get("key"): p.get("value") or {} for p in e.get("props") or []}
+    if None in given or set(given) & {"$ref", "anyOf", "oneOf", "allOf", "patternProperties"} \
+            or given.get("additionalProperties", {}).get("v", False) is not False:
+        return None
+    kind = given.get("type", {}).get("v")
+    if "items" in given:
+        return _schema_names(code, fn, given["items"], depth + 1)
+    if "properties" not in given:
+        return set() if kind in ("string", "number", "integer", "boolean", "null") else None
+    f, props = _held(code, fn, given["properties"])
+    if (props or {}).get("k") != "obj":
+        return None
+    out = set()
+    for p in props.get("props") or []:
+        inner = _schema_names(code, f, p.get("value"), depth + 1) if p.get("key") else None
+        if inner is None:
+            return None
+        out |= inner | {p["key"]}
+    return out
+
+
+def _response_schema(code: Code, route) -> tuple:
+    """(the names the response schema of the route lets out, or None; whether there is one that was not read)."""
+    for fn, call in code.calls_by_line.get((route.file, route.line), ()):
+        for a in call.get("args") or []:
+            f, options = _held(code, fn, a)
+            found = _prop(code, f, options, "schema") if (options or {}).get("k") == "obj" else None
+            if not found:
+                continue
+            f, schema = _held(code, *found)
+            if (schema or {}).get("k") != "obj":
+                return None, True
+            found = _prop(code, f, schema, "response")
+            if not found:
+                return None, False
+            f, response = _held(code, *found)
+            if (response or {}).get("k") != "obj":
+                return None, True
+            names = set()
+            for p in response.get("props") or []:
+                key = str(p.get("key"))
+                if p.get("key") is None:
+                    return None, True
+                if key.startswith("2") or key == "default":
+                    inner = _schema_names(code, f, p.get("value"))
+                    if inner is None:
+                        return None, True
+                    names |= inner
+            return names, False
+    return None, False
+
+
 def _exposure_findings(code: Code, schemas: Schemas, entries: list, wheres: dict) -> list:
     sites: dict = {}
+    rewrites = next((p for p in _REWRITES if re.search(p, code.settings())), None)
     for entry in entries:
         if entry.handler is None:
             continue
         judge = Exposure(code, schemas, wheres[id(entry)])
-        found = [(x, fn, line) for fn, e, line in _sent(code, entry) for x in judge.leaked(fn, e) if x.fields]
+        found = []
+        for fn, e, line in _sent(code, entry):
+            judge.at = _place(fn, e)
+            found += [(x, fn, line) for x in judge.leaked(fn, e) if x.fields]
+        framework = entry.route.meta.get("framework")
+        layers = _nest_layers(code, entry) if found and framework == "nestjs" else []
+        doubt = f"`{layers[0]}`" if layers else "Code that rewrites the response" if rewrites else None
+        if found and framework == "fastify":
+            names, unread = _response_schema(code, entry.route)
+            if names is not None:
+                found = [(x._replace(fields=x.fields & names), fn, line) for x, fn, line in found if x.fields & names]
+            elif unread:
+                doubt = doubt or "The response schema of the route"
         if not found:
             continue
         best, fn, line = max(found, key=lambda x: (x[0].sure, -x[2]))
         others = sorted({x.model for x, _, _ in found} - {best.model})
-        sites.setdefault((code.rel(fn), line, best.model), (best.fields, best.sure, entry.route, others))
+        sites.setdefault((code.rel(fn), line, best.model),
+                         (best.fields, best.sure and not doubt, entry.route, others, doubt))
     out = []
-    for (rel, line, name), (fields, sure, route, others) in sorted(sites.items(), key=lambda x: x[0]):
+    for (rel, line, name), (fields, sure, route, others, doubt) in sorted(sites.items(), key=lambda x: x[0]):
         many = len(fields) > 1
         text = (f"A whole {name} record is sent in the response, with the field{'s' if many else ''} "
                 f"{', '.join(sorted(fields))}. No select, exclude, toJSON transform or serializer was found that "
                 f"removes {'them' if many else 'it'}. Route: {_name(route)}.")
         if others:
             text += f" The same route also sends records with secret fields of {', '.join(others)}."
-        if not sure:
+        if doubt:
+            text += f" {doubt} may take fields out of what is sent, and what it does was not read."
+        elif not sure:
             text += " The schema, the model or what changes the record on the way could not be fully read."
         if _state(route) == "unprotected":
             text += " The route has no login (JS-AUTHZ-001)."
