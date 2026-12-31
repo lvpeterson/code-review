@@ -914,7 +914,8 @@ def _verdict(model, rel, f, depth, style, res, where, hinted, reqs, nexts) -> _C
                 continue
             if not any(_root(a) in reqs for a in c.get("args") or []):
                 continue
-            for o in origins(model, rel, callee, g):
+            found = origins(model, rel, callee, g)
+            for o in found:
                 if o.kind in ("npm", "call", "new") and o.key.startswith("npm:"):
                     if table_class(o.key) is None:
                         unknown_call = (f"calls {_text(callee)} with the request "
@@ -927,6 +928,8 @@ def _verdict(model, rel, f, depth, style, res, where, hinted, reqs, nexts) -> _C
                     files += sub.files
                     if sub.cls == "unknown":
                         unknown_call = f"calls {_text(callee)}: {sub.reason}"
+                    elif sub.cls == "protective" and len(found) > 1:
+                        unknown_call = f"calls {_text(callee)}, which may be one of {len(found)} functions"
                 elif o.kind in ("unknown", "method", "param", "prop"):
                     unknown_call = f"calls {_text(callee)} with the request ({o.kind}: {o.key})"
     files = list(dict.fromkeys(files))
