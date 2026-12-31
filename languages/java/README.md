@@ -400,6 +400,37 @@ These rules run on every Java project. Most look inside one method only.
 | `JAVA-ERR-003` | a `catch` in an access check that grants access (`return true`, granted, authenticated token). Certain only in a bean method a security expression calls, a voter, provider, permission or authorization manager, or an interceptor that can also refuse | the request only goes on after the `catch` or from it (filters), the interceptor shows only half of the proof or refuses only in a `catch`, the method is only a check by its name, or an anonymous token is returned | checks split over several methods, reactive chains. An interceptor that never refuses (in a `catch` or outside) and checks no credential, and a filter that sets the authentication and carries on, are not reported. Under `!@bean.method()` a `return false` from a `catch` is not seen |
 | `JAVA-ERR-004` | an API with no `@ControllerAdvice`, `ExceptionMapper`, error page or `server.error` setting; once per module | always (low) | a handler added by a library |
 
+## Configuration rules
+
+`checks/javaengine/rules_config.py`, for every Java project. Settings are read
+per module as production would see them. A profile expression (`!`, `&`, `|`,
+brackets) is left out only when it cannot be true in production: dev, develop,
+test, local, it, ci, e2e and mock names (whole or as a word, `local-dev`) are
+off, prod, production, prd and live are on, every other name may be either. A
+name holding not, non, no or a production word counts as unknown. A finding is
+certain only when it holds for a plain `prod` whatever else is active; one that
+needs prd, live, another name (cloud, not-dev) or such a name to be off is
+REVIEW. The same goes for `@Profile` in code and `<beans profile>` in XML.
+A profile that the base settings switch on (`spring.profiles.include`) is still
+treated as unknown: what only its settings show is REVIEW, and a scan note says so.
+Two endpoint lists that only partly overlap (`env,beans` in the base settings and
+`env,mappings` under `!docker`) are REVIEW as well, even though `env` is open both
+ways, and the older certain `AUTH-004` on that line gives way; a scan note says so.
+
+| Rule | Reports | REVIEW when | Can be missed |
+|---|---|---|---|
+| `JAVA-CFG-001` CORS | any origin (or `null`) with credentials, or a reflected `Origin` header with credentials; `@CrossOrigin`, registry and `CorsConfiguration` code, response headers, actuator, gateway, Quarkus and XML settings | any origin without credentials, `"*"` origins with credentials (Spring 5.3+ rejects it), origins or credentials that cannot be read, a weak origin check, a call that takes the `Origin`, or takes the request before the header is written, and could not be read (it may be the allow-list; logging and header reads do not count), an allow-list on a variable other than the one written, a condition, an application whose chains are all token-only. A null or empty test is not a check | `web.xml` CORS filters, an allow-list check that does not guard the write, origins from `@ConfigurationProperties` without credentials in the same place, settings split across methods |
+| `JAVA-CFG-002` headers | all headers or frame options turned off (Java and XML) | no HTML found, a condition, another framing rule that could not be read, HTML pages with no Content-Security-Policy (once per module) | Nothing is reported where the same method sets another frame rule (`frame-ancestors`, an `X-Frame-Options` writer). Headers removed by a filter; a missing CSP without Spring Security |
+| `JAVA-CFG-003` actuator | sensitive endpoints exposed and reachable without login, health details shown to all | login cannot be told, placeholder values, own management port, no actuator dependency found, `show-values=always` behind a login, only `heapdump` with no setting for it (closed by default from Spring Boot 3.5). Endpoints turned off by `enabled` or `access` settings are not reported | `EndpointRequest` matchers give REVIEW; settings made in code; Quarkus management endpoints. The older `AUTH-004` and `AUTH-005` checks do not read the settings that turn an endpoint off |
+| `JAVA-CFG-004` dev features | H2 console, `debug`/`trace`, an H2 server open to others | devtools as a runtime dependency, remote devtools or Quarkus remote development, H2 not found in the build, `debug` with no Spring Boot in the build | other dev tools |
+| `JAVA-CSRF-001` | CSRF off (or `/**` exempted) on a chain with form, OAuth2, SAML or remember-me login | the login cannot be told, HTTP Basic, client certificates, a filter that reads cookies, a condition (on turning CSRF off or the login on), a session login with no CSRF defence at all. A STATELESS or bearer-token chain is not reported | custom `requireCsrfProtectionMatcher`, narrower exemptions, a matcher object of the project's own, a token filter that reads a cookie through another class |
+| `JAVA-INV-001` | API description, GraphiQL or introspection on in production (certain only when a setting turns it on and no login guards it) | on by default, or login unknown | UIs added by hand, springdoc or springfox declared only in a parent build (a child's `enabled=true` is not read: REVIEW), Quarkus `/q/openapi` |
+| `JAVA-INV-002` | the same route mapped under an older version; debug and test controllers (always REVIEW) | always | versions in headers or parameters |
+| `JAVA-CRY-002` | HSTS turned off, requests forced to HTTP | no login found, a condition, plain HTTP required for some paths only; form or Basic login with no TLS setting or redirect (once per application) | TLS set up in `web.xml`, the container or a proxy (the reason it is REVIEW) |
+
+`AUTH-003..005` and `CONFIG-002` are dropped only where one of these findings
+sits on the same line.
+
 ## What's not covered at all
 
 Real gaps, not built this session, worth knowing about explicitly rather
