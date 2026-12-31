@@ -1,0 +1,2 @@
+<p><%= params[:q] %></p> <%# safe: `escape_html` is set and erubi is in the bundle %>
+<p><%== params[:q] %></p> <%# sink: RB-XSS-001 %>

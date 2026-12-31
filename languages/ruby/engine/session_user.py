@@ -89,6 +89,7 @@ def guarded_lookups(stmts: list[Stmt]) -> dict[int, tuple[Expr, frozenset]]:
             # `x ||= v` is true whenever `x` already was: it proves nothing about `v`
             return after, after if e.value == "operator_assignment" else true
         left = have
+        # not the dynamic keys: a lookup written there is not recorded, so it stays unguarded
         for x in (e.receiver, *e.args, *e.parts, *e.kwargs.values(), e.block_pass):
             if x is not None:
                 left = ex(x, left)[0]

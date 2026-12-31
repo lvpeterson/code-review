@@ -1,0 +1,7 @@
+source "https://rubygems.org"
+
+gem "rails", ">= 7.1"
+gem "devise"
+gem "haml"
+gem "httparty"
+gem "net-ldap"

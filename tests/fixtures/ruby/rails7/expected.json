@@ -73,10 +73,22 @@
       "REVIEW"
     ],
     [
-      "IDOR-001",
+      "RB-IDOR-001",
+      "app/controllers/admin/users_controller.rb",
+      9,
+      "REVIEW"
+    ],
+    [
+      "RB-IDOR-001",
+      "app/controllers/posts_controller.rb",
+      8,
+      "REVIEW"
+    ],
+    [
+      "RB-IDOR-001",
       "config/routes.rb",
-      5,
-      null
+      9,
+      "REVIEW"
     ],
     [
       "RB-AUTHN-002",
@@ -89,12 +101,6 @@
       "config/routes.rb",
       6,
       "REVIEW"
-    ],
-    [
-      "IDOR-001",
-      "config/routes.rb",
-      9,
-      null
     ],
     [
       "RB-AUTHN-002",
@@ -125,12 +131,6 @@
       "config/routes.rb",
       22,
       "REVIEW"
-    ],
-    [
-      "IDOR-001",
-      "config/routes/admin.rb",
-      2,
-      null
     ],
     [
       "RB-AUTHN-002",

@@ -1,0 +1,2 @@
+<p><%= params[:text] %></p> <%# sink: RB-XSS-001 %>
+<p><%= Rack::Utils.escape_html(params[:text]) %></p> <%# safe: escaped by hand %>

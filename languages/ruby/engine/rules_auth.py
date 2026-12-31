@@ -471,8 +471,8 @@ def _expr_words(e: Expr | None) -> set[str]:
             out.add(x.value.lstrip(":"))
         for a in x.args:
             walk(a)
-        for k, a in x.kwargs.items():
-            out.add(k.lstrip(":"))
+        out.update(k.lstrip(":") for k in x.kwargs)
+        for a in x.kwargs.values():       # not the dynamic keys: a word found here switches a protection on
             walk(a)
     if e is not None:
         walk(e)

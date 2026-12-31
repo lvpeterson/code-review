@@ -32,7 +32,7 @@ import re
 from dataclasses import replace
 
 from core.fsutil import read_text_safe
-from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts, kw_exprs
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import (
     AUTHENTICATE_SCOPE_RE,
@@ -140,28 +140,31 @@ def credential_block_checks(b, lookup_ok: bool = False) -> bool:
     derived = set(params)       # block parameters plus locals assigned from them alone
 
     def mentions(x) -> bool:
-        return any(t.kind == "lvar" and t.value in params for t in expr_tree(x))
+        return any(t.kind == "lvar" and t.value in params for t in expr_tree(x, False))
 
     def param_only(x) -> bool:
         """x is built only from block parameters (and locals assigned from them) through method calls."""
-        nodes = list(expr_tree(x))
+        nodes = list(expr_tree(x, False))
         if not any(t.kind == "lvar" and t.value in derived for t in nodes):
             return False
         return all((t.kind == "lvar" and t.value in derived) or (t.kind == "call" and t.receiver is not None)
                    for t in nodes)
 
-    for s in walk_stmts(b.body):        # `x = p` makes x a parameter alias (statement order, best effort)
+    for s in walk_stmts(b.body, False):        # `x = p` makes x a parameter alias (statement order, best effort)
         if s.kind == "assign" and s.target is not None and s.target.kind == "lvar" and s.expr is not None                 and param_only(s.expr):
             derived.add(str(s.target.value))
 
     names = _CRED_COMPARE | ({"[]", "fetch", "dig"} if lookup_ok else set())
-    found = False
-    for s in walk_stmts(b.body):
+    for s in walk_stmts(b.body):        # `|| true` refuses the block wherever it is written
         for e in stmt_exprs(s):
+            if e.kind == "call" and e.name in _OR and any(
+                    x.kind == "true" for x in [e.receiver, *e.args] if x is not None):
+                return False
+    found = False
+    for s in walk_stmts(b.body, False):
+        for e in stmt_exprs(s, False):
             if e.kind != "call":
                 continue
-            if e.name in _OR and any(x.kind == "true" for x in [e.receiver, *e.args] if x is not None):
-                return False
             if e.name in names:
                 parts = [x for x in [e.receiver, *e.args, *e.kwargs.values()] if x is not None]
                 if not any(mentions(x) for x in parts):
@@ -197,35 +200,37 @@ def _is_deny_status(v) -> bool:
 
 
 # -- generic walkers and the project-wide name index -----------------------
-def expr_tree(e):
-    """e and every sub-expression (block bodies are reached by walk_stmts)."""
+def expr_tree(e, keys: bool = True):
+    """e and every sub-expression (block bodies are reached by walk_stmts). `keys=False` leaves out dynamic hash
+    keys: what is looked for to support a check must not be found there. Searches for what may set or change the
+    user keep them."""
     if e is None:
         return
     yield e
-    yield from expr_tree(e.receiver)
-    yield from expr_tree(e.block_pass)
-    for x in e.args + e.parts + list(e.kwargs.values()):
-        yield from expr_tree(x)
+    yield from expr_tree(e.receiver, keys)
+    yield from expr_tree(e.block_pass, keys)
+    for x in e.args + e.parts + (kw_exprs(e) if keys else list(e.kwargs.values())):
+        yield from expr_tree(x, keys)
 
 
-def walk_stmts(stmts):
+def walk_stmts(stmts, keys: bool = True):
     """Every statement, nested ones and statements inside blocks included."""
     for s in stmts:
         yield s
         for root in (s.target, s.expr, s.cond):
-            for e in expr_tree(root):
+            for e in expr_tree(root, keys):
                 if e.block is not None:
-                    yield from walk_stmts(default_stmts(e.block) + e.block.body)
-        yield from walk_stmts(s.then)
-        yield from walk_stmts(s.orelse)
-        yield from walk_stmts(s.ensure)
+                    yield from walk_stmts(default_stmts(e.block) + e.block.body, keys)
+        yield from walk_stmts(s.then, keys)
+        yield from walk_stmts(s.orelse, keys)
+        yield from walk_stmts(s.ensure, keys)
         for r in s.rescues:
-            yield from walk_stmts(r.body)
+            yield from walk_stmts(r.body, keys)
 
 
-def stmt_exprs(s: Stmt):
+def stmt_exprs(s: Stmt, keys: bool = True):
     for root in (s.target, s.expr, s.cond):
-        yield from expr_tree(root)
+        yield from expr_tree(root, keys)
 
 
 class _Index:
@@ -293,7 +298,7 @@ def expr_text(e: Expr | None, with_block: bool = True) -> str:
         out.extend(x.kwargs)
         ex(x.receiver, False)
         ex(x.block_pass, False)
-        for a in x.args + x.parts + list(x.kwargs.values()):
+        for a in x.args + x.parts + kw_exprs(x):
             ex(a, False)
         if x.block is not None and (with_block or not top):
             out.extend(x.block.params)
@@ -382,7 +387,7 @@ def _pattern_binders(x: Expr | None) -> list[str]:
             continue
         if e.kind == "lvar":
             out.append(str(e.value))
-        stack.extend(a for a in [e.receiver, *e.args, *e.parts, *e.kwargs.values()] if a is not None)
+        stack.extend(a for a in [e.receiver, *e.args, *e.parts, *kw_exprs(e)] if a is not None)
     return out
 
 
@@ -439,7 +444,7 @@ def _record_deferred(stmts: list[Stmt], put) -> None:
                     ok[id(e.receiver)] = ok.get(id(e.receiver), 0) + 1
                     if e.receiver.kind in _VAR_KINDS:
                         var_ok[str(e.receiver.value)] = var_ok.get(str(e.receiver.value), 0) + 1
-                for c in [e.receiver, e.block_pass, *e.args, *e.parts, *e.kwargs.values()]:
+                for c in [e.receiver, e.block_pass, *e.args, *e.parts, *kw_exprs(e)]:
                     if c is not None:
                         uses[id(c)] = uses.get(id(c), 0) + 1
                         stack.append(c)
@@ -447,7 +452,7 @@ def _record_deferred(stmts: list[Stmt], put) -> None:
         params = _plain_params(_deferred_block(d))
         sources: list[Expr] = []
         tied = uses.get(key, 0) == ok.get(key, 0)
-        sources += [a for c in calls if c.receiver is d for a in (*c.args, *c.kwargs.values(), c.block_pass)
+        sources += [a for c in calls if c.receiver is d for a in (*c.args, *kw_exprs(c), c.block_pass)
                     if a is not None]
         found = any(c.receiver is d for c in calls)
         for name in stored.get(key, []):
@@ -456,7 +461,7 @@ def _record_deferred(stmts: list[Stmt], put) -> None:
             for c in calls:
                 if c.receiver is not None and c.receiver.kind in _VAR_KINDS and str(c.receiver.value) == name:
                     found = True
-                    sources += [a for a in (*c.args, *c.kwargs.values(), c.block_pass) if a is not None]
+                    sources += [a for a in (*c.args, *kw_exprs(c), c.block_pass) if a is not None]
         put(params, sources if tied and found else [_UNRECORDED])
 
 
@@ -517,9 +522,9 @@ def _assignments(stmts: list[Stmt]) -> tuple[dict[str, list[Expr]], bool, dict[s
                 if e.name in _MUTATORS and e.receiver is not None:
                     names = _roots(e.receiver)
                     if names:
-                        put(names, list(e.args) + list(e.kwargs.values()) + [e.block_pass])
+                        put(names, list(e.args) + kw_exprs(e) + [e.block_pass])
                 if e.block is not None and _deferred_block(e) is None:
-                    put(_plain_params(e.block), [e.receiver] + list(e.args) + list(e.kwargs.values()))
+                    put(_plain_params(e.block), [e.receiver] + list(e.args) + kw_exprs(e))
     _record_deferred(stmts, put)
     # Aliases: `b = a` (a plain read of the variable `a` stored into `b`) means a change made through one name is
     # visible through the other. The hardness graph gets an edge a -> b for it (b -> a comes from the stored read
@@ -825,7 +830,7 @@ def _expr_exits(e: Expr | None) -> bool:
         return True
     if _expr_exits(e.receiver) or _expr_exits(e.block_pass):
         return True
-    for x in e.args + e.parts + list(e.kwargs.values()):
+    for x in e.args + e.parts + kw_exprs(e):
         if _expr_exits(x):
             return True
     return e.block is not None and _stmts_exit(e.block.body)
@@ -1048,7 +1053,7 @@ class _Run:
     def _warden_problem(self, e: Expr) -> str | None:
         """Why `warden.authenticate!` may succeed for an anonymous caller: a strategy that always
         succeeds as a fallback (computed scope / strategy list, or one the project defines)."""
-        for a in list(e.args) + list(e.kwargs.values()):
+        for a in list(e.args) + kw_exprs(e):
             if a.kind not in ("sym", "str", "true", "false", "nil"):
                 return ("warden.authenticate! with a computed scope / strategy "
                         "(an anonymous fallback strategy may apply)")
@@ -1107,11 +1112,11 @@ class _Run:
         if k in ("int", "float", "str", "sym", "true", "false", "nil", "lvar", "ivar", "const", "self", "regex"):
             return True
         if k in ("array", "hash", "interp"):
-            return all(self._pure(x) for x in e.args + e.parts + list(e.kwargs.values()))
+            return all(self._pure(x) for x in e.args + e.parts + kw_exprs(e))
         if k != "call" or e.block is not None or e.block_pass is not None:
             return False
         n, r = e.name, e.receiver
-        args_pure = all(self._pure(a) for a in e.args + list(e.kwargs.values()))
+        args_pure = all(self._pure(a) for a in e.args + kw_exprs(e))
         if r is None or r.kind == "self":
             if n in PURE_ROOTS and not e.args:
                 return True
@@ -1142,7 +1147,7 @@ class _Run:
     def _is_logger_stmt(self, e: Expr) -> bool:
         if e.kind != "call" or e.block is not None:
             return False
-        if not all(self._pure(a) for a in e.args + list(e.kwargs.values())):
+        if not all(self._pure(a) for a in e.args + kw_exprs(e)):
             return False
         r = e.receiver
         if r is None:
@@ -1173,14 +1178,14 @@ class _Run:
             if e is None or self._pure(e) or (e.kind == "call" and self._is_logger_stmt(e)):
                 return None
             d = self._top_deny_call(e) if e.kind == "call" else None
-            if d is not None and all(self._pure(a) for a in d.args + list(d.kwargs.values())):
+            if d is not None and all(self._pure(a) for a in d.args + kw_exprs(d)):
                 return self._untrusted_stmts(d.block.body) if d.block is not None else None
             return f"statement {e.name or e.kind} is not provably inert"
         if k in ("return", "next", "break"):
             if s.expr is None or self._pure(s.expr):
                 return None
             d = self._top_deny_call(s.expr) if s.expr.kind == "call" else None
-            return None if d is not None and all(self._pure(a) for a in d.args + list(d.kwargs.values())) \
+            return None if d is not None and all(self._pure(a) for a in d.args + kw_exprs(d)) \
                 else "return value is not pure"
         if k == "if":
             if not self._pure(s.cond):
@@ -1311,7 +1316,7 @@ class _Run:
         return None
 
     def _lookup_arg_pure(self, e: Expr) -> bool:
-        return all(self._pure(a) for a in e.args + list(e.kwargs.values()))
+        return all(self._pure(a) for a in e.args + kw_exprs(e))
 
     def _identity_stmts_bad(self, stmts: list[Stmt], loc: dict) -> str | None:
         """Identity bodies: prefix allowlist plus `@ivar ||= <lookup>`,
@@ -1747,17 +1752,17 @@ class _Run:
         self.scan_expr(e.block_pass, enc)
         if e.kind == "call" and e.name in _AND | _OR and e.receiver is not None:
             arg_enc = enc or self._cond_hard([e.receiver])
-            for x in e.args + e.parts + list(e.kwargs.values()):
+            for x in e.args + e.parts + kw_exprs(e):
                 self.scan_expr(x, arg_enc)
         elif e.kind == "other":
             # Every child of an "other" node (if / unless / case / while / begin-rescue / modifier used as a value,
             # parentheses, a ternary, a node type not seen before) encloses the node's other children.
-            kids = e.args + e.parts + list(e.kwargs.values())
+            kids = e.args + e.parts + kw_exprs(e)
             hard = [self._cond_hard([k]) for k in kids] if len(kids) > 1 else [False] * len(kids)
             for i, k in enumerate(kids):
                 self.scan_expr(k, enc or any(h for j, h in enumerate(hard) if j != i))
         else:
-            for x in e.args + e.parts + list(e.kwargs.values()):
+            for x in e.args + e.parts + kw_exprs(e):
                 self.scan_expr(x, enc)
         if e.block is not None:
             # the call that owns a block (receiver, name, arguments, and every call around it) encloses the body
