@@ -124,7 +124,6 @@ def test_code_literal_credentials(tmp_path, body, fields, imports):
     ("", 'static final String PASSWORD_PATTERN = "^(?=.*[0-9]).{8,}$";'),
     ("", 'static final String PASSWORD_ERROR = "Password must not be empty";'),
     ("", 'static final String PASSWORD_MESSAGE = "bad";'),
-    ("", 'static final String USER_PASSWORD = "user:pwd:";'),
     ("", 'static final String REFRESH_TOKEN = "refreshToken";'),
     ('String tokenType = "Bearer";', ""),
     ('String password = System.getenv("PASSWORD");', ""),
@@ -323,8 +322,8 @@ BCRYPT = "$2a$10$" + "dXJ3SW6G7P50lGmMkkmwe.20cQQubK3.HZWzG3YB1tlRy.fqvM/BG"
     ("BAD_CREDENTIALS", "auth.bad.login"), ("INVALID_CREDENTIALS", "INVALID_LOGIN"), ("INVALID_TOKEN", "AUTH_1002"),
     ("UPDATE_PASSWORD", "User.updatePwd"), ("REDIS_TOKEN", "login:tok2:%s"), ("GET_TOKEN", "api/v1/login"),
 ])
-def test_constants_that_describe_a_secret(tmp_path, name, value):
-    assert scan(tmp_path, java(fields=f'static final String {name} = "{value}";')) == []
+def test_constants_that_describe_a_secret_are_never_certain(tmp_path, name, value):
+    assert got(scan(tmp_path, java(fields=f'static final String {name} = "{value}";'))) == [("JAVA-SEC-001", "REVIEW")]
 
 
 @pytest.mark.parametrize("name", ["RESET_PASSWORD", "WRONG_PASSWORD", "DEFAULT_RESET_PASSWORD"])
@@ -387,7 +386,7 @@ def test_config_values_once_dropped(tmp_path, line):
     assert [f.check_id for f in findings] == ["JAVA-SEC-001"]
 
 
-@pytest.mark.parametrize("line", ["app.password=$DB_PASSWORD", "app.password=${A:${B}}", "app.secret=prod:db:",
+@pytest.mark.parametrize("line", ["app.password=$DB_PASSWORD", "app.password=${A:${B}}",
                                   "mongo.uri=mongodb://${U}:${P}@db.acme.io/x", "jwt.private-key=certs/key.pem"])
 def test_config_references_stay_quiet(tmp_path, line):
     assert scan(tmp_path, {PROPS: line + "\n"}) == []
@@ -487,3 +486,143 @@ def test_only_a_repeat_of_the_same_secret_that_is_as_strong_is_covered(tmp_path)
 
 def test_the_token_patterns_are_the_ones_meant():
     assert [r.id[-1] for r in (*rules_secrets._BY_VALUE, rules_secrets._AWS_SECRET)] == ["1", "2", "3", "4"]
+
+
+# -- what is certain, what is REVIEW and what is nothing --------------------
+
+C, R, N = "certain", "REVIEW", None
+RANDOM = "k3Jd9sLq0Pz7Xc2Vb8Nm4Rt6Yh1Ug5Ws"
+GHP, AKIA = "ghp_" + "a1B2" * 9, "AKIA" + "Q7RT2MZX9PLK4WVN"
+PEM = "-----BEGIN " + "PRIVATE KEY-----"
+BCRYPT_ID = "{bcrypt}$2a$10$" + "abcdeFGHIJ" * 5 + "abc"
+
+# a name with a dot or a lower-case start is a setting; an upper-case one is a Java constant
+TABLE = [
+    # real passwords under normal names
+    ("DB_PASSWORD", "Tr0ub4dor.&3-x", C), ("DB_PASSWORD", "my-S3cret/pass", C),
+    ("spring.datasource.password", "Acme.Prod.2024", C), ("spring.datasource.password", "Summer/2024/x", C),
+    ("spring.datasource.password", "Welcome123_", C), ("spring.datasource.password", "Oracle123.", C),
+    ("DB_PASSWORD", "Acme2024-", C), ("DB_PASSWORD", "Hunter2:", C), ("DB_PASSWORD", "P@ss.w0rd", C),
+    ("app.password", "$ecretPass12", R), ("app.secret", "prod:db:", R), ("app.password", "${A:${B:Zq8#vT2!mKd9}}", R), ("DB_PASS", REAL, C),
+    ("db.pass", REAL, C), ("app.client-secret", RANDOM + "_", C), ("jwt.secret", "/" + RANDOM, C),
+    # doubtful: a key, code or path
+    ("spring.datasource.password", "acme-prod-db", R), ("spring.datasource.password", "blue.horse.stable", R),
+    ("spring.datasource.password", "prod_db_pwd", R), ("DB_PASSWORD", "/Zq8vT2mKd9", R),
+    ("DB_PASSWORD", "/opt.Secret9", R), ("DB_PASSWORD", "Zq8v.html", R), ("spring.datasource.password", "s3cr3t.key", R),
+    ("DB_PASSWORD", "ACME-2024", R), ("WRONG_PASSWORD", "AUTH-001", R), ("INVALID_PASSWORD", "error.login.incorrect", R),
+    ("BAD_CREDENTIALS", "auth.bad.login", R), ("INVALID_CREDENTIALS", "INVALID_LOGIN", R),
+    ("REGEX_PASSWORD", "^[a-zA-Z0-9]{6,20}$", R), ("CHANGE_PASSWORD", "account/change", R),
+    ("EXPIRED_TOKEN", "ERR-4012", R), ("INVALID_TOKEN", "AUTH_1002", R), ("UPDATE_PASSWORD", "User.updatePwd", R),
+    ("REDIS_TOKEN", "login:tok2:%s", R), ("RESET_PASSWORD", "reset.html", R),
+    ("PERM_RESET_PASSWORD", "system:user:resetPwd", R), ("COLUMN_PASSWORD", "usr_pwd", R),
+    ("NO_PASSWORD", "error.login.nopwd", R), ("WEAK_PASSWORD", "auth.weak", R), ("NEED_PASSWORD", "AUTH_NEEDED", R),
+    ("ACCOUNT_PASSWORD", "account/pwd", R), ("GENERATE_TOKEN", "api/v1/login", R), ("DB_PASSWORD", "jdbc.pwd", R),
+    ("PASSWORD", "usr_pwd", R), ("LOGIN_PASSWORD", "login.pwd", R), ("USER_PASSWORD", "user:pwd:", R),
+    ("PASSWORD", "passwd1", R), ("ADMIN_PASSWORD", "admin", R), ("ROOT_PASSWORD", "root", R),
+    # names that describe a credential, with values that may still be one
+    ("MESSAGE_BROKER_PASSWORD", REAL, R), ("CACHE_PASSWORD", "Summer123", R), ("CACHE_PASSWORD", "redis-prod", R),
+    ("cachePassword", "acmeredis", R), ("PAGE_ACCESS_TOKEN", "EAAB" + RANDOM, R), ("QUERY_API_KEY", RANDOM, R),
+    ("app.message-queue-password", "Rabbit123", R), ("app.cache-password", "acmeredis", R),
+    # hashes, placeholders and keys
+    ("spring.security.user.password", BCRYPT_ID, R), ("SLACK_TOKEN", "xoxb-" + "your-token-here", R),
+    ("GH_TOKEN", "ghp_" + "x" * 36, R), ("GH_TOKEN", GHP, C), ("ACCESS_KEY", AKIA, C),
+    ("aws.accessKeyId", AKIA, C),
+    # nothing: empty, a reference, a key file, a URL, a header text, its own name
+    ("DB_PASSWORD", "", N), ("app.password", "${PW}", N), ("jwt.private-key", "certs/private_key.pem", N),
+    ("app.jwt.private-key", "keys/app.key", N), ("PEM_HEADER", PEM, N), ("app.private-key", PEM, N),
+    ("PASSWORD", "password", N), ("DB_PASSWORD", "******", N), ("PASSWORD_PARAM", "password", N), ("app.url", "http://host:8080?mail=a@b.io", N),
+]
+
+
+def test_table_is_large_enough():
+    assert len({(n, v) for n, v, _ in TABLE}) >= 40
+
+
+@pytest.mark.parametrize("name,value,expected", TABLE)
+def test_name_and_value(tmp_path, name, value, expected):
+    if name[0].islower() and ("." in name):
+        files = {PROPS: f"{name}={value}\n"}
+    else:
+        files = java(fields=f'static final String {name} = "{value}";')
+    findings = scan(tmp_path, files)
+    assert [f.confidence or C for f in findings] == ([expected] if expected else [])
+
+
+@pytest.mark.parametrize("body", [
+    f'String k = p.replace("{PEM}", "");', f'if (p.startsWith("{PEM}")) {{}}', f'open("{PEM}\\n" + p);',
+    'open("http://host:8080?mail=a@b.io");',
+])
+def test_header_text_and_port_are_nothing(tmp_path, body):
+    assert scan(tmp_path, java(body)) == []
+
+
+@pytest.mark.parametrize("body", [
+    f'open("{PEM}\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC");',
+    f'open("{PEM}\\n"\n + "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\n");',
+])
+def test_key_material_after_the_header(tmp_path, body):
+    assert got(scan(tmp_path, java(body))) == [("JAVA-SEC-001", None)]
+
+
+@pytest.mark.parametrize("body", [
+    f'b.password("{REAL}").apiKey("{LONG}");', f'b.token("{GHP}").password("{REAL}");',
+    f'b.x("{GHP}").y("{AKIA}");', f'String password = "{REAL}"; String apiKey = "{LONG}";',
+])
+def test_every_secret_on_a_line_is_named(tmp_path, body):
+    (f,) = scan(tmp_path, java(body))
+    assert f.confidence is None and "Another secret on this line" in f.description
+    assert all(v not in f.description for v in (REAL, LONG, GHP, AKIA))
+
+
+def test_weaker_value_on_the_line_is_not_covered(tmp_path):
+    (f,) = scan(tmp_path, java(f'String apiKey = "{LONG}"; String password = "changeme";'))
+    assert f.confidence is None and "'ch...'" in f.description and "SECRET-006" not in f.covers
+
+
+@pytest.mark.parametrize("url", [
+    "jdbc:oracle:thin:scott/Zq8vT2mKd9@//db.acme.io:1521/x", "jdbc:sqlserver://db.acme.io;password=Zq8vT2mKd9",
+])
+def test_oracle_and_sqlserver_url_passwords(tmp_path, url):
+    assert got(scan(tmp_path, java(f'open("{url}");'))) == [("JAVA-SEC-001", None)]
+
+
+HTTP, HTTPS = "http://public.acme.io/feed", "https://api.acme.io/v1"
+BEARER = "HttpHeaders h = new HttpHeaders();\nh.setBearerAuth(p);\n"
+
+
+@pytest.mark.parametrize("body", [
+    f'env.addNamespaceDeclaration("ex", "http://www.acme.com/ws");\nh.addHeader("Authorization", p);\n'
+    f'con.call(msg, "{HTTPS}");',
+    f'client.get().uri(b -> b.path("/x").queryParam("cb", "http://app.acme.io/cb").build())'
+    f'.header("Authorization", p).retrieve();',
+    f'Map<String,String> b = new HashMap<>();\nb.put("callback", "http://app.acme.io/cb");\n{BEARER}'
+    f'rest.postForObject("{HTTPS}", new HttpEntity<>(b, h), String.class);',
+])
+def test_http_text_that_is_no_address(tmp_path, body):
+    assert scan(tmp_path, java(body)) == []
+
+
+@pytest.mark.parametrize("body", [
+    f'Order dto = new Order();\ndto.setCallbackUrl("http://app.acme.io/cb");\n{BEARER}'
+    f'rest.postForObject("{HTTPS}", new HttpEntity<>(dto, h), String.class);',
+    f'HttpPost post = new HttpPost("{HTTPS}");\npost.setEntity(new StringEntity("http://tempuri.org/x"));\n'
+    f'post.setHeader("Authorization", p);',
+])
+def test_http_text_on_the_way_is_review(tmp_path, body):
+    assert got(scan(tmp_path, java(body))) == [("JAVA-CRY-003", "REVIEW")]
+
+
+@pytest.mark.parametrize("body", [
+    f'URI uri = URI.create("{HTTP}");\n{BEARER}rest.exchange(uri, HttpMethod.GET, new HttpEntity<>(h), String.class);',
+    f'URI uri = new URI("{HTTP}");\n{BEARER}rest.exchange(uri, HttpMethod.GET, new HttpEntity<>(h), String.class);',
+    f'HttpPost post = new HttpPost("{HTTP}");\npost.setHeader("Authorization", p);',
+    f'Request r = new Request.Builder().url("{HTTP}").addHeader("Authorization", p).build();',
+    f'HttpRequest r = HttpRequest.newBuilder(URI.create("{HTTP}")).header("Authorization", p).build();',
+    f'WebClient w = WebClient.create("{HTTP}");\nw.get().uri("/x").header("Authorization", p).retrieve();',
+    f'WebClient w = WebClient.builder().baseUrl("{HTTP}").build();\nw.get().uri("/x").header("Authorization", p)'
+    f'.retrieve();',
+    f'URL url = new URL("{HTTP}");\nHttpURLConnection c = (HttpURLConnection) url.openConnection();\n'
+    f'c.setRequestProperty("Authorization", p);',
+])
+def test_http_address_of_the_request_is_certain(tmp_path, body):
+    assert got(scan(tmp_path, java(body))) == [("JAVA-CRY-003", None)]

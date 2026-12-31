@@ -350,19 +350,29 @@ No finding shows more than the first two characters of a value, and the HTML rep
 
 **JAVA-SEC-001** reports a literal credential in `application*` / `bootstrap*` config, in a secret-named field,
 local, setter, login or connection call, or annotation attribute, a password inside a URL or connection string, and a
-value in the format of a provider key or platform token, wherever that literal stands. It is REVIEW when the value looks
-like a sample or default (`changeme`, `root`, `123456`), is a password hash, is the default behind `${X:...}` /
-`getOrDefault` / `orElse` or one arm of a `?:`, belongs to a profile that is not production and not made active by the
-base config, is replaced by the production profile, is the initial value of a field that a constructor, a setter binding
-or `@Value` can replace, is only linked by name (`map.put("password", ...)`, `Map.of`, `setProperty`, a comparison,
-`return "..."` in `getPassword()`), or may be no credential (a name such as `resetPassword` or `wrongPassword` with a
-value that is not a plain code, path or message key). The crypto review's `SECRET-*` finding on the same line is left
-out only where it is the same value and this finding is at least as strong.
+value in the format of a provider key or platform token, wherever that literal stands. PEM private key text counts only
+when key material follows the header. Every secret found on a line is named in that line's finding. It is certain only
+when the value looks like a credential. It is REVIEW when the value looks like a key, code, path, page or template
+(`jdbc.pwd`, `AUTH_NEEDED`, `account/pwd`, `acme-prod-db`, a leading `/`), looks like a sample, default or placeholder
+(`changeme`, `admin`, `your-token-here`), is a password hash, sits under a name that describes a credential
+(`resetPassword`, `wrongPassword`, `cachePassword`), is the default behind `${X:...}` / `getOrDefault` / `orElse` or
+one arm of a `?:`, belongs to a profile that is not production and not made active by the base config, is replaced by
+the production profile, is the initial value of a field that a constructor, a setter binding or `@Value` can replace,
+or is only linked by name (`map.put("password", ...)`, `Map.of`, `setProperty`, a comparison, `return "..."` in
+`getPassword()`). The crypto review's `SECRET-*` finding on the same line is left out only where it is the same value
+and this finding is at least as strong.
+
+**Not reported under a secret name:** an empty value or a mask (`******`); a reference (`${...}`, `#{...}`, `vault:`, `ENC(...)` and the
+like, or a key file such as `certs/key.pem`); an `http://` or `jdbc:` URL (a password inside it is reported by itself);
+a header or flag word (`Authorization`, `Bearer`, `true`, `null`); a sentence of three or more words (a message); a
+constant that holds its own name (`PASSWORD = "password"`); and a `token` value with no digit.
 
 **JAVA-CRY-003** reports a fixed `http://` URL to a non-local host together with credentials: `user:password@`, an
-`Authorization` header, basic or bearer auth, a password or token form field. It is REVIEW when the two are in one
-method but not provably in one request (a client shared by two requests is no proof), and REVIEW (low) for one-word and
-`.local` / `.internal` host names. `localhost` and loopback addresses are not reported.
+`Authorization` header, basic or bearer auth, a password or token form field. It is certain only when the URL is shown
+to be the request's own address (the URL argument of a request call, a `URI` / `URL` passed to it, the client's base
+URL) and both are in one request. It is REVIEW otherwise, including other `http://` text near the request (a shared
+client is no proof), and REVIEW (low) for one-word and `.local` / `.internal` host names. XML namespaces, query and
+form values, `localhost` and loopback addresses are not reported.
 
 **JAVA-CRY-004** reports an HMAC signing key written in the source (auth0, JJWT, Nimbus), and a key from config that
 is shorter than the algorithm needs (JJWT reads a `String` key as base64). A short `jwt` key in config with no use
@@ -374,8 +384,7 @@ length. A long key in config is JAVA-SEC-001; a key from the environment is not 
 property files, test resources); values computed, encoded or joined at run time; keys reached through
 `@ConfigurationProperties` getters (judged only by their config name); URLs taken from config; a credential whose name
 does not end in a word such as `password`, `secret`, `token` or `apiKey` and whose value has no known key format
-(for example a client call such as `auth("...")`); under a name that describes a credential (`changePassword`,
-`expiredToken`), a value made of plain words, a path or a code; Kotlin files; a `token` value with no digit.
+(for example a client call such as `auth("...")`); Kotlin files.
 
 ## What's not covered at all
 
