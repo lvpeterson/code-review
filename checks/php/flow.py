@@ -21,8 +21,7 @@ from checks.php import html_place, tables
 from checks.php.files import php_at_least_81
 from checks.php.parse import _preorder, node_text
 from checks.php.project import Target, _Type
-from checks.php.replies import is_own, is_stored
-from checks.php.sinks import GENERATED, GUESSED, Sinks, lead
+from checks.php.sinks import GENERATED, GUESSED, Sinks, lead, reply_label
 from checks.php.tables import ALL_USES, NUMBER_SAFE, Use
 from checks.php.values import (LOST, MAX_PARTS, PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse,
                                concat, const_text, easiest, escaped_uses, fold, is_built, is_number, join, judge, lit, reach,
@@ -46,7 +45,6 @@ _SKIP = frozenset({"comment", "php_tag", "php_end_tag", "function_definition",
                    "namespace_use_declaration", "const_declaration", "named_label_statement", "goto_statement",
                    "attribute_list", "variadic_placeholder"})
 _EXITS = frozenset({"exit", "die"})
-_TRIMS = frozenset({"trim", "rtrim", "ltrim"})      # what they give of an address of the app's own is still one
 _ROW_READERS = frozenset({"fetcharray", "querysingle", "fetchcolumn"})
 _FORMATS = frozenset({"format", "formatcurrency"})      # of the classes in `tables.FORMATTERS`
 _SETS_TEXT = re.compile(rb"->\s*set(?:Pattern|Symbol|TextAttribute)\s*\([^;$]{0,200}\$", re.I)
@@ -244,7 +242,7 @@ def changed(value: Value) -> Value:
     stays one."""
     if value.state == PLAIN:
         return replace(PLAIN_VALUE, marks=value.marks & {"quotes"}) if value.const != "" else value
-    kept = value.marks & {"mixed", "lost", "quotes", "record", "guessed", "called", "setting", "stored"}
+    kept = value.marks & {"mixed", "lost", "quotes", "record", "guessed", "called", "stored"}
     return Value(value.state, value.source, params=value.params, marks=kept,
                  maybe=soft_uses(value) if value.maybe or value.parts else frozenset())
 
@@ -801,10 +799,7 @@ class _Walker(Sinks):
         self.assigns: set = set()               # (superglobal, key or "*") that this function assigns
         self.refilled: dict = {}                # start byte of `$a[$k] = ...` that fills `$a` again -> what it gets
         self.objects: set = set()               # variables whose properties were written here
-        self.judged: set = set()                # of curl handles, see `replies.Replies`: the calls looked at, the
-        self.bad_handles: set = set()           # handles with an address that is not the app's own, those with a
-        self.stored_handles: set = set()        # stored one, and how many addresses of each were seen to be looked at
-        self.looked_at: dict = {}
+        self.handles: dict = {}                 # curl handle -> how its reply starts, see `sinks.reply_label`
         self.chosen: dict = {}                  # see `_was_checked`
         self.elements: set = set()              # keys of superglobal elements that were written here
         self.aliased: set = set()
@@ -1277,17 +1272,11 @@ class _Walker(Sinks):
                 return self.read(f"\0{name}\0{first}")
         if name in tables.SERVER_ARRAYS:
             if first is None:
-                if not keys:
-                    return array_of(self.source(node))
-                held = self.env.data.get(self.text(keys[0])[1:]) if keys[0] is not None \
-                    and keys[0].type == "variable_name" else None
-                key = held[0].const if held else None       # a name of the environment, as a caller gave it
-                named = key is not None and not tables.REQUEST_KEY.fullmatch(key)
-                return Value(marks=frozenset({"setting"})) if named else UNKNOWN
+                return UNKNOWN if keys else array_of(self.source(node))
             return self.source(node) if tables.REQUEST_KEY.fullmatch(first) else UNKNOWN
         if name in tables.ENV_ARRAYS:
             if first is None:
-                return Value(marks=frozenset({"setting"})) if keys else UNKNOWN
+                return UNKNOWN
             return self.source(node) if tables.REQUEST_KEY.fullmatch(first) else PLAIN_VALUE
         if name == "_FILES" and len(keys) > 1 and self._key(keys[1]) in tables.UPLOAD_SERVER_KEYS:
             return UNKNOWN
@@ -1403,6 +1392,8 @@ class _Walker(Sinks):
 
     def on_assignment_expression(self, node):
         left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        if left is not None and left.type == "variable_name":
+            self.handles.pop((self.func, self.text(left)), None)     # another handle, until `curl_init` says
         value = yield self.visit(right)
         yield self.assign(left, value)
         self.noted(left, right)
@@ -3219,17 +3210,13 @@ class _Walker(Sinks):
             return array_of(value)
         if name in tables.STREAM_READERS and (first.const or "").lower() == "php://input":
             return self.source(node, "php://input")
-        if trusted and name in _TRIMS and first.state == UNKNOWN_STATE and is_own(first):
-            out = changed(first)
-            return replace(out, marks=out.marks | {"setting"} | ({"stored"} if is_stored(first) else set()))
         if trusted and (name in tables.REPLY_FUNCTIONS
                         or name in tables.FETCHERS and tables.URL_START.match(lead(first) or "")):
-            own = None
-            if name == "curl_exec":
-                own = self.own_handle(node, nodes)
-            elif name in tables.FETCHERS:
-                own = self.own_fetch(node, name, first, nodes)
-            return self.reply(node, f"{name}()", own)
+            if name in tables.FETCHERS:
+                asked = reply_label(first)
+            else:
+                asked = self.handles.get((self.func, self.text(nodes[0]))) if nodes else None
+            return self.reply(node, f"{name}()", asked)
         if name == "realpath" and trusted and all(
                 "base" in leaf.marks for leaf, _ in judge(first, Use.PATH_READ) if leaf.state == TAINTED):
             out = changed(first)        # not on the list, but the path stayed in its folder
@@ -3414,8 +3401,8 @@ class _Walker(Sinks):
 
     def environment(self, node: Node, name: str, values: list) -> Value:
         key = values[0].const if values else None
-        if key is None:     # which one is not known, so it is not surely plain; a name of the request's choosing is not own
-            out = Value(marks=frozenset({"setting"})) if not values or is_own(values[0]) else UNKNOWN
+        if key is None:
+            out = UNKNOWN
         elif tables.REQUEST_KEY.fullmatch(key):
             out = self.source(node, f"{name}('{key}')")
         else:
@@ -3690,7 +3677,7 @@ class _Walker(Sinks):
         if method in tables.RECORD_METHODS and holder.state != TAINTED:
             out = _fetched(out)     # its state stays: only paths ask about its fields
         elif method in _ROW_READERS and holder.state != TAINTED:
-            out = replace(out, marks=out.marks | {"setting", "stored"})     # the app's own database, see `replies`
+            out = replace(out, marks=out.marks | {"stored"})     # the app's own database, for the text of a reply
         return replace(out, marks=out.marks | {"doctrine"}) if "doctrine" in holder.marks else out
 
     def _texts_set(self) -> bool:

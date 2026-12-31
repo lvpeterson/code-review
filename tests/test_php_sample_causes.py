@@ -375,67 +375,138 @@ def test_a_case_that_other_values_reach_stays_certain(tmp_path, cases):
     assert levels(tmp_path, code, "PHP-XSS-001") == "C"
 
 
-# ------------------------------------------------------------------ the reply of a server that the app chose
+# ------------------------------------------------------------------ a reply is certain only where the request picks the server
 
 CURL = "$c = curl_init({});\n{}$r = curl_exec($c);\necho $r;\n"
 HERE = "'https://api.example.com/x'"
-GIVEN = "$c = curl_init(" + HERE + ");\n{}\n$r = curl_exec($c);\necho $r;\n"
-REPLIES = {
-    "a constant address": (CURL.format(HERE, ""), "R"),
-    "the environment": (CURL.format("getenv('ISSUER') . '/.well-known/x'", ""), "R"),
-    "a record of the database": ("$row = $db->query('SELECT u FROM s')->fetchArray();\n"
-                                 + CURL.format("rtrim($row['u'], '/')", ""), "R"),
-    "the address as an option": (f"$c = curl_init();\ncurl_setopt($c, CURLOPT_URL, {HERE});\n"
-                                 "$r = curl_exec($c);\necho $r;\n", "R"),
-    "options in an array": (GIVEN.format("curl_setopt_array($c, [CURLOPT_TIMEOUT => 3, CURLOPT_SSL_VERIFYPEER => true]);"),
-                            "R"),
-    "through a function of the project": (f"function get($u) {{ $c = curl_init($u); return curl_exec($c); }}\n"
-                                          f"echo get({HERE});\n", "R"),
-    "a helper, whatever it sets": ("function proxy($h) { curl_setopt($h, CURLOPT_PROXY, ''); }\n"
-                                   + GIVEN.format("proxy($c);"), "C"),
-    "a fixed file address": (f"echo file_get_contents({HERE});\n", "R"),
-    "an address that a chosen server replied": (CURL.format(HERE, "") + "$d = curl_init(json_decode($r)->u);\n"
-                                                "echo curl_exec($d);\n", "R"),
-    "a column of the database": ("$u = $db->querySingle('SELECT u FROM s');\n" + CURL.format("$u", ""), "R"),
-    "a column, trimmed": ("$row = $db->query('SELECT u FROM s')->fetchArray();\n"
-                          + CURL.format("rtrim($row['u'], '/') . '/x'", ""), "R"),
-    "a name of the environment": ("function env($n) { return $_SERVER[$n] ?? null; }\n"
-                                  + CURL.format("env('ISSUER')", ""), "R"),
-    "a header by its name": ("function env($n) { return $_SERVER[$n] ?? null; }\n"
-                             + CURL.format("env('HTTP_X')", ""), "C"),
-    "a key that is not known": ("function env($n) { return $_SERVER[$n] ?? null; }\n"
-                                + CURL.format("env($u)", ""), "C"),
-    "a list of the database": ("$rows = $db->query('SELECT c FROM s');\n$l = '';\n"
-                               "while ($row = $rows->fetchArray()) { $l .= $row['c'] . ','; }\n"
-                               + CURL.format(HERE + " . '?s=' . rtrim($l, ',')", ""), "R"),
-    "a written server, then what was not followed": (CURL.format("'https://a.example.com/?s=' . $x->list()", ""), "R"),
-    "a written server, then a request value": (CURL.format(f"'https://a.example.com/?s=' . $x . {GET}['q']", ""), "C"),
-    "a host that is not finished": (CURL.format("'https://api.' . $u", ""), "C"),
-    "a method that only sounds like it": (CURL.format("$x->fetchThing()", ""), "C"),
-    "a request value in it": (CURL.format(f"'https://api.example.com/?q=' . {GET}['q']", ""), "C"),
-    "an address of the request": (CURL.format(f"{GET}['u']", ""), "C"),
-    "an address that may be either": (CURL.format(f"$a ? {HERE} : {GET}['u']", ""), "C"),
-    "an address that is not known": (CURL.format("$u", ""), "C"),
-    "a handle that is not known": ("echo curl_exec($c);\n", "C"),
-    "the certificate not checked": (CURL.format(HERE, "curl_setopt($c, CURLOPT_SSL_VERIFYPEER, false);\n"), "C"),
-    "the host not checked": (GIVEN.format("curl_setopt_array($c, [CURLOPT_SSL_VERIFYHOST => 0]);"), "C"),
-    "checked only sometimes": (CURL.format(HERE, "curl_setopt($c, CURLOPT_SSL_VERIFYPEER, !$x);\n"), "C"),
-    "options that are not written out": (GIVEN.format("curl_setopt_array($c, $options);"), "C"),
-    "an option that is not named": (GIVEN.format("curl_setopt($c, $k, $v);"), "C"),
-    "a helper that switches the check off": ("function off($h) { curl_setopt($h, CURLOPT_SSL_VERIFYPEER, 0); }\n"
-                                             + GIVEN.format("off($c);"), "C"),
-    "a helper of a helper": ("function off($h) { curl_setopt($h, CURLOPT_SSL_VERIFYPEER, 0); }\n"
-                             "function set($h) { off($h); }\n" + GIVEN.format("set($c);"), "C"),
-    "the handle under another name": (GIVEN.format("$h = $c;\ncurl_setopt($h, CURLOPT_SSL_VERIFYPEER, 0);"), "C"),
-    "a helper that is not known": (GIVEN.format("$x->prepare($c);"), "C"),
-    "a context that checks nothing": ("$x = stream_context_create(['ssl' => ['verify_peer' => false]]);\n"
-                                      f"echo file_get_contents({HERE}, false, $x);\n", "C"),
+ASK = GET + "['u']"
+# a helper for every handle, and somewhere else in the project a certificate check is switched off
+HELPER = ("function via($h) {{ curl_setopt($h, CURLOPT_PROXY, $GLOBALS['hop']); curl_setopt($h, CURLOPT_RESOLVE, $GLOBALS['pin']); }}\n"
+          "function off($h) { curl_setopt($h, CURLOPT_SSL_VERIFYPEER, false); }\n")
+SAVED = "$s = $db->querySingle('SELECT * FROM s', true);\n"
+ASKS = "curl_setopt($c, CURLOPT_RETURNTRANSFER, true);\nvia($c);\n"
+CHOSEN_BY_THE_APP = {
+    "a token for a code": SAVED + CURL.format("$s['token_url']", ASKS + "curl_setopt($c, CURLOPT_POSTFIELDS, $body);\n"),
+    "who the token is for": SAVED + CURL.format("$s['user_url']",
+                                                ASKS + "curl_setopt($c, CURLOPT_HTTPHEADER, ['A: ' . $k]);\n"),
+    "rates, the key in the query": CURL.format(f"'https://rates.example.com/?key=' . $key . '&to=' . {ASK}", ASKS),
+    "rates, the key in a header": "$c = curl_init();\ncurl_setopt($c, CURLOPT_URL, 'https://rates.example.com/x');\n"
+                                  "curl_setopt($c, CURLOPT_HTTPHEADER, ['apikey: ' . $key]);\nvia($c);\n"
+                                  "$r = curl_exec($c);\necho $r;\n",
+    "an address as a parameter": "function get($u) { $c = curl_init($u); via($c); return curl_exec($c); }\n"
+                                 "echo get('https://rates.example.com/x');\n",
+    "a discovery document": SAVED + CURL.format("rtrim($s['issuer'], '/') . '/.well-known/x'", ASKS),
+    "where to sign out": "$c = curl_init(getenv('ISSUER') . '/.well-known/x');\nvia($c);\n$r = curl_exec($c);\n"
+                         "header('Location: ' . json_decode($r)->end);\n",
 }
 
 
-@pytest.mark.parametrize("code, level", REPLIES.values(), ids=REPLIES)
-def test_the_reply_of_a_chosen_server_is_for_review(tmp_path, code, level):
-    assert levels(tmp_path, code, "PHP-CONSUME-001") == level
+@pytest.mark.parametrize("code", CHOSEN_BY_THE_APP.values(), ids=CHOSEN_BY_THE_APP)
+def test_the_reply_of_a_server_the_app_chose_is_for_review(tmp_path, code):
+    assert levels(tmp_path, HELPER + code, "PHP-CONSUME-001") == "R"
+
+
+PICKS = {
+    "the whole address": CURL.format(ASK, ""),
+    "the host": CURL.format(f"'https://' . {ASK} . '/v1'", ""),
+    "no scheme": CURL.format(f"'//' . {ASK} . '/v1'", ""),
+    "an option": f"$c = curl_init();\ncurl_setopt($c, CURLOPT_URL, {ASK});\n$r = curl_exec($c);\necho $r;\n",
+    "options in an array": (f"$c = curl_init();\ncurl_setopt_array($c, [CURLOPT_URL => {ASK}]);\n"
+                            "$r = curl_exec($c);\necho $r;\n"),
+    "a handle in a property": (f"$this->c = curl_init({ASK});\n$r = curl_exec($this->c);\necho $r;\n"),
+    "a handle used at once": f"echo curl_exec(curl_init({ASK}));\n",
+    "one of two addresses": CURL.format(f"$a ? {HERE} : {ASK}", ""),
+    "an address given to a function": (f"function get($u) {{ $c = curl_init($u); return curl_exec($c); }}\n"
+                                       f"echo get({ASK});\n"),
+    "a plain fetch": f"echo file_get_contents('https://' . {ASK});\n",
+    "the client of the framework": f"echo Http::get({ASK})->body();\n",
+    "a client": f"$g = new \\GuzzleHttp\\Client();\n$r = $g->request('GET', {ASK});\necho $r->getBody();\n",
+    "the certificate not checked too": CURL.format(ASK, "curl_setopt($c, CURLOPT_SSL_VERIFYPEER, false);\n"),
+    "an address that such a server replied": (CURL.format(ASK, "") + "$d = curl_init(json_decode($r)->u);\n"
+                                              "$s = curl_exec($d);\necho $s;\n"),
+}
+
+
+@pytest.mark.parametrize("code", PICKS.values(), ids=PICKS)
+def test_the_reply_of_a_server_the_request_picks_is_certain(tmp_path, code):
+    assert levels(tmp_path, code, "PHP-CONSUME-001") == "C"
+
+
+NOT_PICKED = {
+    "a part of the query": CURL.format(f"'https://api.example.com/?q=' . {ASK}", ""),
+    "a part of the path": CURL.format(f"'https://api.example.com/' . {ASK}", ""),
+    "a relative address": f"echo Http::get('u?q=' . {ASK})->body();\n",
+    "a fixed address": CURL.format(HERE, ""),
+    "an address that is not known": CURL.format("$u", ""),
+    "a handle that is not known": "echo curl_exec($c);\n",
+    "a helper that sets the address": (f"function to($h) {{ curl_setopt($h, CURLOPT_URL, {ASK}); }}\n"
+                                       f"$c = curl_init({HERE});\nto($c);\necho curl_exec($c);\n"),
+    "a checked address": f"$u = {ASK};\nif (!filter_var($u, FILTER_VALIDATE_URL)) {{ exit; }}\n" + CURL.format("$u", ""),
+    "a proxy of the request": CURL.format(HERE, f"curl_setopt($c, CURLOPT_PROXY, {ASK});\n"),
+    "a base address of the request": f"echo Http::baseUrl({ASK})->get(config('a.path'))->body();\n",
+    "the certificate not checked": CURL.format(HERE, "curl_setopt($c, CURLOPT_SSL_VERIFYPEER, false);\n"),
+    "no check by a context": ("$x = stream_context_create(['ssl' => ['verify_peer' => false]]);\n"
+                              f"echo file_get_contents({HERE}, false, $x);\n"),
+    "a new handle under the name": (f"$c = curl_init({ASK});\ncurl_exec($c);\n" + CURL.format(HERE, "")),
+    "another handle under the name": f"$c = curl_init({ASK});\ncurl_exec($c);\n$c = make();\necho curl_exec($c);\n",
+    "a new address for the handle": (f"$c = curl_init({ASK});\ncurl_setopt($c, CURLOPT_URL, {HERE});\n"
+                                     "$r = curl_exec($c);\necho $r;\n"),
+    "a chosen server replied the address": (CURL.format(HERE, "") + "$d = curl_init(json_decode($r)->u);\n"
+                                            "echo curl_exec($d);\n"),
+}
+
+
+@pytest.mark.parametrize("code", NOT_PICKED.values(), ids=NOT_PICKED)
+def test_the_reply_of_any_other_server_is_for_review(tmp_path, code):
+    assert levels(tmp_path, code, "PHP-CONSUME-001") == "R"
+
+
+def _found(tmp_path, code):
+    (tmp_path / "z.php").write_text("<?php\n" + code, encoding="utf-8")
+    return scan(php.build(Path(str(tmp_path))))[0]      # build() keeps a model per object
+
+
+def test_the_cause_keeps_its_own_finding(tmp_path):
+    code = CURL.format(ASK, "curl_setopt($c, CURLOPT_SSL_VERIFYPEER, false);\n")
+    found = _found(tmp_path, code) + scan_php(tmp_path)
+    certain = {f.check_id for f in found if f.confidence is None}
+    assert {"SSRF-001", "PHP-012", "PHP-CONSUME-001"} <= certain
+
+
+def test_the_text_of_a_reply_for_review(tmp_path):
+    (said,) = [f.description for f in _found(tmp_path, CURL.format(HERE, "")) if f.check_id == "PHP-CONSUME-001"]
+    assert "the reply to curl_exec()" in said and "Check who chooses that server's address" in said
+    assert "certificate" in said and "who can save it" not in said
+
+
+STORED = {
+    "a record": "$row = $db->query('SELECT u FROM s')->fetchArray();\n" + CURL.format("$row['u']", ""),
+    "a column": "$u = $db->querySingle('SELECT u FROM s');\n" + CURL.format("$u", ""),
+    "a record, fetched plainly": ("$row = $db->query('SELECT u FROM s')->fetchArray();\n"
+                                  "echo file_get_contents('https://' . $row['u']);\n"),
+    "a reply of a stored server": ("$u = $db->querySingle('SELECT u FROM s');\n" + CURL.format("$u", "")
+                                   + "$d = curl_init(json_decode($r)->u);\necho curl_exec($d);\n"),
+}
+
+
+@pytest.mark.parametrize("code", STORED.values(), ids=STORED)
+def test_a_stored_address_says_to_check_who_can_save_it(tmp_path, code):
+    said = [f for f in _found(tmp_path, code) if f.check_id == "PHP-CONSUME-001"]
+    assert said and all("who can save it" in f.description and f.confidence == "REVIEW" for f in said)
+
+
+MIXED = {
+    "a reply before the request": CURL.format(HERE, "") + f"mysqli_query($db, 'SELECT ' . $r . {ASK});\n",
+    "a reply after the request": (f"$a = {ASK};\n" + CURL.format(HERE, "")
+                                  + "mysqli_query($db, 'SELECT ' . $a . $r);\n"),
+}
+
+
+@pytest.mark.parametrize("code", MIXED.values(), ids=MIXED)
+def test_request_data_beside_a_reply_stays_certain(tmp_path, code):
+    (f,) = [f for f in _found(tmp_path, code) if f.check_id == "SQLI-001"]
+    assert f.confidence is None and f.description.startswith(f"Request data from {ASK}")
+    assert "reply" not in f.description and "other source" not in f.description
 
 
 MADE = "$n = new NumberFormatter($_GET['l'], 2);\n"
@@ -455,189 +526,6 @@ HOSTILE = {
 @pytest.mark.parametrize("code", HOSTILE.values(), ids=HOSTILE)
 def test_a_formatter_that_may_give_back_a_text_of_the_client_stays_certain(tmp_path, code):
     assert "C" in levels(tmp_path, code, "PHP-XSS-001")
-
-
-CHECKING = {"a check left on": ("'verify' => true", "R"), "a check switched off": ("'verify' => false", "C"),
-            "a check set by a variable": ("'verify_peer' => $v", "C")}
-
-
-@pytest.mark.parametrize("option, level", CHECKING.values(), ids=CHECKING)
-def test_a_check_that_is_switched_off_anywhere_keeps_client_replies_certain(tmp_path, option, level):
-    code = f"$o = [{option}];\necho file_get_contents('https://api.example.com/x');\n"
-    assert levels(tmp_path, code, "PHP-CONSUME-001") == level
-
-
-# ------------------------------------------------------------------ a reply is lowered only by an accept-list
-
-ASK = "$c = curl_init(" + HERE + ");\n{}\n$r = curl_exec($c);\necho $r;\n"
-HANDLE = {
-    "harmless options": ("curl_setopt($c, CURLOPT_RETURNTRANSFER, true);\ncurl_setopt($c, \\CURLOPT_TIMEOUT, $t);\n"
-                         "curl_setopt($c, CURLOPT_HTTPHEADER, ['Accept: a/b', 'Authorization: Bearer ' . $k]);\n"
-                         "curl_setopt($c, CURLOPT_POSTFIELDS, $body);\ncurl_setopt($c, CURLOPT_SSL_VERIFYHOST, 2);", "R"),
-    "a test of the handle": ("if (!$c || $c === false) { exit; }\nif ($c) { $e = curl_error($c); }", "R"),
-    "a proxy of the request": (f"curl_setopt($c, CURLOPT_PROXY, {GET}['p']);", "C"),
-    "a fixed proxy": ("curl_setopt($c, CURLOPT_PROXY, 'p:1');", "C"),
-    "connect to": (f"curl_setopt($c, CURLOPT_CONNECT_TO, [{GET}['p']]);", "C"),
-    "resolve": (f"curl_setopt($c, CURLOPT_RESOLVE, [{GET}['p']]);", "C"),
-    "a port": (f"curl_setopt($c, CURLOPT_PORT, {GET}['p']);", "C"),
-    "a header that names the host": (f"curl_setopt($c, CURLOPT_HTTPHEADER, ['Host: ' . {GET}['h']]);", "C"),
-    "headers from a variable": ("curl_setopt($c, CURLOPT_HTTPHEADER, $h);", "C"),
-    "a method of the request": (f"curl_setopt($c, CURLOPT_CUSTOMREQUEST, {GET}['m']);", "C"),
-    "a callback": ("curl_setopt($c, CURLOPT_HEADERFUNCTION, 'f');", "C"),
-    "a numbered option": ("curl_setopt($c, 10004, $p);", "C"),
-    "options from an element": ("curl_setopt_array($c, $all['curl']);", "C"),
-    "spread options": ("curl_setopt_array($c, [CURLOPT_TIMEOUT => 1, ...$more]);", "C"),
-    "a parenthesized copy": (f"$h = ($c);\ncurl_setopt($h, CURLOPT_SSL_VERIFYPEER, false);", "C"),
-    "a ternary": (f"$h = $a ? $c : null;\ncurl_setopt($h, CURLOPT_URL, {GET}['u']);", "C"),
-    "a reference": (f"$h = &$c;\ncurl_setopt($h, CURLOPT_URL, {GET}['u']);", "C"),
-    "a copied handle": (f"$h = curl_copy_handle($c);\ncurl_setopt($h, CURLOPT_URL, {GET}['u']);", "C"),
-    "a foreach": (f"foreach ([$c] as $h) curl_setopt($h, CURLOPT_URL, {GET}['u']);", "C"),
-    "a closure": (f"$f = function () use ($c) {{ curl_setopt($c, CURLOPT_URL, {GET}['u']); }};\n$f();", "C"),
-    "an arrow function": (f"$f = fn() => curl_setopt($c, CURLOPT_URL, {GET}['u']);\n$f();", "C"),
-    "a variable variable": ("$$name = 1;", "C"),
-    "packed by name": ("$a = compact('c');", "C"),
-    "an include": ("require 'opts.php';", "C"),
-    "kept in a property": ("$this->handles[] = $c;", "C"),
-}
-
-
-@pytest.mark.parametrize("extra, level", HANDLE.values(), ids=HANDLE)
-def test_every_use_of_the_handle_is_read(tmp_path, extra, level):
-    assert levels(tmp_path, ASK.format(extra), "PHP-CONSUME-001") == level
-
-
-def _fn(body):
-    return "function f($x) {\n" + body + "}\n"
-
-
-PLACES = {
-    "a local of a function": (_fn(ASK.format("")), "R"),
-    "a global of a function": (_fn("global $c;\n" + ASK.format("")), "C"),
-    "a parameter": ("function f($c) { if (!$c) { $c = curl_init(" + HERE + "); } $r = curl_exec($c); echo $r; }\n", "C"),
-    "a static": (_fn("static $c;\n" + ASK.format("")), "C"),
-    "a top variable that a function takes": (f"function f() {{ global $c; curl_setopt($c, CURLOPT_URL, {GET}['u']); }}\n"
-                                             + ASK.format("f();"), "C"),
-    "a top variable through GLOBALS": (f"function f() {{ curl_setopt($GLOBALS['c'], CURLOPT_URL, {GET}['u']); }}\n"
-                                       + ASK.format("f();"), "C"),
-    "GLOBALS of another name": ("function f() { $GLOBALS['other'] = 1; }\n" + ASK.format("f();"), "R"),
-    "an address set later": (CURL.format(HERE, "") + f"curl_setopt($c, CURLOPT_URL, {GET}['u']);\ncurl_exec($c);\n", "R"),
-    "an address set later in a loop": ("$c = curl_init(" + HERE + ");\nforeach ($l as $i) { $r = curl_exec($c); echo $r;\n"
-                                       f"curl_setopt($c, CURLOPT_URL, {GET}['u']); }}\n", "C"),
-    "set later, in a loop that changes nothing else": (
-        "$c = curl_init(" + HERE + ");\nwhile ($x) { mysqli_query($db, curl_exec($c));\n"
-        f"curl_setopt($c, CURLOPT_URL, {GET}['u']); }}\n", "C"),
-    "a bad address before": (f"$c = curl_init();\ncurl_setopt($c, CURLOPT_URL, {GET}['u']);\n"
-                             f"curl_setopt($c, CURLOPT_URL, {HERE});\n$r = curl_exec($c);\necho $r;\n", "C"),
-    "an include before the handle": ("require 'setup.php';\n" + CURL.format(HERE, ""), "R"),
-    "an include after the last use": (CURL.format(HERE, "") + "require 'footer.php';\n", "R"),
-    "an include in the loop of the use": ("$c = curl_init(" + HERE + ");\nforeach ($l as $i) { $r = curl_exec($c); "
-                                          "echo $r; require 'o.php'; }\n", "C"),
-    "no address": ("$c = curl_init();\n$r = curl_exec($c);\necho $r;\n", "C"),
-    "two blocks of one name": (CURL.format(HERE, "") + CURL.format(HERE, ""), "R"),
-}
-
-
-@pytest.mark.parametrize("code, level", PLACES.values(), ids=PLACES)
-def test_the_handle_is_a_plain_local_variable(tmp_path, code, level):
-    assert levels(tmp_path, code, "PHP-CONSUME-001") == level
-
-
-OFF = {
-    "a key set in an array": "$o['ssl']['verify_peer'] = false;",
-    "verify in an array": "$o['verify'] = false;",
-    "the constant of the client": "$o = [RequestOptions::VERIFY => false];",
-    "an option of a context": "stream_context_set_option($x, 'ssl', 'verify_peer_name', false);",
-    "self signed": "$o = ['ssl' => ['allow_self_signed' => true]];",
-    "a curl option anywhere": "curl_setopt($other, CURLOPT_SSL_VERIFYPEER, $v);",
-}
-
-
-@pytest.mark.parametrize("line", OFF.values(), ids=OFF)
-def test_no_reply_is_lowered_where_a_certificate_check_is_touched(tmp_path, line):
-    (tmp_path / "other.php").write_text(f"<?php\n{line}\n", encoding="utf-8")
-    assert levels(tmp_path, CURL.format(HERE, ""), "PHP-CONSUME-001") == "C"
-    assert levels(tmp_path, f"echo file_get_contents({HERE});\n", "PHP-CONSUME-001") == "C"
-    assert levels(tmp_path, f"echo Http::get({HERE})->body();\n", "PHP-CONSUME-001") == "C"
-
-
-@pytest.mark.parametrize("line", ["$o['verify'] = true;", "$o = ['ssl' => ['verify_peer' => true, 'allow_self_signed' => false]];",
-                                  "curl_setopt($x, CURLOPT_SSL_VERIFYHOST, 2);", "if ($action === 'verify') {}"])
-def test_a_check_that_is_surely_on_changes_nothing(tmp_path, line):
-    (tmp_path / "other.php").write_text(f"<?php\n{line}\n", encoding="utf-8")
-    assert levels(tmp_path, CURL.format(HERE, ""), "PHP-CONSUME-001") == "R"
-
-
-GUZZLE = "$g = new \\GuzzleHttp\\Client({});\n"
-SAID = "echo $r->getBody();\n"
-CLIENTS = {
-    "the facade": (f"echo Http::get({HERE})->body();\n", "R"),
-    "a harmless chain": (f"echo Http::withToken($t)->timeout(3)->get({HERE}, $q)->body();\n", "R"),
-    "a plain client": (GUZZLE.format("") + f"$r = $g->get({HERE}, ['timeout' => 2, 'verify' => true]);\n" + SAID, "R"),
-    "a base address of the request": (f"echo Http::baseUrl({GET}['u'])->get(config('a.path'))->body();\n", "C"),
-    "a fixed base address": (f"echo Http::baseUrl('https://a.example.com')->get({HERE})->body();\n", "C"),
-    "options of the chain": (f"echo Http::withOptions(['proxy' => {GET}['p']])->get({HERE})->body();\n", "C"),
-    "a host header": (f"echo Http::withHeaders(['Host' => {GET}['h']])->get({HERE})->body();\n", "C"),
-    "a proxy in the call": (GUZZLE.format("") + f"$r = $g->get({HERE}, ['proxy' => {GET}['p']]);\n" + SAID, "C"),
-    "options that are not written": (GUZZLE.format("") + f"$r = $g->get({HERE}, $o);\n" + SAID, "C"),
-    "a client given options": (GUZZLE.format("$o") + f"$r = $g->get({HERE});\n" + SAID, "C"),
-    "a client with a base": (GUZZLE.format("['base_uri' => config('a')]") + f"$r = $g->get({HERE});\n" + SAID, "C"),
-    "a client that is passed on": (GUZZLE.format("") + f"prepare($g);\n$r = $g->get({HERE});\n" + SAID, "C"),
-    "a client of a caller": (f"function f(\\GuzzleHttp\\Client $g) {{ $r = $g->get({HERE});\n{SAID}}}\n", "C"),
-    "options for every client": ("Http::globalOptions($o);\n" + f"echo Http::get({HERE})->body();\n", "C"),
-    "a relative address": ("echo Http::get('u')->body();\n", "C"),
-    "a plain fetch": (f"echo file_get_contents({HERE});\n", "R"),
-    "a written context": (f"$x = stream_context_create(['http' => ['method' => 'GET', 'header' => 'apikey: ' . $k]]);\n"
-                          f"echo file_get_contents({HERE}, false, $x);\n", "R"),
-    "a proxy in the context": (f"$x = stream_context_create(['http' => ['proxy' => {GET}['p']]]);\n"
-                               f"echo file_get_contents({HERE}, false, $x);\n", "C"),
-    "a context from elsewhere": (f"echo file_get_contents({HERE}, false, $x);\n", "C"),
-    "a context that is changed": ("$x = stream_context_create([]);\nprepare($x);\n"
-                                  f"echo file_get_contents({HERE}, false, $x);\n", "C"),
-    "a default context": (f"stream_context_set_default($o);\necho file_get_contents({HERE});\n", "C"),
-}
-
-
-@pytest.mark.parametrize("code, level", CLIENTS.values(), ids=CLIENTS)
-def test_every_use_of_the_client_is_read(tmp_path, code, level):
-    assert levels(tmp_path, code, "PHP-CONSUME-001") == level
-
-
-STORED = {
-    "a record": "$row = $db->query('SELECT u FROM s')->fetchArray();\n" + CURL.format("$row['u']", ""),
-    "a column, trimmed": "$u = $db->querySingle('SELECT u FROM s');\n" + CURL.format("rtrim($u, '/') . '/x'", ""),
-    "a record, fetched plainly": "$row = $db->query('SELECT u FROM s')->fetchArray();\necho file_get_contents('https://' . $row['u']);\n",
-    "a reply of a stored server": ("$u = $db->querySingle('SELECT u FROM s');\n" + CURL.format("$u", "")
-                                   + "$d = curl_init(json_decode($r)->u);\necho curl_exec($d);\n"),
-}
-
-
-def _consume(tmp_path, code):
-    (tmp_path / "z.php").write_text("<?php\n" + code, encoding="utf-8")
-    found, _ = scan(php.build(Path(str(tmp_path))))      # build() keeps a model per object
-    return [f.description for f in found if f.check_id == "PHP-CONSUME-001"]
-
-
-@pytest.mark.parametrize("code", STORED.values(), ids=STORED)
-def test_a_stored_address_says_to_check_who_can_save_it(tmp_path, code):
-    said = _consume(tmp_path, code)
-    assert said and all("who can save it" in text for text in said)
-
-
-def test_a_written_address_is_not_called_stored(tmp_path):
-    said = _consume(tmp_path, CURL.format(HERE, ""))
-    assert said and "who can save it" not in said[0]
-
-
-ASKED = {
-    "a key of the request": "getenv($_GET['k'])",
-    "a header by a part of the request": "getenv('HTTP_' . $_GET['k'])",
-    "what an unknown function gives": "choose($db->querySingle('SELECT u FROM s'))",
-}
-
-
-@pytest.mark.parametrize("address", ASKED.values(), ids=ASKED)
-def test_an_address_that_is_not_known_to_be_the_apps_stays_certain(tmp_path, address):
-    assert levels(tmp_path, CURL.format(address, ""), "PHP-CONSUME-001") == "C"
 
 
 # ------------------------------------------------------------------ a check is one by which function it is
@@ -698,12 +586,6 @@ HELD = {
                                                     "add($db, 't', $o);\n", GET=GET), "SQLI-001", "C"),
     "escaped, then a part of them": (f"echo implode(',', array_slice(array_map('htmlspecialchars', {GET}['a']), 0, 3));\n",
                                      "PHP-XSS-001", ""),
-    "a setting and something unknown": (CURL.format("str_replace('a', $u, getenv('X'))", ""), "PHP-CONSUME-001", "C"),
-    "gathered with something unknown": (
-        "$s = getenv('X');\nforeach ($l as $i) { $s .= $u; }\n" + CURL.format("$s", ""), "PHP-CONSUME-001", "C"),
-    "one of two addresses": (CURL.format("$a ? 'https://a.example.com/' : $u", ""), "PHP-CONSUME-001", "C"),
-    "a reply beside the request": (CURL.format(HERE, "") + f"mysqli_query($db, 'SELECT ' . $r . {GET}['a']);\n",
-                                   "SQLI-001", "C"),
 }
 
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
-from checks.php.tables import (ALL_USES, CODE_OPTIONS, OBJECT_MARKS, OWN_REPLY, REPLY, SAFE_PROGRAMS,
+from checks.php.tables import (ALL_USES, CHOSEN_REPLY, CODE_OPTIONS, OBJECT_MARKS, REPLY, SAFE_PROGRAMS,
                                SHELL_CODE, SHELLS, SQL_TEXT, Use)
 
 TAINTED, PLAIN, UNKNOWN_STATE = "tainted", "plain", "unknown"
@@ -72,10 +72,10 @@ _NO_LINK = re.compile(r"php://input\b|\$_SERVER\['HTTP_(?!REFERER|HOST|COOKIE)")
 
 def reach(source: str | None) -> int:
     """Who chooses what comes from a source: 0 any site that the user opens, 1 the client itself, 2 another server,
-    3 a server that the app chose."""
-    if (source or "").startswith(OWN_REPLY):
-        return 3
-    return 2 if (source or "").startswith(REPLY) else 1 if _NO_LINK.match(source or "") else 0
+    3 a server that the request is not known to choose."""
+    if (source or "").startswith(CHOSEN_REPLY):
+        return 2
+    return 3 if (source or "").startswith(REPLY) else 1 if _NO_LINK.match(source or "") else 0
 
 
 def easiest(values) -> tuple[str | None, bool]:

@@ -8,6 +8,7 @@ from checks.php import files, rules_uses, rules_xss, tables
 from checks.php.flow import CANDIDATES, Hit, Use
 from checks.php.order import bundled, guessed, ordered
 from checks.php.project import Project
+from checks.php.sinks import unchosen_reply
 from checks.php.summaries import Engine, at, depth_limit
 from checks.php.values import TAINTED, const_text, is_built, judge
 from core.models import Finding
@@ -29,7 +30,7 @@ _RULES = {
 def level(hit: Hit) -> str | None:
     """"certain", "review", "counted" (only in a note), "grouped" (one finding for a file) or None."""
     found = _level(hit)
-    return "review" if found == "certain" and rules_uses.own_reply_only(hit) else found
+    return "review" if found == "certain" and rules_uses.unchosen_only(hit) else found
 
 
 def _level(hit: Hit) -> str | None:
@@ -70,8 +71,9 @@ def _order(source: str) -> tuple:
 
 def _sources(hit: Hit, rel: str) -> list[str]:
     """The request values that certainly reach the call, each with its file; `rel` is that of the walked function."""
-    return [at(leaf.source or "the request", rel) for leaf, soft in judge(hit.value, hit.use)
-            if leaf.state == TAINTED and not soft]
+    found = [leaf.source for leaf, soft in judge(hit.value, hit.use) if leaf.state == TAINTED and not soft]
+    found = [s for s in found if not unchosen_reply(s)] or found    # what makes it certain, where something does
+    return [at(source or "the request", rel) for source in found]
 
 
 def _reads(sources: list) -> list:
@@ -131,12 +133,14 @@ def _text(hit: Hit, found: str, rel: str, sources: list) -> str:
         more = f" (and {others} other source{'' if others == 1 else 's'})" if others else ""
         source = _near(sources[0], hit)
         return f"{origin_of} {source}{more}{way or _comma(source)} reaches {where} as {phrase}."
-    if rules_uses.own_reply_only(hit):
+    if rules_uses.unchosen_only(hit):
         labels = [leaf.source or "" for leaf, soft in bad if leaf.state == TAINTED and not soft]
         stored = next((x for x in labels if x.startswith(tables.STORED_REPLY)), None)
         source = _near(sources[0] if stored is None else at(stored, rel), hit)
-        check = ("The app chose that server itself; check what it may answer with." if stored is None else
-                 "The app stores the address of that server; check who can save it, and what the server may answer with.")
+        check = ("Check who chooses that server's address, whether its certificate is checked, and what it may answer "
+                 "with." if stored is None else
+                 "The app stores all or part of that server's address; check who can save it, whether the server's "
+                 "certificate is checked, and what it may answer with.")
         return f"{origin_of} {source}{way or _comma(source)} reaches {where} as {phrase}. {check}"
     tainted, soft = next(((leaf, soft) for leaf, soft in bad if leaf.state == TAINTED), (None, False))
     if tainted is not None:
