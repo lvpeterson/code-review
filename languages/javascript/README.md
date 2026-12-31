@@ -178,7 +178,7 @@ no framework is detected at all.
   positive login test. Middleware that denies only for some requests (some methods or paths, an
   optional token, an environment switch) is `unknown`.
 - **Project-wide findings** (JS-AUTHZ-002, JS-CFG-001, the injection and
-  address rules, JS-NODE-001) are reported
+  address rules, the output and log rules, JS-NODE-001) are reported
   once, by the first JavaScript analyzer that runs in the scan (also under a forced
   `--framework`). Route findings
   (JS-AUTHZ-001, IDOR-001) go to the analyzer owning the route.
@@ -468,6 +468,7 @@ slow (3,000 methods in one class, or 1,500 documentation mounts, take 10 to 15 s
 - **JS-INJ-001 to -005 and -007**: see "Injection rules".
 - **IDOR-001**: id-like path or body parameter, as for the other languages.
 - **JS-PATH-001, JS-SSRF-001, JS-REDIR-001, JS-INJ-006**: see "Places and addresses".
+- **JS-XSS-001, JS-XSS-002, JS-LOG-001**: see "Output and logs".
 
 A crash in one rule module does not stop the scan: it becomes a scan note
 (`<module> failed (<Type>); its findings are missing`).
@@ -531,6 +532,32 @@ Not covered: the data flow does not see calls on a Koa or Hono context (`ctx.red
 `c.header`), so their redirects are listed as untraced and their headers are not listed; browser redirects
 (`location.href`); headers given to a `Response` constructor or to `res.headers.set`; an archive entry
 name handed to another function.
+
+## Output and logs (data flow)
+
+The same data-flow analysis (`checks/jsengine/taint_tables_output.py`, `checks/jsengine/rules_output.py`).
+Server code only.
+
+- **JS-XSS-001** request data in an HTML response. HTML is: a type that says so, Express `res.send(string)`
+  with no type, a Koa body that starts with `<`, Hono `c.html`, a `Response` with an HTML header. JSON,
+  `text/plain`, redirects, files and objects (literals, whole `req.body`/`req.query`, database lookups on a
+  model or `prisma`) are not reported. `write`/`end` with no type, and a type that cannot be read, are
+  `REVIEW`. JSX, Hono's `html` tag, `escape-html`, `he`, `lodash.escape`, `validator.escape`, DOMPurify,
+  `sanitize-html`, `xss` and `encodeURIComponent` count as escaping (wherever the value is then put).
+  `dangerouslySetInnerHTML` that visibly reads the request is `REVIEW`. A value that was not traced is
+  listed only when it is put into text with a tag in it.
+- **JS-XSS-002** unescaped template output: ejs `<%- %>`, handlebars and mustache `{{{ }}}` and `{{& }}`,
+  pug `!=` and `!{}`, nunjucks `| safe` or autoescape off. A render call with request data under a name the
+  template (or one it includes) writes this way is one finding at the call. Other unescaped outputs are
+  one `REVIEW` for each template; include, partial, layout and `body` calls are quiet. Vendored,
+  generated, linked, minified and large files are not read.
+- **JS-LOG-001** (`low`) log injection: `console`, `log4js`, Nest's `Logger`, and `winston` when the project
+  sets up a text format. There is one finding for each file, which lists the other lines. Quiet: pino,
+  bunyan and the Fastify and request loggers (JSON), objects and whole request parts, `JSON.stringify`,
+  headers and the address (no line break can be in them), and values that were not traced.
+
+Not covered: browser DOM sinks, `res.locals` in templates, values that reach `dangerouslySetInnerHTML`
+through a function or component, template engines not named above, and `pino-pretty`.
 
 ## What still needs a human
 
