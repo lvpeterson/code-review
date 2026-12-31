@@ -30,6 +30,7 @@ _PASS = {"valueOf", "slice", "at", "get", "getAll", "entries", "values", "keys",
 # methods whose callback decides which elements count
 _PICKS = {"find", "findLast", "findIndex", "findLastIndex", "some", "every", "filter"}
 _TESTS = {"includes", "indexOf", "lastIndexOf", "startsWith", "endsWith", "test", "search", "has", "localeCompare"}
+_FOLDS = {"reduce", "reduceRight"}
 _STORES = {"push", "unshift", "add", "set", "append", "splice", "fill"}
 _EACH = {"map", "flatMap", "forEach", "filter", "find", "findLast", "some", "every", "findIndex", "sort"}
 _NUMERIC = {"Number", "parseInt", "parseFloat", "Boolean", "BigInt", "isNaN", "isFinite", "Symbol",
@@ -395,10 +396,13 @@ class Calls:
             else:
                 fnv = self.member(frame, recv, prop)
                 stored = recv.fields or {}
-                if prop in _STORES | _EACH | _PASS and "*" in stored and prop not in stored:
+                if prop in _STORES | _EACH | _PASS | _FOLDS and "*" in stored and prop not in stored:
                     # `cache.get(k)` calls the Map, not the package object that is kept in it
-                    own = recv.with_(fields={k: v for k, v in stored.items() if k != "*"})
-                    fnv = fnv.with_(syms=self.member(frame, own, prop).syms)
+                    own = self.member(frame, recv.with_(fields={k: v for k, v in stored.items() if k != "*"}), prop)
+                    fnv = fnv.with_(syms=own.syms)
+                    if recv.closed and all(k == "*" or k.isdigit() for k in stored):
+                        # and on a list, not one of the functions kept in it
+                        fnv = fnv.with_(funcs=own.funcs)
             recv = solver.poisoned(state, recv)
         else:
             fnv = solver.eval(frame, state, callee)
@@ -586,7 +590,7 @@ class Calls:
                 got = _shifted(recv) if prop in ("filter", "sort") else recv
                 return V.doubt(got, f"it is picked by a function given to `{prop}` on line {line}")
             return V.CONST
-        if prop in ("reduce", "reduceRight") and first.funcs:
+        if prop in _FOLDS and first.funcs:
             start = args[1] if len(args) > 1 else V.CONST
             return V.join(start, V.join_all(
                 self.apply(frame, state, f, [start, V.elements(recv)], line, name, e) for f in first.funcs))
@@ -605,7 +609,7 @@ class Calls:
             if recv.fields is None:
                 return _shifted(recv.with_(lit=V.NOT_LITERAL))
             # the positions shift
-            return V.Val(recv.traces, recv.unk, fields={"*": V.join_all(recv.fields.values())})
+            return recv.with_(fields={"*": V.join_all(recv.fields.values())}, lit=V.NOT_LITERAL)
         if prop in ("reverse", "sort", "toSorted", "toReversed", "toSpliced") and recv.obj is None:
             if any(t.src[0] == "p" for t in recv.traces.values()):
                 return _shifted(recv)

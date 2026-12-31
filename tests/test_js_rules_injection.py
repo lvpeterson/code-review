@@ -701,3 +701,31 @@ def test_apply_with_spread_arguments_hands_on_the_list(tmp_path, js_mode, run, a
     setup = "function sh(x) { exec(x); }\n" + run
     _judged(tmp_path / "request", js_mode, setup, around % "null, [req.body.a]", "REVIEW")
     assert not _scan(tmp_path / "fixed", _HELPED + setup, around % "null, ['ls']")
+
+
+_LISTED = "function sh(r) { exec(r.body.c); }\nfunction other(r) {}\n"
+
+
+@pytest.mark.parametrize("call", [
+    "mws.slice(1).forEach((h) => h(req));",
+    "mws.slice(1).map((h) => h(req));",
+    "mws.slice(1).reduce((x, h) => h(req), 1);",
+    "mws.slice().forEach((h) => h(req));",
+    "mws.slice(1).slice(0).forEach((h) => h(req));",
+    "[other, sh].slice(1).forEach((h) => h(req));",
+    "mws.push(other); mws.slice(1).forEach((h) => h(req));",
+    "for (const h of mws.slice(1)) h(req);",
+    "mws.slice(1)[0](req);",
+])
+def test_a_slice_of_a_list_of_handlers_is_not_quiet(tmp_path, js_mode, call):
+    found = _scan(tmp_path, _HELPED + _LISTED + "const mws = [other, sh];", call)
+    assert [f.check_id for f in found] == ["JS-INJ-003"]
+
+
+@pytest.mark.parametrize("body,want", [
+    ("const l = ['a']; l.push(req.body.a); exec(l.slice(1).join(' '));", "JS-INJ-003"),
+    ("[req.body.a, 'b'].slice(0).forEach((x) => exec(x));", "JS-INJ-003"),
+    ("['a', 'b'].slice(1).forEach((x) => exec(x));", None),
+])
+def test_a_slice_of_a_list_of_data(tmp_path, js_mode, body, want):
+    _judged(tmp_path, js_mode, "", body, want)
