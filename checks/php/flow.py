@@ -2155,6 +2155,16 @@ class _Walker(Sinks):
             return join(there, missing), epoch
         return join(a[0], b[0]), min(a[1], b[1])
 
+    def _fall_in(self, mark, falls: dict) -> None:
+        """Joins the way from the case above, which the label says nothing about, to the way through the label."""
+        labelled = self.env.changes(mark)
+        self.env.revert(mark)
+        for name in [*falls, *(n for n in labelled if n not in falls)]:
+            before = self.env.data.get(name)
+            joined = self._join_entries(name, falls.get(name, before), labelled.get(name, before))
+            if joined is not None:
+                self.env.set(name, joined)
+
     def _type_asked(self, condition: Node | None) -> str | None:
         """`$v` of `switch (gettype($v))` and `switch ($t = gettype($v))`."""
         node = _bare(condition)
@@ -2172,7 +2182,7 @@ class _Walker(Sinks):
         yield self.visit(condition)
         branches, falls, default = [], None, False
         # `case` compares loosely, so what a written-out label lets through is not certain either way
-        key, from_default = self._guard_key(condition), False
+        key = self._guard_key(condition)
         typed, numeric, open_ = self._type_asked(condition), False, False    # open_: the case above goes on
 
         def run(statements):
@@ -2187,16 +2197,12 @@ class _Walker(Sinks):
                 cases[-1][1].append(part)
         for case, extras in cases:
             mark = self.env.mark()
-            if falls:
-                for name, entry in falls.items():
-                    joined = self._join_entries(name, entry, self.env.data.get(name))
-                    if joined is not None:
-                        self.env.set(name, joined)
             default |= case.type == "default_statement"
-            from_default = case.type == "default_statement" or bool(falls) and from_default
             label = case.child_by_field_name("value")
-            if key and not from_default and self._is_constant(label):
+            if key and self._is_constant(label):
                 self.apply([(key, condition, "maybe")], False)
+            if falls is not None:
+                self._fall_in(mark, falls)
             if typed:       # every way into this case is one of the types that only a number or a boolean has
                 numeric = (label is not None and label.type in ("string", "encapsed_string")
                            and self.text(label)[1:-1] in _NUMBER_NAMES and (numeric or not open_))

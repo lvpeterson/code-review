@@ -408,6 +408,15 @@ FALLING = {
     "another variable, nothing named is switched": (falling("$y .= 'x';", q(SEL + '$y"'), subject="f()"), "C"),
     "the switched value": (falling("$y .= 'x';", q(SEL + '$s"')), "R"),
     "the switched value, a case later": (falling("$y .= 'x';", "", q(SEL + '$s"')), "R"),
+    # what the case above passes on is proven on its own path, whatever the label says of the other
+    "the switched value, taken again in the case above": (falling("$s = $_GET['z'];", q(SEL + '$s"')), "C"),
+    "the switched value, after the default": (
+        "$s = $_GET['s'];\n" + "switch ($s) { default: $y = 1; case 'b': " + q(SEL + '$s"') + " }\n", "C"),
+    "the switched value, after an empty default": ("$s = $_GET['s'];\n" + "switch ($s) { default: case 'b': " + q(SEL + '$s"') + " }\n", "C"),
+    "the switched value, after another label": ("$s = $_GET['s'];\n" + "switch ($s) { case 'x': case 'b': " + q(SEL + '$s"') + " }\n", "R"),
+    "the switched value, after a default that ends": (
+        "$s = $_GET['s'];\n" + "switch ($s) { default: exit; case 'b': " + q(SEL + '$s"') + " }\n", "R"),
+    "the switched value, set to text in the case above": (falling("$s = 'x';", q(SEL + '$s"')), "R"),
 }
 
 
