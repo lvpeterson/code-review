@@ -3,7 +3,8 @@ JAVA-CFG-004 (dev features), JAVA-CSRF-001, JAVA-INV-001 (API docs, GraphiQL, in
 JAVA-INV-002 (old API versions, debug controllers) and JAVA-CRY-002 (HSTS or TLS off).
 
 A finding is certain only when the code or a production setting shows it. Values of dev, test and local
-profiles are left out (`Config.get`), and so is code under a `@Profile` that production does not match.
+profiles are left out (`Config.get`), and so is code under a `@Profile` of those names. A profile with any
+other name (prd, cloud ...) may be the production one: what only it shows is REVIEW.
 """
 from __future__ import annotations
 
@@ -29,7 +30,11 @@ _MVC_NS = "http://www.springframework.org/schema/mvc"
 _PLACEHOLDER = re.compile(r"\$\{([^:{}]+)(?::([^{}]*))?\}")
 _ANY_HOST = re.compile(r"(?:[a-z]+|\*)://\*(?::(?:\*|\d+|\[\*\]))?")
 _SENSITIVE = ("env", "heapdump", "threaddump", "configprops", "beans", "mappings", "loggers", "httptrace",
-              "httpexchanges", "shutdown", "jolokia", "gateway", "logfile", "sessions")
+              "httpexchanges", "shutdown", "jolokia", "gateway", "logfile", "sessions", "refresh", "restart",
+              "auditevents", "conditions", "startup", "flyway")
+_OFF_BY_DEFAULT = ("shutdown", "restart")
+_NONPROD = re.compile(r"(?:.*[-_.])?(?:dev|devel|develop|development|test|tests|testing|unittest|junit|it|"
+                      r"local|localhost|ci|e2e|mock)(?:[-_.].*)?")
 _SEVERE = {"env", "heapdump", "shutdown", "jolokia", "gateway", "*"}
 _OTHER_SECURITY = ("shiro", "sa-token", "keycloak", "pac4j", "apereo", "cas-client")
 _BOOT_1 = re.compile(r"spring-boot-starter-parent</artifactId>\s*<version>1\.|springBootVersion\s*=\s*['\"]1\.")
@@ -37,15 +42,65 @@ _VERSION = re.compile(r"v(\d{1,3})")
 _DEBUG_NAME = re.compile(r"Debug|^Test[A-Z]|Test(?:Controller|Resource|Servlet|Api|Endpoint)$")
 
 
-def check(model, routes) -> list:
+def _run(model, routes, checks) -> list:
     out: list = []
-    for name, fn in (("CORS", _cors), ("CSRF", _csrf), ("security header", _headers),
-                     ("TLS", _tls), ("actuator", _actuator), ("dev feature", _dev),
-                     ("API inventory", _inventory)):
+    for name, fn in checks:
         try:
             out.extend(fn(model, routes))
         except Exception as exc:  # noqa: BLE001  (one rule crashing must not hide the others)
             _failed(model, f"configuration check ({name})", exc)
+    return out
+
+
+def _key(f) -> tuple:
+    return f.check_id, f.file, f.line
+
+
+def _other_profiles(model, routes, out: list) -> None:
+    """Settings of a profile that may or may not be production: what only they show is added as REVIEW,
+    and a finding that an active profile takes away is not certain."""
+    names: set[str] = set()
+    active: set[str] = set()
+    for mod in model.modules:
+        config = _config(model, mod)
+        for cv in config.entries():
+            names.update(_profile_names(cv.profile))
+        for key in ("spring.profiles.active", "spring.profiles.include"):
+            active.update(p.lower() for p in _items(config, key)[0])
+    # only the rules that read settings
+    checks = (("CORS", _cors), ("TLS", _tls), ("actuator", _actuator), ("dev feature", _dev),
+              ("API inventory", lambda m, _r: _api_docs(m)))
+    base = {_key(f) for f in out}
+    for name in sorted(names):
+        model.cache["config_profile"] = name
+        try:
+            extra = _run(model, routes, checks)
+        finally:
+            del model.cache["config_profile"]
+        note = f' This comes from the "{name}" profile; check whether production runs it.'
+        for f in extra:
+            if _key(f) not in base:
+                base.add(_key(f))
+                f.confidence = "REVIEW"
+                f.description += note
+                out.append(f)
+        if name in active:
+            there = {_key(f) for f in extra}
+            for f in out:
+                if f.confidence is None and _key(f) not in there and f.check_id in (
+                        "JAVA-CFG-001", "JAVA-CFG-003", "JAVA-CFG-004"):
+                    f.confidence = "REVIEW"
+                    f.description += f' The active profile "{name}" may change this.'
+
+
+def check(model, routes) -> list:
+    out = _run(model, routes, (("CORS", _cors), ("CSRF", _csrf), ("security header", _headers),
+                               ("TLS", _tls), ("actuator", _actuator), ("dev feature", _dev),
+                               ("API inventory", _inventory)))
+    try:
+        _other_profiles(model, routes, out)
+    except Exception as exc:  # noqa: BLE001
+        _failed(model, "configuration check (other profiles)", exc)
     seen, unique = set(), []
     for f in sorted(out, key=lambda f: f.confidence is not None):   # a certain one wins its place
         key = (f.check_id, f.file, f.line)
@@ -86,6 +141,59 @@ def _at(model, rel: str, start: int, token: str, span: int = 60) -> int:
     return start
 
 
+def _profile_names(expr: str | None) -> list[str]:
+    """The names in a profile expression that does not match "prod" and may still be a production profile."""
+    if not expr or "!" in expr or appconfig._profile_matches(expr):
+        return []
+    tokens = [t.lower() for t in re.findall(r"[^\s,;|&()]+", expr)]
+    unknown = [t for t in tokens if not _NONPROD.fullmatch(t)]
+    return [] if "&" in expr and len(unknown) < len(tokens) else unknown
+
+
+_LIBRARY_HEADERS = ("org.springframework.http.HttpHeaders", "com.google.common.net.HttpHeaders",
+                    "io.netty.handler.codec.http.HttpHeaderNames", "jakarta.ws.rs.core.HttpHeaders")
+_HEADER_CONSTANTS = {"ACCESS_CONTROL_ALLOW_ORIGIN": "Access-Control-Allow-Origin",
+                     "ACCESS_CONTROL_ALLOW_CREDENTIALS": "Access-Control-Allow-Credentials",
+                     "ORIGIN": "Origin"}
+_CORS_CONFIGURATION = ("org.springframework.web.cors.CorsConfiguration",)
+
+
+def _library_constant(body, expr) -> tuple[str, bool] | None:
+    """(value, owner proven) of a header name or wildcard constant of a library."""
+    if not isinstance(expr, dict) or expr.get("k") not in ("name", "field"):
+        return None
+    if expr["k"] == "name":
+        name = expr["id"]
+        owners = [i.rsplit(".", 1)[0] for i in body.f.static_imports if i.rsplit(".", 1)[-1] in (name, "*")]
+    else:
+        name, parts, obj = expr.get("name"), [], expr.get("obj")
+        while isinstance(obj, dict) and obj.get("k") == "field":
+            parts.append(obj["name"])
+            obj = obj.get("obj")
+        if not isinstance(obj, dict) or obj.get("k") != "name":
+            return None
+        owner = ".".join([obj["id"], *reversed(parts)])
+        owners = [owner] if "." in owner else sorted(_qualified(body.f, owner)) or [owner]
+    norm = {sites._norm(o) for o in owners}
+    if name == "ALL":
+        return ("*", True) if norm & set(_CORS_CONFIGURATION) else None
+    if name not in _HEADER_CONSTANTS:
+        return None
+    proven = bool(norm & set(_LIBRARY_HEADERS))
+    if not proven and (name == "ORIGIN" and not any(o.endswith(("HttpHeaders", "HttpHeaderNames")) for o in norm)):
+        return None
+    return _HEADER_CONSTANTS[name], proven
+
+
+def _values(model, body, expr) -> tuple[list[str] | None, bool]:
+    """(the strings of an expression or None, proven), library constants included."""
+    got = sites.strings(body, expr, model)
+    if got is not None:
+        return got, True
+    constant = _library_constant(body, expr)
+    return ([constant[0]], constant[1]) if constant else (None, False)
+
+
 def _scope(model, body) -> str:
     """'prod', 'nonprod' (a `@Profile` production does not match) or 'conditional'."""
     anns = list(body.m.annotations)
@@ -102,7 +210,9 @@ def _scope(model, body) -> str:
             if not values:
                 state = "conditional"
             elif not any(appconfig._profile_matches(v) for v in values):
-                return "nonprod"
+                if not any(_profile_names(v) for v in values):
+                    return "nonprod"
+                state = "conditional"
         elif name.startswith("Conditional"):
             state = "conditional"
     return state
@@ -133,17 +243,42 @@ def _branches(body) -> set[int]:
     return cache
 
 
+def _condition_names(condition) -> set[str]:
+    """The variables a condition reads; a class named to call a static method is not one."""
+    nodes = list(sites.walk(condition))
+    static = set()
+    for n in nodes:
+        obj = n.get("obj") if n.get("k") == "call" else None
+        if isinstance(obj, dict) and str(obj.get("id") or obj.get("name") or "")[:1].isupper():
+            while isinstance(obj, dict) and obj.get("k") == "field":     # a qualified class name
+                obj = obj.get("obj")
+            static.add(id(obj))
+    return {n["id"] for n in nodes if n.get("k") == "name" and id(n) not in static}
+
+
+def _guards(body) -> dict[int, set]:
+    """id(call node) -> what the conditions around it read; None stands for a loop or switch."""
+    cache = getattr(body, "_guards", None)
+    if cache is None:
+        cache = body._guards = {}
+        stack = [(body.m.body or [], frozenset())]
+        while stack:
+            n, around = stack.pop()
+            if isinstance(n, list):
+                stack.extend((x, around) for x in n)
+            elif isinstance(n, dict):
+                if n.get("k") == "call" and around:
+                    cache[id(n)] = around
+                if n.get("k") in ("if", "switch", "cond", "for", "foreach", "while"):
+                    names = _condition_names(n.get("c")) if n.get("k") == "if" else set()
+                    around = around | (frozenset(names) if names else frozenset([None]))
+                stack.extend((v, around) for v in n.values() if isinstance(v, (dict, list)))
+    return cache
+
+
 def _only_tests(body, node, name: str | None) -> bool:
     """Every condition around `node` looks at the variable `name` and nothing else."""
-    if name is None:
-        return False
-    for n in sites.walk(body.m.body or []):
-        if n.get("k") in ("if", "switch", "cond", "for", "foreach", "while") \
-                and any(x is node for x in sites.walk(n)):
-            names = {x["id"] for x in sites.walk(n.get("c")) if x.get("k") == "name"}
-            if n.get("k") != "if" or names != {name}:
-                return False
-    return True
+    return name is not None and _guards(body).get(id(node), frozenset()) <= {name}
 
 
 def _sure(model, body, node) -> bool | None:
@@ -246,7 +381,27 @@ def _any_rel(mod) -> str:
 
 
 def _config(model, mod):
-    return model.config_for(_any_rel(mod))
+    return _config_at(model, _any_rel(mod))
+
+
+def _config_at(model, rel: str):
+    """The production settings; while `config_profile` is set, that profile's settings come on top."""
+    config = model.config_for(rel)
+    name = model.cache.get("config_profile")
+    if name is None:
+        return config
+    cache = model.cache.setdefault("config_overlays", {})
+    key = (model.module_of(rel).dir, name)
+    if key not in cache:
+        base, extra = [], []
+        for entry in config._entries:
+            nk, cv, applies, src = entry
+            if not applies and name in _profile_names(cv.profile):
+                extra.append((nk, cv, True, src))
+            else:
+                base.append(entry)
+        cache[key] = appconfig.Config(_entries=base + extra)
+    return cache[key]
 
 
 def _value(cv) -> tuple[str | None, bool]:
@@ -317,8 +472,31 @@ def _xml(model) -> list[tuple[str, list]]:
             except (expat.ExpatError, OSError):
                 model.notes.append(f"{rel} is not readable XML; its security settings were not checked")
                 continue
-            cached.append((rel, elements))
+            cached.append((rel, _by_profile(elements)))
     return cached
+
+
+def _by_profile(elements: list) -> list:
+    """Without the elements under `<beans profile>` of a dev or test name; those of another profile are
+    marked `#cond`."""
+    out: list = []
+    where: list[int] = []               # old index -> new index, -2 when left out
+    for ns, name, attrs, line, parent in elements:
+        up = where[parent] if parent >= 0 else -1
+        conditional = up >= 0 and "#cond" in out[up][2]
+        if up != -2 and name == "beans" and attrs.get("profile"):
+            values = [v for v in re.split(r"[,;\s]+", attrs["profile"]) if v]
+            if values and not any(appconfig._profile_matches(v) for v in values):
+                if any(_profile_names(v) for v in values):
+                    conditional = True
+                else:
+                    up = -2
+        if up == -2:
+            where.append(-2)
+            continue
+        where.append(len(out))
+        out.append((ns, name, {**attrs, "#cond": "1"} if conditional else attrs, line, up))
+    return out
 
 
 def _xml_chains(model):
@@ -409,6 +587,9 @@ def _expr_origins(model, site, expr) -> tuple[list[str], bool, bool]:
     body = site.body
     env = security_spring._local_env(body.m)
     expr = security_spring._normalize(expr, env)
+    if isinstance(expr, dict) and expr.get("k") == "call" and expr["name"] == "split" \
+            and [sites.literal(a) for a in expr.get("args") or []] == [","] and expr.get("obj") is not None:
+        expr = security_spring._normalize(expr["obj"], env)
     if isinstance(expr, dict) and expr.get("k") == "call" and (
             expr["name"] in ("singletonList", "singleton")
             or (expr.get("obj") is None and expr["name"] in ("asList", "of")
@@ -432,7 +613,7 @@ def _expr_origins(model, site, expr) -> tuple[list[str], bool, bool]:
         m = _PLACEHOLDER.fullmatch(got[0]) if got and len(got) == 1 else None
         if m is None:
             return [], True, False
-        cv = model.config_for(body.f.path).get(m.group(1))
+        cv = _config_at(model, body.f.path).get(m.group(1))
         if cv is not None:
             text, literal = _value(cv)
         else:
@@ -440,8 +621,8 @@ def _expr_origins(model, site, expr) -> tuple[list[str], bool, bool]:
         if text is None:
             return [], True, False
         return [p.strip() for p in text.split(",") if p.strip()], False, literal
-    got = sites.strings(site, expr, model)
-    return (got, False, True) if got is not None else ([], True, False)
+    got, proven = _values(model, site.body, expr)
+    return (got, False, proven) if got is not None else ([], True, False)
 
 
 def _bool(expr) -> bool | None:
@@ -578,13 +759,13 @@ def _header_writes(model):
     for s in sites.sites(model, *_HEADER_WRITES):
         if s.name.startswith("setAccessControl"):
             if len(s.args) == 1:
-                yield s, _ALLOW_ORIGIN if s.name.endswith("Origin") else _ALLOW_CREDENTIALS, s.args[0]
+                yield s, _ALLOW_ORIGIN if s.name.endswith("Origin") else _ALLOW_CREDENTIALS, s.args[0], True
             continue
         if len(s.args) != 2:
             continue
-        got = sites.strings(s, s.args[0], model)
+        got, proven = _values(model, s.body, s.args[0])
         if got and len(got) == 1 and got[0].lower() in (_ALLOW_ORIGIN, _ALLOW_CREDENTIALS):
-            yield s, got[0].lower(), s.args[1]
+            yield s, got[0].lower(), s.args[1], proven
 
 
 def _proven_in_chain(body, node, types) -> bool:
@@ -595,7 +776,7 @@ def _proven_in_chain(body, node, types) -> bool:
     return False
 
 
-def _origin_read(body, expr) -> dict | None:
+def _origin_read(model, body, expr) -> dict | None:
     """The call that reads the request's Origin header, when `expr` is one."""
     if not isinstance(expr, dict) or expr.get("k") != "call":
         return None
@@ -603,51 +784,125 @@ def _origin_read(body, expr) -> dict | None:
         return expr
     args = expr.get("args") or []
     if expr["name"] in ("getHeader", "getHeaderString", "getFirst", "getFirstHeader") and len(args) == 1 \
-            and str(sites.literal(args[0])).lower() == "origin":
+            and [v.lower() for v in _values(model, body, args[0])[0] or []] == ["origin"]:
         return expr
     return None
 
 
 def _assigned(body) -> dict[str, list]:
-    out: dict[str, list] = {}
-    for n in sites.walk(body.m.body or []):
-        if n.get("k") == "local" and n.get("init") is not None:
-            out.setdefault(n["name"], []).append(n["init"])
-        elif n.get("k") == "assign" and (n.get("target") or {}).get("k") == "name":
-            out.setdefault(n["target"]["id"], []).append(n.get("value"))
-    return out
+    cache = getattr(body, "_assigned", None)
+    if cache is None:
+        cache = body._assigned = {}
+        for n in sites.walk(body.m.body or []):
+            if n.get("k") == "local" and n.get("init") is not None:
+                cache.setdefault(n["name"], []).append(n["init"])
+            elif n.get("k") == "assign" and (n.get("target") or {}).get("k") == "name":
+                cache.setdefault(n["target"]["id"], []).append(n.get("value"))
+    return cache
 
 
-def _origin_check(body, name: str) -> str:
-    """How conditions treat the variable: 'exact' (an allow-list), 'weak' (something else) or ''."""
-    def is_name(e) -> bool:
-        return isinstance(e, dict) and e.get("k") == "name" and e["id"] == name
+_PRESENCE = ("isEmpty", "isBlank", "hasText", "hasLength", "isNotEmpty", "isNotBlank", "isNullOrEmpty",
+             "nonNull", "isNull", "requireNonNull", "length")
+_LOGGERS = ("log", "logger", "LOG", "LOGGER", "out", "err")
+_LOG_CALLS = ("trace", "debug", "info", "warn", "error", "println", "print", "printf", "format")
 
-    found = ""
-    for n in sites.walk(body.m.body or []):
-        if n.get("k") not in ("if", "cond"):
+
+def _says_nothing(call) -> bool:
+    """A null or empty test: it lets every real origin through."""
+    if call["name"] in _PRESENCE:
+        return True
+    if call["name"] not in ("equals", "equalsIgnoreCase"):
+        return False
+    for x in [call.get("obj"), *(call.get("args") or [])]:
+        if not isinstance(x, dict):
             continue
-        for c in sites.walk(n.get("c")):
+        if x.get("k") == "lit" and (x.get("v") is None or str(x.get("v")).lower() in ("", "null")):
+            return True
+        if x.get("k") == "field" and x.get("name") == "EMPTY":
+            return True
+    return False
+
+
+def _origin_check(model, body, variable: str | None, read) -> str:
+    """How the method treats the Origin: 'exact' (an allow-list), 'weak' (another comparison), 'unread'
+    (handed to a call that may check it) or ''."""
+    cache = getattr(body, "_origin_checks", None)
+    if cache is None:
+        cache = body._origin_checks = {}
+    if variable not in cache:
+        cache[variable] = _find_origin_check(model, body, variable, read)
+    return cache[variable]
+
+
+def _find_origin_check(model, body, variable, read) -> str:
+    def is_origin(e) -> bool:
+        if not isinstance(e, dict):
+            return False
+        if e.get("k") == "name":
+            return e["id"] == variable
+        return _origin_read(model, body, e) is not None
+
+    def takes(c) -> bool:
+        return is_origin(c.get("obj")) or any(map(is_origin, c.get("args") or []))
+
+    source = read.get("obj") or {}
+    nodes = list(sites.walk(body.m.body or []))
+    found, unread = "", False
+    in_condition: set[int] = set()
+    for n in nodes:
+        if n.get("k") == "switch" and is_origin(n.get("c") or n.get("e")):
+            return "weak"
+        if n.get("k") not in ("if", "cond", "while"):
+            continue
+        inside = list(sites.walk(n.get("c")))
+        exits = any(x.get("k") in ("return", "throw") for x in sites.walk(n))
+        for c in inside:
+            in_condition.add(id(c))
             if c.get("k") != "call":
                 continue
-            obj, args = c.get("obj"), c.get("args") or []
-            if not (is_name(obj) or any(map(is_name, args))) or c["name"] in ("isEmpty", "isBlank", "hasText"):
+            if not takes(c):
+                # `if (!allowed(request)) return;` may look at the Origin itself
+                if exits and source.get("k") == "name" and any(
+                        a.get("k") == "name" and a["id"] == source["id"] for a in c.get("args") or []):
+                    unread = True
                 continue
+            if _says_nothing(c) or _origin_read(model, body, c) is not None:
+                continue
+            obj, args = c.get("obj"), c.get("args") or []
             kind = body.type_of(obj) or ""
-            exact = (c["name"] == "contains" and any(map(is_name, args)) and kind.startswith("java.util.")) \
+            exact = (c["name"] == "contains" and any(map(is_origin, args)) and kind.startswith("java.util.")) \
                 or (c["name"] in ("equals", "equalsIgnoreCase")
                     and any(isinstance(x, dict) and x.get("k") == "lit" for x in [obj, *args]))
             if not exact:
                 return "weak"
             found = "exact"
-    return found
+    if found:
+        return found
+    for n in nodes:
+        if id(n) in in_condition:
+            continue
+        if n.get("k") == "new" and any(map(is_origin, n.get("args") or [])):
+            return "unread"
+        if n.get("k") != "call" or not takes(n) or _says_nothing(n) \
+                or _origin_read(model, body, n) is not None:
+            continue
+        obj, args = n.get("obj") or {}, n.get("args") or []
+        if n["name"] in _LOG_CALLS and str(obj.get("id") or obj.get("name")) in _LOGGERS:
+            continue
+        if n["name"] == "setAccessControlAllowOrigin":
+            continue
+        if n["name"] in _HEADER_WRITES and len(args) == 2 and \
+                [v.lower() for v in _values(model, body, args[0])[0] or []] in ([_ALLOW_ORIGIN], ["vary"]):
+            continue
+        return "unread"
+    return "unread" if unread else ""
 
 
 def _cors_headers(model) -> list:
     writes = list(_header_writes(model))
     credentials: dict[int, bool | None] = {}
     files: set[str] = set()
-    for s, name, value in writes:
+    for s, name, value, _proven in writes:
         if name == _ALLOW_CREDENTIALS:
             got = sites.strings(s, value, model)
             text = got[0].lower() if got and len(got) == 1 else None
@@ -656,7 +911,7 @@ def _cors_headers(model) -> list:
                 credentials[id(s.body)] = flag
                 files.add(s.file)
     out = []
-    for s, name, value in writes:
+    for s, name, value, named in writes:
         if name != _ALLOW_ORIGIN:
             continue
         body = s.body
@@ -666,10 +921,10 @@ def _cors_headers(model) -> list:
         creds = credentials.get(id(body), None if s.file in files else False)
         variable = value["id"] if value.get("k") == "name" else None
         candidates = _assigned(body).get(variable, []) if variable else [value]
-        read = next((r for r in (_origin_read(body, c) for c in candidates) if r), None)
+        read = next((r for r in (_origin_read(model, body, c) for c in candidates) if r), None)
         if read is not None:
             sure = sure or (_scope(model, body) == "prod" and _only_tests(body, s.node, variable))
-            check_kind = _origin_check(body, variable) if variable else ""
+            check_kind = _origin_check(model, body, variable, read)
             if check_kind == "exact":
                 continue
             if creds is False:
@@ -679,6 +934,10 @@ def _cors_headers(model) -> list:
                 severity, certain, what = "medium", False, \
                     "the request's Origin is echoed back after a check that is not an exact allow-list. " \
                     "Verify that no other origin passes it"
+            elif check_kind == "unread":
+                severity, certain, what = "medium", False, \
+                    "the request's Origin is echoed back with credentials, and another call that may check it " \
+                    "could not be read. Verify that it rejects every origin that is not listed"
             else:
                 severity, what = "high", \
                     "the request's Origin is echoed back with credentials allowed, so any site can read " \
@@ -686,7 +945,7 @@ def _cors_headers(model) -> list:
                 certain = creds is True and sure and _proven_in_chain(body, s.node.get("obj"), _RESPONSES) \
                     and _proven_in_chain(body, read.get("obj"), _REQUESTS)
         else:
-            got = sites.strings(s, value, model)
+            got = _values(model, body, value)[0]
             if got is None:
                 if creds is False:
                     continue
@@ -699,7 +958,7 @@ def _cors_headers(model) -> list:
             severity, certain, what = verdict
             certain = certain and sure and _proven_in_chain(body, s.node.get("obj"), _RESPONSES)
         out.append(_finding("JAVA-CFG-001", severity, _CORS_TITLE, f"In {body.t.name}.{body.m.name}, {what}.",
-                            s.file, _at(model, s.file, s.line, s.name), certain))
+                            s.file, _at(model, s.file, s.line, s.name), certain and named))
     return out
 
 
@@ -743,12 +1002,27 @@ def _cors_config(model) -> list:
             if verdict:
                 severity, certain, what = verdict
                 out.append(_finding("JAVA-CFG-001", severity, _CORS_TITLE, f"In the XML CORS mapping, {what}.",
-                                    rel, line, certain))
+                                    rel, line, certain and "#cond" not in attrs))
     return out
 
 
+def _token_only(model) -> bool:
+    """Every security chain is stateless or bearer-token only, so a browser adds no login by itself."""
+    if "config_token_only" not in model.cache:
+        bodies = _http_bodies(model)
+        model.cache["config_token_only"] = bool(bodies) and not any(True for _ in _xml_chains(model)) \
+            and all(_csrf_login(model, b) is None for b in bodies) \
+            and any(_stateless(b) or _enabled(b, "oauth2ResourceServer") for b in bodies)
+    return model.cache["config_token_only"]
+
+
 def _cors(model, routes) -> list:
-    return _cors_annotations(model) + _cors_code(model) + _cors_headers(model) + _cors_config(model)
+    out = _cors_annotations(model) + _cors_code(model) + _cors_headers(model) + _cors_config(model)
+    for f in out:
+        if f.confidence is None and "credentials" in f.description and _token_only(model):
+            f.confidence = "REVIEW"
+            f.description += " The security chains look token-only; check whether any cookie logs a user in."
+    return out
 
 
 # -- CSRF ----------------------------------------------------------------------
@@ -801,6 +1075,10 @@ def _csrf_login(model, body) -> tuple[str, bool, str] | None:
         if stateless and "rememberMe" not in cookie:
             return "medium", False, (f"the chain enables {listed} and is STATELESS. Check whether any cookie or "
                                      "session still logs the user in")
+        calls = _enabled(body, *_COOKIE_LOGIN)
+        if all(id(s.node) in _branches(body) for s in calls):
+            return "medium", False, (f"the chain enables {listed} on a condition. Check when it holds; with it "
+                                     "the browser sends the login with requests another site makes")
         return "medium", True, (f"the chain logs users in with {listed}, so the browser sends the login with "
                                 "requests another site makes")
     if _enabled(body, "x509"):
@@ -821,8 +1099,38 @@ def _csrf_login(model, body) -> tuple[str, bool, str] | None:
                              "identifies the user, state-changing requests can be forged")
 
 
+_EVERY_PATH = ("/**", "**")
+_EVERY_REGEX = (".*", "/.*", ".+", "/.+")
+
+
+def _matches_all(model, body, expr, env, depth: int = 0) -> bool:
+    """A path or matcher object that matches every request."""
+    expr = security_spring._normalize(expr, env)
+    if not isinstance(expr, dict) or depth > 8:
+        return False
+    k = expr.get("k")
+    args = expr.get("args") or []
+    if k == "array":
+        return any(_matches_all(model, body, i, env, depth + 1) for i in expr.get("items") or [])
+    if k == "field" and expr.get("name") == "INSTANCE" and "AnyRequestMatcher" in security_spring._render(expr):
+        return True
+    if k == "new":
+        kind = sites.simple(str(body.type_of(expr) or expr.get("type") or ""))
+        if kind == "OrRequestMatcher":
+            return any(_matches_all(model, body, a, env, depth + 1) for a in args)
+        if not kind.endswith("Matcher") or kind.startswith("Negated") or len(args) != 1:
+            return False
+        values = sites.strings(body, args[0], model) or []
+        return any(v in (_EVERY_REGEX if "Regex" in kind else _EVERY_PATH) for v in values)
+    if k == "call" and expr["name"] in ("antMatcher", "matcher", "pattern", "regexMatcher") and len(args) == 1:
+        values = sites.strings(body, args[0], model) or []
+        return any(v in (_EVERY_REGEX if expr["name"] == "regexMatcher" else _EVERY_PATH) for v in values)
+    return any(v in _EVERY_PATH for v in sites.strings(body, expr, model) or [])
+
+
 def _csrf(model, routes) -> list:
     out = []
+    logins: dict[int, object] = {}
     title = "CSRF protection is off"
     for s in sites.sites(model, "csrf"):
         done = _applied(s)
@@ -836,8 +1144,9 @@ def _csrf(model, routes) -> list:
                                 False))
         off = next((n for name, n in done if name == "disable"), None)
         if off is None:
+            env = security_spring._local_env(s.body.m) if done else {}
             off = next((n for name, n in done if name in ("ignoringRequestMatchers", "ignoringAntMatchers")
-                        and any("/**" in (sites.strings(s, a, model) or []) for a in n.get("args") or [])), None)
+                        and any(_matches_all(model, s.body, a, env) for a in n.get("args") or [])), None)
         if off is None:
             continue
         body = s.body
@@ -847,7 +1156,9 @@ def _csrf(model, routes) -> list:
         sure = _sure(model, body, off)
         if sure is None:
             continue
-        got = _csrf_login(model, body) if proven else \
+        if proven and id(body) not in logins:
+            logins[id(body)] = _csrf_login(model, body)
+        got = logins[id(body)] if proven else \
             ("medium", False, "the builder this is called on could not be identified")
         if got is None:
             continue
@@ -865,10 +1176,12 @@ def _csrf(model, routes) -> list:
         names = {k[1] for k in kids}
         cookie = names & {"form-login", "oauth2-login", "saml2-login", "remember-me"}
         stateless = http[2].get("create-session", "").lower() == "stateless"
-        if stateless and not cookie and "http-basic" not in names:
+        if stateless and not cookie and not names & {"http-basic", "x509"}:
             continue
-        certain = bool(cookie) and (not stateless or "remember-me" in cookie)
-        why = f"the chain uses {', '.join(sorted(cookie))}" if cookie else "the kind of login could not be told"
+        certain = bool(cookie) and (not stateless or "remember-me" in cookie) and "#cond" not in kid[2]
+        why = f"the chain uses {', '.join(sorted(cookie))}" if cookie else \
+            "the chain uses client certificates, which a browser sends by itself" if "x509" in names \
+            else "the kind of login could not be told"
         out.append(_finding("JAVA-CSRF-001", "medium", title, f"CSRF protection is turned off in XML: {why}.",
                             rel, kid[3], certain))
     out += _no_csrf_at_all(model, routes)
@@ -941,6 +1254,64 @@ def _find_login(model) -> bool:
         for _, _, kids in _xml_chains(model))
 
 
+def _frames_replaced(model, body) -> str:
+    """'yes': this method sets another framing rule; 'maybe': it could not be read; "" none found."""
+    cache = getattr(body, "_frames", None)
+    if cache is not None:
+        return cache
+    state = ""
+    report_only = any(s.name == "reportOnly" for s in body.calls)
+
+    def policy(expr) -> str:
+        got = sites.strings(body, expr, model)
+        if got is None:
+            return "maybe"
+        text = " ".join(got).lower()
+        if "frame-ancestors" not in text or report_only:
+            return ""
+        return "maybe" if re.search(r"frame-ancestors[^;]{0,200}?(?<![.\w/:])\*(?![.\w])", text) else "yes"
+
+    found = []
+    for s in body.calls:
+        if s.name == "XFrameOptionsHeaderWriter":
+            found.append("maybe" if "ALLOW_FROM" in " ".join(map(security_spring._render, s.args)) else "yes")
+        elif s.name == "StaticHeadersWriter" and len(s.args) == 2:
+            header = [v.lower() for v in sites.strings(body, s.args[0], model) or []]
+            if not header:
+                found.append("maybe")
+            elif header == ["x-frame-options"]:
+                found.append("yes")
+            elif header == ["content-security-policy"]:
+                found.append(policy(s.args[1]))
+        elif s.name in ("policyDirectives", "contentSecurityPolicy") and len(s.args) == 1 \
+                and s.args[0].get("k") not in ("lambda", "mref"):
+            found.append(policy(s.args[0]))
+        elif s.name == "addHeaderWriter" and not (s.args and s.args[0].get("k") == "new"
+                                                  and any(w in security_spring._render(s.args[0])
+                                                          for w in ("XFrameOptions", "StaticHeaders"))):
+            found.append("maybe")
+    state = "yes" if "yes" in found else "maybe" if "maybe" in found else ""
+    body._frames = state
+    return state
+
+
+def _frames_set_elsewhere(model) -> bool:
+    """Some code writes X-Frame-Options or a Content-Security-Policy with frame-ancestors itself."""
+    if "config_framing" not in model.cache:
+        found = False
+        for s in sites.sites(model, "setHeader", "addHeader"):
+            if len(s.args) != 2:
+                continue
+            header = [v.lower() for v in sites.strings(s, s.args[0], model) or []]
+            value = " ".join(sites.strings(s, s.args[1], model) or ["?"]).lower()
+            if header == ["x-frame-options"] or (header == ["content-security-policy"]
+                                                 and ("frame-ancestors" in value or value == "?")):
+                found = True
+                break
+        model.cache["config_framing"] = found
+    return model.cache["config_framing"]
+
+
 def _headers(model, routes) -> list:
     out = []
 
@@ -980,16 +1351,23 @@ def _headers(model, routes) -> list:
                 f"turned off in {where}.", s, "headers", sure)
         else:
             html = _serves_html(model, model.module_of(s.file))
+            replaced = _frames_replaced(model, s.body)
+            if replaced == "yes":
+                continue
+            if not replaced and _frames_set_elsewhere(model):
+                replaced = "maybe"
             add("JAVA-CFG-002", "low", "Frame options are off",
                 f"X-Frame-Options is turned off in {where}, so other sites can put these pages in a frame."
-                + ("" if html else " No HTML pages were found; check whether this chain serves any."),
-                s, "frameOptions", sure and html)
+                + ("" if html else " No HTML pages were found; check whether this chain serves any.")
+                + (" Another framing rule may replace it; check the response headers." if replaced else ""),
+                s, "frameOptions", sure and html and not replaced)
     for rel, _http, kids in _xml_chains(model):
         for ns, name, attrs, line, _parent in kids:
             if ns == _SECURITY_NS and attrs.get("disabled", "").lower() == "true":
+                sure = "#cond" not in attrs
                 if name == "headers":
                     out.append(_finding("JAVA-CFG-002", "medium", "Security headers are off",
-                                        "All default security headers are turned off in XML.", rel, line))
+                                        "All default security headers are turned off in XML.", rel, line, sure))
                 elif name == "frame-options":
                     out.append(_finding("JAVA-CFG-002", "low", "Frame options are off",
                                         "X-Frame-Options is turned off in XML. Check whether pages are served.",
@@ -997,7 +1375,7 @@ def _headers(model, routes) -> list:
                 elif name == "hsts":
                     out.append(_finding("JAVA-CRY-002", "low", "HSTS is off",
                                         "Strict-Transport-Security is turned off in XML. Check whether a proxy "
-                                        "adds the header.", rel, line, _has_login(model)))
+                                        "adds the header.", rel, line, sure and _has_login(model)))
     out += _no_csp(model, out)
     return out
 
@@ -1033,9 +1411,11 @@ def _tls(model, routes) -> list:
     for s in sites.sites(model, "requiresInsecure"):
         sure = _sure(model, s.body, s.node)
         if sure is not None and any(i.startswith("org.springframework.security") for i in s.body.f.imports):
+            every = (s.node.get("obj") or {}).get("name") == "anyRequest"
             out.append(_finding("JAVA-CRY-002", "medium", "Requests are forced to plain HTTP",
-                                f"{s.body.t.name}.{s.body.m.name} requires an insecure channel.", s.file,
-                                _at(model, s.file, s.line, "requiresInsecure"), sure))
+                                f"{s.body.t.name}.{s.body.m.name} requires an insecure channel" +
+                                ("." if every else " for some paths; check what is sent on them."), s.file,
+                                _at(model, s.file, s.line, "requiresInsecure"), sure and every))
     https = bool(sites.sites(model, "requiresSecure", "redirectToHttps", "requiresChannel")) \
         or bool(sites.news(model, "ForwardedHeaderFilter"))
     by_dir = units.modules_by_dir(model)
@@ -1074,6 +1454,37 @@ def _anchor(model, cv) -> int:
     return cv.line - 1 if cv.line >= 2 and lines[cv.line - 2].strip() == "exposure:" else cv.line
 
 
+def _endpoint(config, name: str) -> str:
+    """'on' (a setting turns it on), 'off', 'default' (no setting) or 'unknown'."""
+    base = f"management.endpoint.{name}"
+    every = "management.endpoints"
+    if _setting(config, f"{every}.access.max-permitted")[0] == "none":
+        return "off"
+    for key, off, on in ((f"{base}.access", ("none",), ("unrestricted", "read-only", "readonly")),
+                         (f"{base}.enabled", ("false",), ("true",)),
+                         (f"{every}.access.default", ("none",), ()),
+                         (f"{every}.enabled-by-default", ("false",), ())):
+        value, _literal, cv = _setting(config, key)
+        if cv is None:
+            continue
+        if value in off:
+            return "off"
+        if value in on:
+            return "on"
+        if not on:
+            return "default"
+        return "unknown"
+    return "default"
+
+
+def _default_health_is_public(model, mod) -> bool:
+    """Spring Boot's own chain, used when the application defines none, leaves /health open."""
+    artifacts = _artifacts(model, mod)
+    return "spring-boot-starter-security" in artifacts and not _http_bodies(model) \
+        and not any(True for _ in _xml_chains(model)) \
+        and not any(x in a for a in artifacts for x in _OTHER_SECURITY)
+
+
 def _actuator(model, routes) -> list:
     out = []
     for mod in model.modules:
@@ -1102,22 +1513,30 @@ def _actuator(model, routes) -> list:
             excluded = set(_items(config, "management.endpoints.web.exposure.exclude")[0])
             shutdown = _setting(config, "management.endpoint.shutdown.enabled")[0] == "true" \
                 or _setting(config, "management.endpoint.shutdown.access")[0] in ("unrestricted", "read-only")
-            names = [n for n in (_SENSITIVE if "*" in include else include) if n in _SENSITIVE
-                     and n not in excluded and (n != "shutdown" or shutdown)]
+            listed = [n for n in (_SENSITIVE if "*" in include else include) if n in _SENSITIVE
+                      and n not in excluded]
+            states = {n: _endpoint(config, n) for n in listed}
+            names = [n for n in listed if states[n] != "off" and (n not in _OFF_BY_DEFAULT or states[n] == "on"
+                     or (n == "shutdown" and shutdown))]
+            off = [n for n in listed if states[n] == "off"]
             if "*" in excluded:
                 names = []
+            # heapdump is closed by default from Spring Boot 3.5, which the settings do not show
+            proven = [n for n in names if states[n] == "on" or (states[n] == "default" and n != "heapdump")
+                      or (n == "shutdown" and shutdown)]
             values = _setting(config, "management.endpoint.env.show-values")[0] == "always" \
                 or _setting(config, "management.endpoint.configprops.show-values")[0] == "always"
             if names or unread:
                 state = _worst(_access(model, mod, f"{base}/{n}") for n in names) if names else "unknown"
                 if state != "protected" or (values and {"env", "configprops"} & set(names)):
-                    shown = "*" if "*" in include else ", ".join(names)
+                    every = "*" in include and not off
+                    shown = "*" if every else ", ".join(names)
                     if unread and not names:
                         what = "The list of exposed actuator endpoints comes from a placeholder; check its value."
                         title, severity = "Actuator exposure could not be read", "medium"
                     else:
                         title = f"Sensitive actuator endpoints exposed: {shown}"
-                        severity = "high" if _SEVERE & set([*names, *include]) else "medium"
+                        severity = "high" if _SEVERE & set([*names, *(["*"] if every else [])]) else "medium"
                         what = {"public": f"{shown} under {base} can be called without logging in.",
                                 "unknown": f"{shown} under {base} is exposed and it could not be told whether a "
                                            "login is required.",
@@ -1127,11 +1546,19 @@ def _actuator(model, routes) -> list:
                         what += " show-values=always prints property values, secrets included."
                     if separate:
                         what += f" Management runs on its own port ({port}); check who can reach it."
-                    certain = state == "public" and present and literal and base_literal and not separate
+                    if names == ["heapdump"] and not proven:
+                        what += " From Spring Boot 3.5 heapdump also needs management.endpoint.heapdump.access."
+                    certain = bool(proven) and present and literal and base_literal and not separate \
+                        and _worst(_access(model, mod, f"{base}/{n}") for n in proven) == "public"
                     out.append(_finding("JAVA-CFG-003", severity, title, what + missing, cv.file,
                                         _anchor(model, cv), certain))
-        if health_cv is not None and health == "always":
+        shown_health = (cv is None or "*" in include or "health" in include or bool(unread)) \
+            and not {"health", "*"} & set(_items(config, "management.endpoints.web.exposure.exclude")[0]) \
+            and _endpoint(config, "health") != "off"
+        if health_cv is not None and health == "always" and shown_health:
             state = _access(model, mod, f"{base}/health")
+            if state == "protected" and base_literal and _default_health_is_public(model, mod):
+                state = "public"
             if state != "protected":
                 out.append(_finding("JAVA-CFG-003", "low", "Actuator health shows all details",
                                     "management.endpoint.health.show-details=always lists disks, databases and "
@@ -1192,10 +1619,12 @@ def _dev(model, routes) -> list:
                 cv.file, cv.line, literal and h2))
         for key in ("debug", "trace"):
             on, literal, cv = _setting(config, key)
-            if on == "true":
+            artifacts = _artifacts(model, mod) if on == "true" else set()
+            spring = any(a.startswith("spring-boot") for a in artifacts)
+            if on == "true" and (spring or not any(a.startswith("quarkus") for a in artifacts)):
                 out.append(_finding("JAVA-CFG-004", "low", "Debug mode enabled in production",
                                     f"{key}=true is set for production and logs internal details of the "
-                                    "application.", cv.file, cv.line, literal))
+                                    "application.", cv.file, cv.line, literal and spring))
         cv = config.get("spring.devtools.remote.secret")
         if cv is not None and cv.value.strip():
             out.append(_finding("JAVA-CFG-004", "high", "Remote devtools configured",
@@ -1232,6 +1661,7 @@ def _dev(model, routes) -> list:
 
 _SPRINGDOC = re.compile(r"springdoc-openapi(?:-starter)?(?:-webmvc|-webflux)?-(?:ui|api)")
 _SPRINGFOX = ("springfox-boot-starter", "springfox-swagger-ui", "springfox-swagger2")
+_KNIFE4J = re.compile(r"knife4j(?:-openapi([23]))?(?:-jakarta)?-spring-boot-starter")
 _GRAPHQL = ("spring-boot-starter-graphql", "graphql-spring-boot-starter", "graphql-dgs-spring-boot-starter",
             "graphql-dgs-spring-graphql-starter", "dgs-starter")
 
@@ -1263,6 +1693,12 @@ def _api_docs(model) -> list:
         doc = next((a for a in declared if _SPRINGDOC.fullmatch(a)), None)
         fox = next((a for a in declared if a in _SPRINGFOX
                     and (a == "springfox-boot-starter" or swagger)), None)
+        for a in declared:
+            knife = _KNIFE4J.fullmatch(a)
+            if knife and knife.group(1) == "3":
+                doc = doc or a
+            elif knife:
+                fox = fox or a
         graph = next((a for a in declared if a in _GRAPHQL), None)
         if not (doc or fox or graph):
             continue

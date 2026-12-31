@@ -496,3 +496,214 @@ def test_older_findings_on_the_same_line_are_dropped(tmp_path):
     ids = [f.check_id for f in SpringCombinedAnalyzer(tmp_path).analyze().findings]
     assert {"JAVA-CSRF-001", "JAVA-CFG-001", "JAVA-CFG-003"} <= set(ids)
     assert not {"AUTH-003", "AUTH-004", "AUTH-005", "CONFIG-002"} & set(ids)
+
+
+# -- CORS through library constants --------------------------------------------
+
+HEADERS = "import org.springframework.http.HttpHeaders;"
+TRUE = 'res.setHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");'
+
+
+@pytest.mark.parametrize("imports,body", [
+    (HEADERS, f"res.setHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, req.getHeader(HttpHeaders.ORIGIN));\n{TRUE}"),
+    (HEADERS, "String o = req.getHeader(HttpHeaders.ORIGIN);\n"
+              f"res.setHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, o);\n{TRUE}"),
+    ("import static org.springframework.http.HttpHeaders.*;",
+     "res.setHeader(ACCESS_CONTROL_ALLOW_ORIGIN, req.getHeader(ORIGIN));\n"
+     'res.setHeader(ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");'),
+])
+def test_cors_header_names_from_library_constants(tmp_path, imports, body):
+    src = filter_source(body).replace("import java.util.*;", "import java.util.*;\n" + imports)
+    out = run(tmp_path, {**app(WEB), SRC + "F.java": src})
+    assert [(f.confidence, f.severity) for f in out if f.check_id == "JAVA-CFG-001"] == [(None, "high")]
+
+
+@pytest.mark.parametrize("files", [
+    {SRC + "F.java": filter_source("res.setHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, \"*\");")
+     .replace("import java.util.*;", "import java.util.*;\n" + HEADERS)},
+    {SRC + "W.java": mvc('CorsConfiguration c = new CorsConfiguration();\nc.addAllowedOrigin(CorsConfiguration.ALL);')},
+    {SRC + "W.java": mvc('registry.addMapping("/**").allowedOrigins(o.split(","));',
+                         '@org.springframework.beans.factory.annotation.Value("${cors.o}") private String o;'),
+     RES: "cors.o=*\n"},
+])
+def test_cors_wildcard_through_a_constant_or_split(tmp_path, files):
+    assert levels(run(tmp_path, {**app(WEB), **files}), "JAVA-CFG-001") == ["REVIEW"]
+
+
+# -- reflected origin and its checks --------------------------------------------
+
+SET = f'res.setHeader("Access-Control-Allow-Origin", o);\n{CRED}'
+READ = 'String o = req.getHeader("Origin");\n'
+
+
+@pytest.mark.parametrize("check", [
+    'boolean ok = ALLOWED.contains(o);\nif (!ok) return;\n',
+    'checkOrigin(o);\n',
+    'if (!isAllowed(req)) return;\n',
+    'String h = java.net.URI.create(o).getHost();\nif (!ALLOWED.contains(h)) return;\n',
+])
+def test_origin_with_an_unread_check_is_not_certain(tmp_path, check):
+    out = run(tmp_path, {**app(WEB), SRC + "F.java": filter_source(READ + check + SET)})
+    assert levels(out, "JAVA-CFG-001") in ([], ["REVIEW"])
+
+
+@pytest.mark.parametrize("condition", [
+    'o != null && !o.equals("")', '!"null".equals(o)', 'o != null && !o.isEmpty()',
+    'org.apache.commons.lang3.StringUtils.isNotBlank(o)',
+])
+def test_presence_check_is_not_an_allow_list(tmp_path, condition):
+    body = READ + f'log.debug(o);\nif ({condition}) {{ {SET} }}'
+    out = run(tmp_path, {**app(WEB), SRC + "F.java": filter_source(body)})
+    assert levels(out, "JAVA-CFG-001") == ["CERTAIN"]
+
+
+# -- actuator endpoints that are off --------------------------------------------
+
+STAR = "management.endpoints.web.exposure.include=*\n"
+KEEP = "management.endpoint.health.enabled=true\nmanagement.endpoint.info.enabled=true\n"
+
+
+@pytest.mark.parametrize("config", [
+    STAR + "management.endpoints.enabled-by-default=false\n" + KEEP,
+    STAR + "management.endpoints.access.default=none\nmanagement.endpoint.health.access=read-only\n",
+    STAR + "management.endpoints.access.max-permitted=none\n",
+    "management.endpoints.web.exposure.include=health,env\nmanagement.endpoint.env.enabled=false\n",
+    "management.endpoints.web.exposure.include=health,env\nmanagement.endpoint.env.access=none\n",
+])
+def test_actuator_endpoints_that_are_off(tmp_path, config):
+    assert not got(actuator(tmp_path, config), "JAVA-CFG-003")
+
+
+def test_actuator_endpoint_turned_back_on_and_the_rest(tmp_path):
+    out = actuator(tmp_path, STAR + "management.endpoints.access.default=none\n"
+                                    "management.endpoint.env.access=read-only\n")
+    (f,) = [f for f in out if f.check_id == "JAVA-CFG-003"]
+    assert f.confidence is None and f.title.endswith(": env")
+    more = actuator(tmp_path / "b", "management.endpoints.web.exposure.include=auditevents,conditions,flyway\n")
+    assert levels(more, "JAVA-CFG-003") == ["CERTAIN"]
+    heap = actuator(tmp_path / "c", "management.endpoints.web.exposure.include=heapdump\n")
+    assert levels(heap, "JAVA-CFG-003") == ["REVIEW"]
+
+
+def test_health_details_hidden_or_behind_the_default_chain(tmp_path):
+    always = "management.endpoint.health.show-details=always\n"
+    out = actuator(tmp_path, always, deps=(WEB, ACTUATOR, SECURITY))
+    assert [f.severity for f in out if f.check_id == "JAVA-CFG-003"] == ["low"]
+    hidden = actuator(tmp_path / "b", always + "management.endpoints.web.exposure.include=info\n")
+    assert not got(hidden, "JAVA-CFG-003")
+
+
+# -- other profiles -------------------------------------------------------------
+
+@pytest.mark.parametrize("files", [
+    {RES: "x=1\n", "src/main/resources/application-prd.properties": STAR},
+    {RES: "spring.profiles.active=cloud\n", "src/main/resources/application-cloud.properties": STAR},
+])
+def test_other_profile_names_are_review(tmp_path, files):
+    out = run(tmp_path, {**app(WEB, ACTUATOR), **files})
+    assert levels(out, "JAVA-CFG-003") == ["REVIEW"]
+
+
+def test_active_profile_that_takes_a_finding_away(tmp_path):
+    out = run(tmp_path, {**app(WEB, ACTUATOR), RES: STAR + "spring.profiles.active=live\n",
+                         "src/main/resources/application-live.properties":
+                             "management.endpoints.web.exposure.include=health\n"})
+    assert levels(out, "JAVA-CFG-003") == ["REVIEW"]
+
+
+def test_dev_profile_names_stay_left_out(tmp_path):
+    out = run(tmp_path, {**app(WEB, ACTUATOR), "src/main/resources/application-local-dev.properties": STAR,
+                         "src/main/resources/application-it.properties": STAR})
+    assert not got(out, "JAVA-CFG-003")
+
+
+def test_code_of_another_profile_is_review(tmp_path):
+    src = chain("http.csrf().disable().formLogin();",
+                head='@Configuration\n@org.springframework.context.annotation.Profile("ldap")')
+    out = run(tmp_path, {**app(WEB, SECURITY), SRC + "Sec.java": src})
+    assert levels(out, "JAVA-CSRF-001") == ["REVIEW"]
+
+
+# -- CSRF exemptions and XML ----------------------------------------------------
+
+@pytest.mark.parametrize("matcher", [
+    'new AntPathRequestMatcher("/**")', 'antMatcher("/**")', "AnyRequestMatcher.INSTANCE",
+])
+def test_csrf_exemption_of_everything_through_a_matcher(tmp_path, matcher):
+    body = f"http.formLogin(f -> {{}}).csrf(c -> c.ignoringRequestMatchers({matcher}));"
+    out = run(tmp_path, {**app(WEB, SECURITY), SRC + "Sec.java": chain(body)})
+    assert levels(out, "JAVA-CSRF-001") == ["CERTAIN"]
+
+
+XML = ('<b:beans xmlns="http://www.springframework.org/schema/security" '
+       'xmlns:b="http://www.springframework.org/schema/beans"{}>\n<http{}>{}</http>\n</b:beans>\n')
+
+
+@pytest.mark.parametrize("beans,http,inner,want", [
+    (' profile="dev"', "", '<form-login/><csrf disabled="true"/>', []),
+    (' profile="qa"', "", '<form-login/><csrf disabled="true"/>', ["REVIEW"]),
+    ("", ' create-session="stateless"', '<x509/><csrf disabled="true"/>', ["REVIEW"]),
+])
+def test_csrf_xml_profile_and_certificates(tmp_path, beans, http, inner, want):
+    out = run(tmp_path, {**app(SECURITY), "src/main/resources/security.xml": XML.format(beans, http, inner)})
+    assert levels(out, "JAVA-CSRF-001") == want
+
+
+# -- frames, channels, small ones -----------------------------------------------
+
+OFF = "http.headers(h -> h.frameOptions(f -> f.disable())"
+
+
+@pytest.mark.parametrize("body,want", [
+    (OFF + ".contentSecurityPolicy(c -> c.policyDirectives(\"frame-ancestors 'self' https://a.example\")));", []),
+    ("http.headers().frameOptions().disable().addHeaderWriter(new XFrameOptionsHeaderWriter("
+     "XFrameOptionsHeaderWriter.XFrameOptionsMode.SAMEORIGIN));", []),
+    (OFF + ".addHeaderWriter(writer()));", ["REVIEW"]),
+    (OFF + ".contentSecurityPolicy(c -> c.policyDirectives(\"default-src 'self'\")));", ["CERTAIN"]),
+])
+def test_frame_options_replaced(tmp_path, body, want):
+    out = run(tmp_path, {**app(WEB, SECURITY), SRC + "Sec.java": chain(LOGIN + body), **HTML})
+    assert [f.confidence or "CERTAIN" for f in out if f.title == "Frame options are off"] == want
+
+
+def test_insecure_channel_for_one_path_is_review(tmp_path):
+    body = 'http.requiresChannel(c -> c.requestMatchers("/health").requiresInsecure().anyRequest().requiresSecure());'
+    out = run(tmp_path, {**app(WEB, SECURITY), SRC + "Sec.java": chain(body)})
+    assert levels(out, "JAVA-CRY-002") == ["REVIEW"]
+
+
+def test_debug_in_quarkus_and_knife4j(tmp_path):
+    out = run(tmp_path, {"pom.xml": pom("io.quarkus:quarkus-rest"), SRC + "A.java": "package app; class A {}",
+                         RES: "debug=true\n"})
+    assert not got(out, "JAVA-CFG-004")
+    knife = app(WEB, "com.github.xiaoymin:knife4j-openapi3-jakarta-spring-boot-starter")
+    assert levels(run(tmp_path / "b", knife), "JAVA-INV-001") == ["REVIEW"]
+
+
+def test_login_on_a_condition_is_review(tmp_path):
+    body = "http.csrf(c -> c.disable());\nif (flag()) { http.formLogin(f -> {}); }"
+    out = run(tmp_path, {**app(WEB, SECURITY), SRC + "Sec.java": chain(body)})
+    assert levels(out, "JAVA-CSRF-001") == ["REVIEW"]
+
+
+def test_cors_on_a_token_only_application_is_review(tmp_path):
+    body = 'registry.addMapping("/**").allowedOriginPatterns("*").allowCredentials(true);'
+    sec = chain("http.csrf(c -> c.disable()).oauth2ResourceServer(o -> o.jwt(j -> {}))"
+                ".sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS));")
+    out = run(tmp_path, {**app(WEB, SECURITY), SRC + "W.java": mvc(body), SRC + "Sec.java": sec})
+    assert levels(out, "JAVA-CFG-001") == ["REVIEW"]
+
+
+def test_many_writes_and_csrf_calls_stay_fast(tmp_path):
+    import time
+
+    writes = "".join(f'if (a{i}()) {{ res.setHeader("Access-Control-Allow-Origin", o); }}\n' for i in range(1500))
+    calls = "http.csrf(c -> c.disable()).formLogin(f -> {});\n" * 1500
+    write_tree(tmp_path, {**app(WEB, SECURITY), SRC + "F.java": filter_source(READ + writes + CRED),
+                          SRC + "Sec.java": chain(calls)})
+    model = fresh_model(tmp_path)
+    routes = engine_analyzers._discover(model)
+    rules_auth.check(model, routes)
+    start = time.time()
+    rules_config.check(model, routes)
+    assert time.time() - start < 15
