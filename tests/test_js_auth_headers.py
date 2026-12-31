@@ -1,5 +1,6 @@
 """Credentials filled in before a check, and uses of `ctx.state`, in Express and Koa auth; every test
 runs on both frontends (js_mode)."""
+import os
 import time
 
 from checks.jsengine import auth, project, routes_express, routes_koa, rules_auth
@@ -542,13 +543,22 @@ def test_a_constructor_parameter_that_is_a_property_is_not_followed(tmp_path, js
     assert _scan(tmp_path, {"app.ts": src}, routes_express) == {"/x": "unknown"}
 
 
+def _processor_time():
+    """Processor seconds of this process and its finished children, so a busy computer does not matter.
+
+    Windows does not report the children: there the Node helper is not counted, only what Python does.
+    """
+    t = os.times()
+    return t.user + t.system + t.children_user + t.children_system
+
+
 def test_many_assigns_to_the_headers_are_read_quickly(tmp_path, js_mode):
     one = "app.use((req, res, next) => { Object.assign(req.headers, extra); next() });\n"
     files = {"app.js": _EXP + "const extra = { 'x-a': '1' };\n" + one * 1500 + _EUSE}
     assert _scan(tmp_path / "warm", {"app.js": _EXP + _EUSE}, routes_express) == {"/x": "protected"}
-    start = time.perf_counter()
+    start = _processor_time()
     assert _scan(tmp_path / "many", files, routes_express) == {"/x": "protected"}
-    assert time.perf_counter() - start < 5
+    assert _processor_time() - start < 5
 
 
 def test_an_unread_setter_that_is_told_about_the_headers_may_write_them(tmp_path, js_mode):

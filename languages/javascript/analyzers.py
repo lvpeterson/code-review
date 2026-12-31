@@ -222,6 +222,7 @@ def _analysis_gaps(model: ProjectModel, notes: list[str]) -> list[tuple[str, int
     names one (test files the app cannot load are left out); and what the data-flow analysis did not
     follow. Test files come last."""
     gaps = dict(model.cache.get("js_route_gaps", {}))
+    gaps.update(model.cache.get("js_unread", {}))
     for note in notes:
         m = re.match(r"(.+?):(\d+): (.*not (?:be )?listed.*)", note)
         if m and not unrun(model, m[1]):
