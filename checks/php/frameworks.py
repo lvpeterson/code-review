@@ -25,3 +25,34 @@ def found(project) -> list[Framework]:
             if result is not None:
                 out.append(result)
     return out
+
+
+_LISTED = 3     # findings named in one text
+
+
+def reached(frameworks: list[Framework], findings: list[Finding]) -> list[Finding]:
+    """An open route is normal, but one whose handler holds another finding is for review (the AUTH-001 table of the
+    design). Only what lies in the handler itself counts, not what it calls."""
+    has_one = {id(f.route) for framework in frameworks for f in framework.findings if f.route is not None}
+    by_file: dict[str, list[Finding]] = {}
+    for finding in findings:
+        if not finding.check_id.startswith(("AUTH-", "LANG-")):
+            by_file.setdefault(finding.file, []).append(finding)
+    out = []
+    for route in (r for framework in frameworks for r in framework.routes):
+        if route.meta.get("auth_state") != "unprotected" or id(route) in has_one or route.source_start_line is None:
+            continue
+        file = route.source_file or route.file
+        inside = sorted((f for f in by_file.get(file, ())
+                         if route.source_start_line <= f.line <= (route.source_end_line or route.source_start_line)),
+                        key=lambda f: f.line)
+        if not inside:
+            continue
+        named = ", ".join(f"{f.check_id} at {f.file}:{f.line}" for f in inside[:_LISTED])
+        more = f" and {len(inside) - _LISTED} more" if len(inside) > _LISTED else ""
+        out.append(Finding(
+            check_id="AUTH-001", severity="medium", title="Open route that leads to another finding",
+            description=f"{'/'.join(route.methods)} {route.path} needs no login, and its handler holds {named}{more}. "
+                        "Anyone can reach that code. Confirm that this route is meant to be open.",
+            file=route.file, line=route.line, route=route, confidence="REVIEW"))
+    return out
