@@ -43,9 +43,11 @@ def test_routes_of_test_files_come_last(tmp_path, js_mode, rel, more, capsys):
     {"test/x.js": E + "app.get('/t', h);\n", "app.js": "require('./test/x');\n"},
     {"a/x.test.js": E + "app.get('/t', h);\n", "app.js": "require('./a/x.test');\n"},
     {"test/x.js": E + "app.get('/t', h);\n", "app.js": ANY},
+    {"a/x.test.js": E + "app.get('/t', h);\n", "package.json": json.dumps(
+        {"dependencies": {"express": "4"}, "scripts": {"start": "node a/x.test.js"}})},
     {"latest/x.js": E + "app.get('/t', h);\n"},
     {"testing.js": E + "app.get('/t', h);\n"},
-], ids=["loaded", "loaded_test_name", "may_be_loaded", "latest", "testing"])
+], ids=["loaded", "loaded_test_name", "may_be_loaded", "started", "latest", "testing"])
 def test_in_doubt_a_route_is_the_apps_own(tmp_path, js_mode, files):
     assert _marked(_scan(tmp_path, files)) == [("/t", False)]
 

@@ -728,6 +728,18 @@ def _rewritten_binding(f: FileIR, ctx) -> bool:
                for imp in f.imports for n in imp.names)
 
 
+def handed_on(model, ex) -> dict | None:
+    """The local name (an expression) of an import that the export `ex` hands on, when an alias of the
+    project stands for several files: `ex.sym` is the declaration in the first one only, however many
+    files are between, so the import records have to be followed instead."""
+    shared = model.cache.get("jsbind_shared")
+    if shared is None:
+        shared = model.cache["jsbind_shared"] = any(
+            len({i.resolved for i in same_import(f, imp)}) > 1 for f in model.ir.values()
+            for n, imp in enumerate(f.imports[1:]) if imp.line == f.imports[n].line and imp.spec == f.imports[n].spec)
+    return {"k": "name", "line": ex.line, "id": ex.via, "sym": None} if shared and ex.via else None
+
+
 def _own_export(rel, name, ctx, depth):
     """Origins of an export `rel` itself names (`export *` not followed); None when it has none."""
     f = ctx.model.ir[rel]
@@ -744,6 +756,8 @@ def _own_export(rel, name, ctx, depth):
     if name != "default" and exportwrites.replaced_by_key(ctx.model, rel, name):
         return _unk(f"export {name} of {rel} may be replaced by a later computed key or spread", rel, 0)
     for ex in f.exports:
+        if ex.name == name and (via := handed_on(ctx.model, ex)):
+            return _eval(via, rel, top, ctx, depth + 1)
         if ex.name != name or not ex.sym:
             continue
         ps = _parse_sym(ex.sym)
@@ -1008,6 +1022,8 @@ def _defining_export(rel, name, ctx, depth):
     if reexports:
         return _defining_import(*reexports[0], ctx, depth) if len(reexports) == 1 else None
     for ex in f.exports:
+        if ex.name == name and (via := handed_on(model, ex)):
+            return _defining(rel, via, top, ctx, depth + 1)
         ps = _parse_sym(ex.sym) if ex.name == name else None
         if ps and ps[0] == "src":
             return _defining_name(rel, {"k": "name", "id": ps[2], "sym": ex.sym}, ctx, depth + 1)

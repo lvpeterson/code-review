@@ -56,6 +56,57 @@ def test_every_way_to_import_it(ts_helper, tmp_path, shared):
     assert _states(tmp_path, files) == {"/s": "unknown"}
 
 
+A = "import { auth } from '@auth';\n"
+HANDED = {
+    "named": (A + "export { auth };\n", "{ auth }"), "renamed": (A + "export { auth as x };\n", "{ x as auth }"),
+    "default": (A + "export default auth;\n", "auth"), "equals": (A + "export = auth;\n", "auth"),
+    "cjs": ("const { auth } = require('@auth');\nmodule.exports = { auth };\n", "{ auth }"),
+    "cjs_key": ("const { auth } = require('@auth');\nmodule.exports = { x: auth };\n", "{ x as auth }"),
+    "cjs_one": ("const { auth } = require('@auth');\nexports.auth = auth;\n", "{ auth }"),
+    "cjs_whole": ("const { auth } = require('@auth');\nmodule.exports = auth;\n", "auth"),
+    "constant": (A + "export const x = auth;\n", "{ x as auth }"), "object": (A + "export default { auth };\n", "o"),
+}
+
+
+@pytest.mark.parametrize("form", HANDED)
+@pytest.mark.parametrize("hop", ["./l", "./star", "./twice"])
+def test_an_import_handed_on_by_an_export(ts_helper, tmp_path, form, hop):
+    text, name = HANDED[form]
+    if hop != "./l" and not name.startswith("{"):
+        hop = "./l"
+    shared = S.replace("{ auth } from '@auth'", f"{name} from '{hop}'")
+    if name == "o":
+        shared = shared.replace(" auth,", " o.auth,")
+    more = {"shared/l.ts": text, "shared/star.ts": "export * from './l';\n"}
+    if hop == "./twice":
+        got = name.strip("{ }").split(" ")[0]
+        more["shared/twice.ts"] = f"import {{ {got} }} from './l';\nexport {{ {got} }};\n"
+    for one, two in ((CHECK, OPEN), (OPEN, CHECK)):
+        assert _states(tmp_path, {**_two(one, two, shared), **more}) == {"/s": "unknown"}
+    assert _states(tmp_path, {**_two(CHECK, CHECK, shared), **more})["/s"] != "unprotected"
+
+
+def test_a_package_handed_on_by_an_export(ts_helper, tmp_path):
+    shared = S.replace("{ auth } from '@auth'", "{ jwt } from './l'").replace(" auth,", " (q, r, n) => {"
+        " try { jwt.verify(q.headers.authorization, 'k'); n(); } catch (e) { r.status(401).end(); } },")
+    files = _two(CHECK, "export default { verify() { return {}; } };\n", shared)
+    files["shared/l.ts"] = "import jwt from 'jsonwebtoken';\nexport { jwt };\n"
+    assert _states(tmp_path, files) == {"/s": "protected"}
+    files["two/tsconfig.json"] = files["two/tsconfig.json"].replace("@auth", "jsonwebtoken")
+    assert _states(tmp_path, files) == {"/s": "unknown"}
+
+
+@pytest.mark.parametrize("route", ["import { GET } from '../../../l';\nexport { GET };\n", "import { GET } from '@auth';\nexport { GET };\n", "export { GET } from '../../../l';\n"])
+def test_a_nextjs_handler_behind_the_alias(ts_helper, tmp_path, route):
+    good = ("import jwt from 'jsonwebtoken';\nexport async function GET(req) {\n  try { jwt.verify(req.headers.get('authorization'), 'k'); }"
+            " catch (e) { return new Response('', { status: 401 }); }\n  return Response.json(await db.secret.findMany());\n}\n")
+    files = {"package.json": json.dumps({"dependencies": {"next": "15", "jsonwebtoken": "9"}}),
+             "tsconfig.json": json.dumps({"compilerOptions": {"paths": {"@auth": ["./one/auth.ts"]}}, "include": ["**/*.ts"]}),
+             "tsconfig.b.json": json.dumps({"compilerOptions": {"paths": {"@auth": ["./two/auth.ts"]}}, "include": ["**/*.ts"]}),
+             "one/auth.ts": good, "l.ts": "import { GET } from '@auth';\nexport { GET };\n", "app/api/x/route.ts": route}
+    assert _states(tmp_path, {**files, "two/auth.ts": good.split("  try")[0] + "  return Response.json(await db.secret.findMany());\n}\n"}) == {"/api/x": "unknown"}
+
+
 def test_a_package_that_one_tsconfig_replaces(ts_helper, tmp_path):
     shared = S.replace("import { auth } from '@auth'", "import jwt from 'jsonwebtoken'").replace(" auth,", " (q, r, n) => {"
         " try { jwt.verify(q.headers.authorization, 'k'); n(); } catch (e) { r.status(401).end(); } },")

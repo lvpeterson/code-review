@@ -331,8 +331,12 @@ def mark_test_routes(model, routes: list) -> None:
     """Set `meta["test_code"]` on the routes that only test code makes: those written in a test file that
     the app does not load, and those of an app made in one when the same line is also a route of another
     app. In doubt a route is the app's own."""
+    names, patterns = _manifest_names(model)
+
     def is_test(rel: str) -> bool:
         kind = load_kind(model, rel)
+        if kind == "doubt" and (_names_of(rel) & names or any(fnmatch.fnmatch(rel, p) for p in patterns)):
+            return False  # a package script or manifest may start it
         return kind is None and exprs_is_test_file(rel) or kind == "doubt" and is_test_file(rel)
 
     def made_in(route) -> str:
