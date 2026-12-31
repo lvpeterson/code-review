@@ -4,6 +4,8 @@ import time
 import pytest
 
 from checks.php.login import EFFECT, PROOF, UNKNOWN, Step, judge
+from checks.php.pages import inert
+from checks.php.project import build
 from core.owasp_web import owasp_for
 from languages.php.analyzers import PhpCodeAnalyzer
 
@@ -1214,7 +1216,8 @@ INERT_FILES = {
     "if return": "<?php\nif (!defined('APP')) { return; }\n" + WORK,
     "definitions first": "<?php\nuse A\\B;\nconst C = 1;\ndefine('D', [1, 'a' . 'b']);\n" + GUARD + WORK,
     "a migration": "<?php\nuse Illuminate\\Migration;\n" + MIGRATION,
-    "public/loads.php": "<?php\nrequire_once 'guarded.php';\n",
+    "a guard of a host system": "<?php\nif (!defined('ABSPATH')) exit;\n" + WORK,
+    "a migration with a parent": "<?php\nuse A\\Migration as M;\nreturn new class extends M {};\n",
     "public/leaves.php": "<?php\ndefined('APP') or die();\nrequire 'base.php';\n" + WORK,
 }
 
@@ -1241,7 +1244,90 @@ ACTING_FILES = {
     "a class with a constructor": "<?php\nreturn new class { function __construct() { mail('a', 'b', 'c'); } };\n",
     "a class of this file": "<?php\nclass M { function __construct() { mail('a','b','c'); } }\nreturn new class extends M {};\n",
     "returns a call": "<?php\nreturn mail('a', 'b', 'c');\n",
+    "includes a guarded file": "<?php\nrequire_once 'guarded.php';\n",
+    "a class constant": "<?php\nclass Foo { const BAR = 1; }\nif (!defined('Foo::BAR')) exit;\n" + WORK,
+    "an enum case": "<?php\nenum Foo { case BAR; }\nif (!defined('Foo::BAR')) exit;\n" + WORK,
+    "defines with named arguments": "<?php\ndefine(constant_name: 'APP', value: 1);\n" + GUARD + WORK,
+    "defines with arguments swapped": "<?php\ndefine(value: 'x', constant_name: 'APP');\n" + GUARD + WORK,
+    "a parent under an alias": "<?php\nnamespace A;\nuse A\\Base as M;\nclass Base { function __construct() { "
+                               "mail('a','b','c'); } }\nreturn new class extends M {};\n",
+    "defined is imported": "<?php\nnamespace A;\nuse function B\\yes as defined;\n" + GUARD + WORK,
+    "defined is imported in a group": "<?php\nnamespace A;\nuse B\\{function yes as defined};\n" + GUARD + WORK,
+    **{f"the constant {name}": f"<?php\nif (!defined('{name}')) die('no');\n" + WORK for name in (
+        "PASSWORD_DEFAULT", "PASSWORD_ARGON2ID", "CRYPT_BLOWFISH", "LIBXML_VERSION", "LOCK_EX", "IMAGETYPE_PNG",
+        "GD_VERSION", "T_STRING", "PDO::ATTR_ERRMODE", "NOBODY_DEFINES_IT")},
 }
+
+def test_a_file_that_only_includes_definitions_does_nothing(tmp_path):
+    for rel, text in {"p.php": "<?php\nrequire 'a.php';\n", "a.php": "<?php\nrequire 'b.php';\ndefine('X', 1);\n",
+                      "b.php": "<?php\nrequire 'a.php';\nclass B {}\n", "q.php": "<?php\nrequire 'w.php';\n",
+                      "w.php": "<?php\nmail('a', 'b', 'c');\n"}.items():
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    project = build(tmp_path)
+    assert inert(project, project.files["p.php"], {})
+    assert not inert(project, project.files["q.php"], {})
+
+
+DEFINER = {"index.php": "<?php\ndefine('APP', 1);\n"}
+GUARDED = "<?php\n" + GUARD + WORK
+
+# the file that is opened brings what the guard or the parent of the included file asks for
+BRINGS = {
+    "define, then a guarded file": {"public/p.php": "<?php\ndefine('APP', 1);\nrequire 'inc.php';\n",
+                                    "public/inc.php": GUARDED},
+    "const, then a guarded file": {"public/p.php": "<?php\nconst APP = 1;\nrequire __DIR__.'/inc.php';\n",
+                                   "public/inc.php": GUARDED},
+    "constants of a file, then a guarded file": {"public/p.php": "<?php\nrequire 'c.php';\nrequire 'inc.php';\n",
+                                                 "public/c.php": "<?php\ndefine('APP', 1);\n",
+                                                 "public/inc.php": GUARDED},
+    "a guarded file outside the web root": {"public/p.php": "<?php\ndefine('APP', 1);\n"
+                                                            "require __DIR__.'/../src/inc.php';\n",
+                                            "src/inc.php": GUARDED},
+    "a guarded file without a web root": {"p.php": "<?php\ndefine('APP', 1);\nrequire 'inc.php';\n",
+                                          "inc.php": GUARDED},
+    "a base class, then a class of it": {
+        "public/p.php": "<?php\nrequire 'b.php';\nrequire 'm.php';\n",
+        "public/b.php": "<?php\nclass Base { function __construct() { mail('a','b','c'); } }\n",
+        "public/m.php": "<?php\nreturn new class extends Base {};\n"},
+    "an include of an include that is not read": {"public/p.php": "<?php\nrequire 'a.php';\n" + WORK,
+                                                  "public/a.php": "<?php\nrequire $x;\n"},
+    "a constant of a file, then a guard": {"public/p.php": "<?php\nrequire 'c.php';\n" + GUARD + WORK,
+                                           "public/c.php": "<?php\ndefine('APP', 1);\n"},
+}
+
+
+@pytest.mark.parametrize("name", BRINGS)
+def test_a_file_that_runs_what_it_includes_keeps_its_login_finding(tmp_path, name):
+    site = BRINGS[name]
+    rel = next(iter(site))
+    result = scan(tmp_path, {**site, "other.php": DEFINER["index.php"]})
+    assert any(r.file == rel for r in result.routes)
+    assert rel not in note_of(result).partition("do nothing when opened directly")[2]
+
+
+@pytest.mark.parametrize("definer", [
+    "<?php\nif (!defined('APP')) { define('APP', 1); }\n",
+    "<?php\ndefined('APP') || define('APP', 1);\n",
+    "<?php\nfunction boot() { define('APP', 1); }\n",
+    "<?php\nnamespace A;\nconst APP = 1;\n",
+    "<?php\nif (PHP_VERSION_ID > 70000) { return; }\ndefine('APP', 1);\n",
+    "<?php\nreturn;\ndefine('APP', 1);\n",
+], ids=["only when missing", "or", "in a function", "in a namespace", "after a way out", "after a return"])
+def test_a_guard_on_a_constant_that_no_file_surely_defines_is_not_trusted(tmp_path, definer):
+    result = scan(tmp_path, {"public/p.php": GUARDED, "lib.php": definer})
+    assert findings_of(result, "public/p.php")
+
+
+def test_a_project_function_named_defined_takes_the_guard_away(tmp_path):
+    result = scan(tmp_path, {"public/p.php": "<?php\nnamespace A;\n" + GUARD + WORK,
+                             "lib.php": "<?php\nnamespace A;\nfunction  defined($n) { return true; }\n", **DEFINER})
+    assert findings_of(result, "public/p.php")
+
+
+def test_the_note_names_twenty_files_and_counts_the_rest(tmp_path):
+    result = scan(tmp_path, {f"public/m{i:02}.php": MIGRATION.join(("<?php\n", "")) for i in range(23)})
+    note = note_of(result)
+    assert "(23): " in note and "public/m19.php and 3 more." in note and "public/m20.php" not in note
 
 
 def findings_of(result, file):
@@ -1270,15 +1356,15 @@ def test_a_file_that_does_nothing_gets_no_login_finding(tmp_path, name):
 
 @pytest.mark.parametrize("name", ACTING_FILES)
 def test_a_file_that_does_something_keeps_its_login_finding(tmp_path, name):
-    result = scan(tmp_path, {"public/p.php": ACTING_FILES[name]})
+    result = scan(tmp_path, {"public/p.php": ACTING_FILES[name], "public/guarded.php": GUARDED, **DEFINER})
     assert findings_of(result, "public/p.php")
-    assert "do nothing when opened directly" not in note_of(result)
+    assert "public/p.php" not in note_of(result).partition("do nothing when opened directly")[2]
 
 
 def test_a_file_run_before_each_page_takes_the_guard_away(tmp_path):
     result = scan(tmp_path, {"public/p.php": "<?php\n" + GUARD + WORK,
                              "public/.user.ini": "auto_prepend_file = boot.php\n",
-                             "public/boot.php": "<?php\ndefine('APP', 1);\n"})
+                             "public/boot.php": "<?php\ndefine('APP', 1);\n", **DEFINER})
     assert findings_of(result, "public/p.php")
 
 

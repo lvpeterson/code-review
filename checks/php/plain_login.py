@@ -1557,6 +1557,10 @@ def routes(found: list[_Judged]) -> list[Route]:
     return out
 
 
+def _listed(files: list[str]) -> str:
+    return ", ".join(files[:20]) + (f" and {len(files) - 20} more" if len(files) > 20 else "")
+
+
 def findings(project: Project, found: list[_Judged], made: list[Route], others: list[Finding]) -> tuple[list, list]:
     """(AUTH-001 and PHP-AUTHZ-004, notes). `others` are the findings of the other rules."""
     out = []
@@ -1601,6 +1605,15 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
             continue
         out.append(Finding(check_id="AUTH-001", severity="medium" if item.changes else "low", title=title,
                            description=text, file=route.file, line=route.line, route=route, confidence="REVIEW"))
+    outside_root = not_served(project)
+    for front, files in outside_root.items():
+        folder = front.rpartition("/")[0]
+        out.append(Finding(
+            check_id="AUTH-001", severity="low", confidence="REVIEW", file=front, line=1,
+            title="Files outside the web root are not judged one by one",
+            description=(f"{len(files)} files only return settings or definitions: {_listed(files)}. They matter "
+                         "only if the server hands out the whole project folder, so check that the web root is "
+                         f"{folder}/.")))
     notes = []
     skipped = framework_files(project)
     # also with no page at all, so that none is missing without a word; a file of an open tag says nothing
@@ -1623,15 +1636,14 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
         if silent:
             notes[-1] += (f" Files that do nothing when opened directly (they only define something, or leave unless "
                           f"a constant is defined) got no AUTH-001 finding ({len(silent)}): "
-                          f"{', '.join(silent[:5])}.")
+                          f"{_listed(silent)}.")
         if skipped:
             notes[-1] += (f" Files that boot Laravel or Symfony are not judged ({len(skipped)}): "
                           f"{', '.join(skipped[:5])}.")
-        outside_root = not_served(project)
-        if outside_root:
-            notes[-1] += (f" Files of a Laravel or Symfony application outside its web root ({len(outside_root)}) are "
-                          "not pages, unless the server hands out more than that folder: "
-                          f"{', '.join(outside_root[:5])}{', ...' if len(outside_root) > 5 else ''}.")
+        left = sorted(f for files in outside_root.values() for f in files)
+        if left:
+            notes[-1] += (f" Files of a Laravel or Symfony application outside its web root ({len(left)}) are not "
+                          f"pages one by one, see the AUTH-001 finding of its front file: {_listed(left)}.")
         other = _other_includes(project)
         if other:
             notes[-1] += (f" Includes of files with another extension, whose PHP is not read, writes of the session "
