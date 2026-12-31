@@ -132,9 +132,12 @@ def _text(hit: Hit, found: str, rel: str, sources: list) -> str:
         source = _near(sources[0], hit)
         return f"{origin_of} {source}{more}{way or _comma(source)} reaches {where} as {phrase}."
     if rules_uses.own_reply_only(hit):
-        source = _near(sources[0], hit)
-        return (f"{origin_of} {source}{way or _comma(source)} reaches {where} as {phrase}. The app chose that server "
-                "itself; check what it may answer with.")
+        labels = [leaf.source or "" for leaf, soft in bad if leaf.state == TAINTED and not soft]
+        stored = next((x for x in labels if x.startswith(tables.STORED_REPLY)), None)
+        source = _near(sources[0] if stored is None else at(stored, rel), hit)
+        check = ("The app chose that server itself; check what it may answer with." if stored is None else
+                 "The app stores the address of that server; check who can save it, and what the server may answer with.")
+        return f"{origin_of} {source}{way or _comma(source)} reaches {where} as {phrase}. {check}"
     tainted, soft = next(((leaf, soft) for leaf, soft in bad if leaf.state == TAINTED), (None, False))
     if tainted is not None:
         source = _near(at(tainted.source or "the request", rel), hit)

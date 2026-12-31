@@ -8,7 +8,7 @@ import re
 from dataclasses import replace
 
 from checks.php import tables
-from checks.php.replies import Replies, is_own
+from checks.php.replies import Replies
 from checks.php.tables import Use
 from checks.php.values import PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN_STATE, Value, concat, is_number, join, judge, lit
 
@@ -67,8 +67,9 @@ def redirect_target(value: Value) -> Value | None:
 class Sinks(Replies):
     """Methods of the walker."""
 
-    def reply(self, node, call: str, own: bool = False) -> Value:
-        return self.source(node, f"{tables.OWN_REPLY if own else tables.REPLY}to {call}")
+    def reply(self, node, call: str, own: str | None = None) -> Value:
+        """What an outbound call answered. `own`: the label where the app chose the server, see `replies`."""
+        return self.source(node, f"{own or tables.REPLY}to {call}")
 
     def _path(self, node, label: str, value: Value, mode: str) -> None:
         self.hit(Use.PATH_WRITE if mode == "w" else Use.PATH_READ, node, label, value)
@@ -196,9 +197,10 @@ class Sinks(Replies):
                     address = concat([PLAIN_VALUE, lit("/"), address])
                 self.hit(Use.URL, node, label, address)
             if method != "baseurl":
-                return self.reply(node, label, len(values) > url and not based and holder.state != TAINTED
-                                  and (lead(values[url]) is None or bool(tables.URL_START.match(lead(values[url]))))
-                                  and is_own(values[url]) and not self.unchecked_somewhere())
+                own = None      # a relative address is completed by something that is not seen here
+                if len(values) > url and (lead(values[url]) is None or tables.URL_START.match(lead(values[url]))):
+                    own = self.own_request(node, values[url])
+                return self.reply(node, label, own)
             if first is not None and first.state == PLAIN:
                 based = frozenset({"based"})
             return Value(marks=frozenset({"http"}) | based)

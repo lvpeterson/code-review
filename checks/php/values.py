@@ -239,9 +239,6 @@ def collapse(value: Value) -> Value:
     inputs = [leaf for leaf in leaves if leaf.state == TAINTED and "num" not in leaf.marks]
     if inputs and all("called" in leaf.marks for leaf in inputs):     # all of it came out of an unknown function
         marks |= {"called"}
-    held = [leaf for leaf in leaves if leaf.const is None and leaf.state != PLAIN]
-    if held and all(leaf.state == UNKNOWN_STATE and leaf.marks & {"record", "fetched", "setting"} for leaf in held):
-        marks |= {"setting"}        # all of it is still what the app holds itself, see `replies.is_own`
     built = not value.either or "built" in value.marks or any(c.parts and not c.either for c in value.parts)
     return Value(worst(rest), value.source, safe=safe, params=value.params, maybe=maybe,
                  marks=marks | {"folded"} | ({"built"} if built else set()), keys=value.keys, fields=value.fields,
