@@ -3,7 +3,7 @@ within and across functions to dangerous calls, the pages of plain PHP and their
 was not checked."""
 from __future__ import annotations
 
-from checks.php import coverage, credentials, frameworks, plain_login, rules_taint, rules_uses
+from checks.php import coverage, credentials, frameworks, page_list, plain_login, rules_taint, rules_uses
 from checks.php.failed import Failed
 from checks.php.files import collect
 from checks.php.project import build
@@ -39,8 +39,14 @@ class PhpCodeAnalyzer(BaseFrameworkAnalyzer):
             self._failed.add("reading the PHP files", "all of it but the stored credentials", ex, deep=True)
             return []
         self._failed = self._project.failed
-        self._pages = self._made("the pages and their login", lambda: plain_login.judged(self._project), [])
-        self._page_routes = self._made("the list of pages", lambda: plain_login.routes(self._pages), [])
+        self._pages = self._made("the pages and their login", lambda: plain_login.judged(self._project), None)
+        made = None if self._pages is None else \
+            self._made("the list of pages", lambda: plain_login.routes(self._pages), None)
+        if made is None:        # the list of pages is never lost: without a judgement, each of them is unknown
+            self._pages = self._made("the files that may be pages", lambda: plain_login.unjudged(self._project), [])
+            made = self._made("the files that may be pages",
+                              lambda: page_list.bare([item.page for item in self._pages]), [])
+        self._page_routes = made
         self._frameworks = self._made("the routes of frameworks", lambda: frameworks.found(self._project), [])
         return self._page_routes + [r for f in self._frameworks for r in f.routes]
 

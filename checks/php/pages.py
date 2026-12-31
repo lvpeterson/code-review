@@ -62,8 +62,10 @@ def pages(project: Project) -> list[Page]:
 
 def not_served(project: Project) -> dict[str, list[str]]:
     """The front file of a Laravel or Symfony application -> the pages outside its web root that look like settings or
-    definitions. They stay in the list; only their findings about the login are put together."""
-    return _pages(project)[1]
+    definitions. They stay in the list; only their findings about the login are put together. Empty when the pages could
+    not be found: then every file has a finding of its own."""
+    known = getattr(project, "_page_files", None)
+    return known[1] if known else {}
 
 
 def _served(project: Project, boots: list[str]) -> dict[str, str]:

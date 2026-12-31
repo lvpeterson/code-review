@@ -19,6 +19,8 @@ from checks.php.harmless import (CLIENT, HARMLESS_CALLS, HARMLESS_CLASSES, HARML
 from checks.php.login import EFFECT, PROOF, UNKNOWN, Login, Step, judge
 from checks.php.login_seen import LoginSeen
 from checks.php.nodes import _EXITS, _children, _exits, _named_call, _operator
+from checks.php import page_list
+from checks.php.page_list import listed
 from checks.php.pages import Page, framework_files, not_served, pages
 from checks.php.parse import _preorder, node_text
 from checks.php.project import (_CALLS, _CLASSES, _INCLUDES, Budget, Func, PhpFile, Project, _arguments, _bare,
@@ -1422,7 +1424,7 @@ _TOO_DEEP = "some code is nested too deeply to follow"
 
 
 def judged(project: Project) -> list[_Judged]:
-    found = pages(project)
+    found, lost = listed(project, pages(project))
     if not found:
         return []
     budget = project.clock(SCAN_SECONDS)
@@ -1446,6 +1448,9 @@ def judged(project: Project) -> list[_Judged]:
         if budget.spent():
             out.append(_Judged(page, Login("unknown", "the time for the scan was spent"), [], []))
             continue
+        if page.file in lost:
+            out.append(_Judged(page, Login("unknown", lost[page.file]), [], []))
+            continue
         # after an error, what the judges have kept so far may be half done, so no later page is judged with it
         try:
             out.append(_judge_page(project, page, proof, reach, guards))
@@ -1454,15 +1459,20 @@ def judged(project: Project) -> list[_Judged]:
             break
         except Exception as ex:
             failures += 1
-            lost = found[at:] if failures > _FAILURES else [page]
-            for one in lost:
+            given_up = found[at:] if failures > _FAILURES else [page]
+            for one in given_up:
                 project.failed.add("judging the login of a page", one.file, ex)
                 out.append(_Judged(one, Login("unknown", "the scanner failed on this page"), [], []))
-            if len(lost) > 1:
+            if len(given_up) > 1:
                 break
             proof, reach = judges()
     _name_checks(project, out, reach, budget)
     return out
+
+
+def unjudged(project: Project) -> list[_Judged]:
+    """Every file that could be a page, as unknown: for when `judged` fails."""
+    return [_Judged(p, Login("unknown", page_list.NOT_JUDGED), [], []) for p in page_list.every(project)]
 
 
 def _name_checks(project: Project, found: list[_Judged], reach: _Reach, budget: Budget) -> None:

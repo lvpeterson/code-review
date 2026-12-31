@@ -57,6 +57,7 @@ _NUMERIC = {"==": lambda a, b: a == b, "===": lambda a, b: a == b, "!=": lambda 
             ">": lambda a, b: a > b, "<=": lambda a, b: a <= b, ">=": lambda a, b: a >= b}
 # written-out values that a comparison or a `case` label may name
 _CONSTANTS = frozenset({"string", "integer", "float", "class_constant_access_expression", "name"})
+_JUMPS = frozenset({"break_statement", "continue_statement", "goto_statement"})
 # functions that only test or measure what they are given
 _CHECKS = frozenset({"in_array", "preg_match", "filter_var", "array_key_exists", "isset", "empty", "strlen",
                      "mb_strlen", "count", "array_search", "strpos", "stripos", "str_starts_with", "str_ends_with",
@@ -2147,6 +2148,16 @@ class _Walker(Sinks):
             return join(there, missing), epoch
         return join(a[0], b[0]), min(a[1], b[1])
 
+    def _fall_in(self, mark, falls: dict) -> None:
+        """Joins the way from the case above, which the label says nothing about, to the way through the label."""
+        labelled = self.env.changes(mark)
+        self.env.revert(mark)
+        for name in [*falls, *(n for n in labelled if n not in falls)]:
+            before = self.env.data.get(name)
+            joined = self._join_entries(name, falls.get(name, before), labelled.get(name, before))
+            if joined is not None:
+                self.env.set(name, joined)
+
     def _type_asked(self, condition: Node | None) -> str | None:
         """`$v` of `switch (gettype($v))` and `switch ($t = gettype($v))`."""
         node = _bare(condition)
@@ -2164,7 +2175,7 @@ class _Walker(Sinks):
         yield self.visit(condition)
         branches, falls, default = [], None, False
         # `case` compares loosely, so what a written-out label lets through is not certain either way
-        key, from_default = self._guard_key(condition), False
+        key = self._guard_key(condition)
         typed, numeric, open_ = self._type_asked(condition), False, False    # open_: the case above goes on
 
         def run(statements):
@@ -2177,18 +2188,18 @@ class _Walker(Sinks):
                 cases.append((part, []))
             elif cases:
                 cases[-1][1].append(part)
+        plain = True        # what falls in surely does: no jump above, and no label that is not written out
         for case, extras in cases:
             mark = self.env.mark()
-            if falls:
-                for name, entry in falls.items():
-                    joined = self._join_entries(name, entry, self.env.data.get(name))
-                    if joined is not None:
-                        self.env.set(name, joined)
             default |= case.type == "default_statement"
-            from_default = case.type == "default_statement" or bool(falls) and from_default
             label = case.child_by_field_name("value")
-            if key and not from_default and self._is_constant(label):
+            limits = key and self._is_constant(label)
+            if limits:
                 self.apply([(key, condition, "maybe")], False)
+            if falls is not None:
+                self._fall_in(mark, falls)
+                if limits and not plain:
+                    self.apply([(key, condition, "maybe")], False)
             if typed:       # every way into this case is one of the types that only a number or a boolean has
                 numeric = (label is not None and label.type in ("string", "encapsed_string")
                            and self.text(label)[1:-1] in _NUMBER_NAMES and (numeric or not open_))
@@ -2206,6 +2217,8 @@ class _Walker(Sinks):
             if leaves != 2:
                 branches.append(changes)
             falls = None if stops else changes
+            plain = (plain or stops) and (label is None or self._is_constant(label)) and not any(
+                part.type in _JUMPS for statement in statements for part, _ in _preorder(statement))
             open_, numeric = not stops, numeric and not statements     # statements may have given it another value
         self.merge(branches, not default)
 
