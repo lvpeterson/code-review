@@ -313,12 +313,12 @@ def signature(v: Val, depth: int = 0):
             v.funcs, v.syms, v.cls, v.obj is not None)
 
 
-def substitute(v: Val, fid: str, args: list, depth: int = 0) -> Val:
-    """`v` of function `fid` seen by a caller that passes `args`."""
+def substitute(v: Val, fid: str, args: list, depth: int = 0, pick=lambda a: a) -> Val:
+    """`v` of function `fid` seen by a caller that passes `args`; `pick` is what counts of each argument."""
     own = [t for t in v.traces.values() if t.src[0] == "p" and t.src[1] == fid]
     fields = v.fields
     if fields is not None and depth < MAX_DEPTH:
-        fields = {k: substitute(f, fid, args, depth + 1) for k, f in fields.items()}
+        fields = {k: substitute(f, fid, args, depth + 1, pick) for k, f in fields.items()}
     if not own:
         return v if fields is v.fields else v.with_(fields=fields)
 
@@ -326,7 +326,7 @@ def substitute(v: Val, fid: str, args: list, depth: int = 0) -> Val:
         a = args[t.src[2]] if t.src[2] < len(args) else CONST
         for name in t.path:
             a = member(a, name)
-        return a
+        return pick(a)
 
     if len(v.traces) == 1 and v.fields is None and v.unk is None:
         t = own[0]

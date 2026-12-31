@@ -921,3 +921,16 @@ def test_recursion_into_a_nested_argument_settles(tmp_path, js_mode, monkeypatch
     found = taint.flows(model, routes_express.discover(model)[0], SINKS, sanitizers=SANITIZERS, models=MODELS)
     assert not [g for g in taint.gaps(model) if "settle" in g[2]] and len(walks) < 40
     assert len({f.line for f in found if f.source}) == 2  # the deep one and the one at the top
+
+
+def test_a_package_object_kept_in_a_map_is_not_called_with_the_key(tmp_path, js_mode):
+    sinks = SINKS + (Sink("node:vm#Script", (0,), "code", "T-VM"), Sink("node:vm#runInContext", (0,), "code", "T-VM"))
+
+    def rules(name, text):
+        model = _model(tmp_path / name, {"app.js": HEAD + "const vm = require('vm');\nconst cache = new Map();\n" + text})
+        return {f.line for f in taint.flows(model, routes_express.discover(model)[0], sinks)}
+    use = ("app.post('/a', (req, res) => {\n  let s = cache.get(req.body.k);\n"
+           "  if (!s) { s = new vm.Script(%s); cache.set(req.body.k, s); }\n  s.runInContext({ p: req.body.p });\n});\n")
+    assert rules("constant", use % "'1 + 1'") == set()
+    assert rules("request", use % "req.body.code") == {8}
+    assert rules("direct", "app.post('/a', (req, res) => { vm.runInContext(req.body.code, {}); });\n") == {6}

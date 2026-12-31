@@ -279,6 +279,49 @@ def command_shape(model, rel: str, e: dict) -> str | None:
     return None
 
 
+# -- SQL text on a receiver that is not traced ---------------------------------------
+
+_SQL_TEXT = re.compile(
+    r"\s*(?:--[^\n]*\n\s*|/\*.*?\*/\s*)*(?:select\s|insert\s+into\s|update\s+\S+.*?\sset\s|delete\s+from\s|"
+    r"with\s+(?:recursive\s+)?[\w\"]+\s*(?:\([^)]*\)\s*)?as\s|merge\s+into\s|truncate\s|(?:create|alter|drop)\s+(?:unique\s+|"
+    r"or\s+replace\s+|temp(?:orary)?\s+)?(?:table|index|view|schema|database|type|role|user|function|trigger|policy)\s)",
+    re.I | re.S)
+
+
+def sql_text(model, rel: str, e: dict) -> bool:
+    """Whether the first argument of the call `e`, or its `text`, `sql` or `query`, is put together from
+    a literal that starts as an SQL statement does."""
+    args = e.get("args") or []
+    first = _started_with(model, rel, args[0]) if args else {}
+    if first.get("k") == "obj":
+        first = next((_started_with(model, rel, p.get("value") or {}) for p in first.get("props") or []
+                      if p.get("key") in ("text", "sql", "query")), {})
+    while first.get("k") == "bin" and first.get("op") == "+":
+        first = first.get("l") or {}
+    if first.get("k") == "tpl" and not first.get("tag"):
+        parts = first.get("parts") or []
+        # what is filled in may be the name of a table: it does not matter for telling what the text is
+        text = "".join(p if isinstance(p, str) else " x " for p in parts)
+    else:
+        text = first.get("v") if first.get("k") == "str" else ""
+    return bool(_SQL_TEXT.match(text or ""))
+
+
+def _started_with(model, rel: str, e: dict) -> dict:
+    """`e`, or what the one variable of that name in the file starts with."""
+    if e.get("k") != "name":
+        return e
+    cache = model.cache.setdefault("js_var_inits", {})
+    if rel not in cache:
+        found = cache[rel] = {}
+        for fn in model.ir[rel].functions:
+            for d in _walk(fn.body):
+                if d.get("k") == "var" and d.get("name"):
+                    found.setdefault(d.get("sym") or d["name"], []).append(d.get("init") or {})
+    inits = [i for i in cache[rel].get(e.get("sym") or e.get("id"), []) if i]
+    return next((i for i in inits if i.get("k") in ("tpl", "bin", "str", "obj")), e)
+
+
 # -- literal getters ---------------------------------------------------------------
 
 def is_getter(model, rel: str, fn, key: str) -> bool:
