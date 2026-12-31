@@ -255,12 +255,23 @@ def _eval(e, rel: str, fn, ctx: _Ctx, depth: int):
     return _unk(f"{k} expression", rel, line)
 
 
-def _find_import(f: FileIR, local: str):
+def _find_imports(f: FileIR, local: str) -> list:
+    """[(Import, imported)] that may bind `local`: the first one, and with it every other file that the
+    same import stands for when the tsconfigs that share `f` disagree about its alias."""
     for imp in f.imports:
         for n in imp.names:
             if n.get("local") == local:
-                return imp, n.get("imported", "default")
-    return None
+                return [(i, n.get("imported", "default")) for i in same_import(f, imp)]
+    return []
+
+
+def same_import(f: FileIR, imp) -> list:
+    """The records of `f` made from the import statement of `imp`, one per file it may stand for."""
+    return [i for i in f.imports if i.spec == imp.spec and i.line == imp.line and i.names == imp.names]
+
+
+def _from_imports(hits, file, line, ctx, depth):
+    return _dedupe([x for imp, imported in hits for x in _from_import(imp, imported, file, line, ctx, depth)])
 
 
 def _eval_name(e, rel, fn, ctx, depth):
@@ -273,13 +284,13 @@ def _eval_name(e, rel, fn, ctx, depth):
         r = _eval_decl(ps, ctx, depth)
         if r is not None:
             return r
-        hit = _find_import(f, ident)
-        if hit:
-            return _from_import(*hit, rel, line, ctx, depth)
+        hits = _find_imports(f, ident)
+        if hits:
+            return _from_imports(hits, rel, line, ctx, depth)
         return _unk(f"declaration {e['sym']} not found", rel, line)
-    hit = _find_import(f, ident)
-    if hit:
-        return _from_import(*hit, rel, line, ctx, depth)
+    hits = _find_imports(f, ident)
+    if hits:
+        return _from_imports(hits, rel, line, ctx, depth)
     if ps and ps[0] == "npm":
         return [(Origin("npm", e["sym"], rel, line), None)]
     if ps:
@@ -679,7 +690,7 @@ def _eval_require(spec, rel, line, ctx, depth):
     imp = next((i for i in cands if i.line == line), cands[0] if cands else None)
     if imp is None:
         return _unk(f"require({spec}) not recorded", rel, line)
-    return _from_import(imp, "default", rel, line, ctx, depth)
+    return _from_imports([(i, "default") for i in same_import(f, imp)], rel, line, ctx, depth)
 
 
 # -- exports --------------------------------------------------------------------
@@ -717,6 +728,18 @@ def _rewritten_binding(f: FileIR, ctx) -> bool:
                for imp in f.imports for n in imp.names)
 
 
+def handed_on(model, ex) -> dict | None:
+    """The local name (an expression) of an import that the export `ex` hands on, when an alias of the
+    project stands for several files: `ex.sym` is the declaration in the first one only, however many
+    files are between, so the import records have to be followed instead."""
+    shared = model.cache.get("jsbind_shared")
+    if shared is None:
+        shared = model.cache["jsbind_shared"] = any(
+            len({i.resolved for i in same_import(f, imp)}) > 1 for f in model.ir.values()
+            for n, imp in enumerate(f.imports[1:]) if imp.line == f.imports[n].line and imp.spec == f.imports[n].spec)
+    return {"k": "name", "line": ex.line, "id": ex.via, "sym": None} if shared and ex.via else None
+
+
 def _own_export(rel, name, ctx, depth):
     """Origins of an export `rel` itself names (`export *` not followed); None when it has none."""
     f = ctx.model.ir[rel]
@@ -733,6 +756,8 @@ def _own_export(rel, name, ctx, depth):
     if name != "default" and exportwrites.replaced_by_key(ctx.model, rel, name):
         return _unk(f"export {name} of {rel} may be replaced by a later computed key or spread", rel, 0)
     for ex in f.exports:
+        if ex.name == name and (via := handed_on(ctx.model, ex)):
+            return _eval(via, rel, top, ctx, depth + 1)
         if ex.name != name or not ex.sym:
             continue
         ps = _parse_sym(ex.sym)
@@ -953,14 +978,17 @@ def _defining(rel, e, fn, ctx, depth):
         if callee.get("k") == "name" and callee.get("id") == "require" and not callee.get("sym") and args \
                 and args[0].get("k") == "str":
             imp = next((i for i in ctx.model.ir[rel].imports if i.spec == args[0]["v"]), None)
-            return _defining_import(imp, "default", ctx, depth) if imp else None
+            return _defining_import(imp, "default", ctx, depth) if imp and len(same_import(ctx.model.ir[rel], imp)) == 1 else None
     return e, rel, fn
 
 
 def _defining_name(rel, e, ctx, depth):
     model = ctx.model
     ps = _parse_sym(e.get("sym"))
-    hit = _find_import(model.ir[rel], e.get("id", ""))
+    hits = _find_imports(model.ir[rel], e.get("id", ""))
+    if len({imp.resolved for imp, _ in hits}) > 1:
+        return None
+    hit = hits[0] if hits else None
     if ps and ps[0] == "src" and ps[1] in model.ir and (ps[1] == rel or not hit):
         _, drel, name, line = ps
         idx = ctx.index(drel)
@@ -994,6 +1022,8 @@ def _defining_export(rel, name, ctx, depth):
     if reexports:
         return _defining_import(*reexports[0], ctx, depth) if len(reexports) == 1 else None
     for ex in f.exports:
+        if ex.name == name and (via := handed_on(model, ex)):
+            return _defining(rel, via, top, ctx, depth + 1)
         ps = _parse_sym(ex.sym) if ex.name == name else None
         if ps and ps[0] == "src":
             return _defining_name(rel, {"k": "name", "id": ps[2], "sym": ex.sym}, ctx, depth + 1)

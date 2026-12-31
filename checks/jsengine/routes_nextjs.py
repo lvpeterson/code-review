@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field
 
 from checks.jsengine import exportwrites, guards
-from checks.jsengine.bindings import export_names, origins, resolve_function, resolve_value
+from checks.jsengine.bindings import export_names, handed_on, origins, resolve_function, resolve_value
 from checks.jsengine.common import is_test_file, read_lines, request_fields, unrun
 from checks.jsengine.exprs import chain, is_name, is_null, is_undefined, nodes, pattern_names, prop_of
 from checks.jsengine.handlers import Handler, resolve_handler
@@ -729,6 +729,8 @@ def _exported(model, rel: str, name: str, seen: set):
     for ex in records:
         if ex.value is not None:
             out.append((rel, ex.value, top, ex.line))
+        elif via := handed_on(model, ex):
+            out.append((rel, via, top, ex.line))
         elif ex.sym:  # `export default h`: the declaration may be in the file `h` comes from
             home, _, ident = ex.sym.partition("#")
             ident = ident.split("@")[0]

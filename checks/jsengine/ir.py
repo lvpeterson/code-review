@@ -74,6 +74,7 @@ class ExportIR:
     line: int = 0
     value: dict | None = None  # a default export that is not a plain identifier
     local: str | None = None  # `export { a as b }` without a source: `a`
+    via: str | None = None  # the local name of an import that is handed on
 
 
 @dataclass
@@ -124,7 +125,7 @@ def load_file(d: dict) -> FileIR:
         path=d.get("path", ""), lang=d.get("lang", "js"), approx=bool(d.get("approx")),
         imports=[ImportIR(i.get("spec", ""), i.get("resolved"), i.get("line", 0), i.get("names") or [])
                  for i in d.get("imports") or []],
-        exports=[ExportIR(e.get("name", ""), e.get("sym"), e.get("line", 0), e.get("value"), e.get("local"))
+        exports=[ExportIR(e.get("name", ""), e.get("sym"), e.get("line", 0), e.get("value"), e.get("local"), e.get("via"))
                  for e in d.get("exports") or []],
         functions=funcs, classes=[_class(c) for c in d.get("classes") or []], top=d.get("top", ""),
         too_deep=bool(d.get("too_deep")),

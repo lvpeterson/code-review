@@ -57,6 +57,7 @@ packages = [
 "checks.jsengine" = ["data/*.json"]
 "checks.py" = ["data/*.json"]
 "languages.go" = ["data/*.json"]
+"languages.ruby.engine" = ["data/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

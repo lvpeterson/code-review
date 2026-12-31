@@ -301,7 +301,7 @@ Currently implemented (route extraction + baseline checks):
   composition analysis; `--allow-degraded` runs without the helper; OWASP
   2025/2021/API tags) -- see
   `languages/dotnet_legacy/README.md`.
-- **ruby**: rails, sinatra, grape (Ruby engine on tree-sitter: routes resolved to controller actions and handler code, effective auth per route, analysis gaps) -- see `languages/ruby/README.md`.
+- **ruby**: rails, sinatra, grape (Ruby engine on tree-sitter: routes resolved to controller actions and handler code, effective auth per route, rules over settings and secrets, rate limit and exposure hints over the route list, dependency rules with a short built-in advisory list, non-HTTP entry points, analysis gaps) -- see `languages/ruby/README.md`.
 - **php**: code (the pages of plain PHP with their login, no framework routes yet; hardcoded credentials in PHP and `.env` files; request data followed across
   functions and files to injection, file, upload, deserialization, outbound request, redirect and other calls; cross-site scripting in plain PHP and HTML output; plus the PHP crypto rules below; every scan with PHP raises `LANG-COV-001`, which lists what was not checked) -- see `languages/php/README.md`
 - **sql**: plsql (Oracle), tsql (SQL Server), ords (Oracle REST Data
@@ -396,7 +396,7 @@ javascript/express (per handler), javascript/hono, go (gin, echo, fiber, grpc), 
 | java | 40 | A01 A02 A03 A04 A05 A06 A07 A08 | A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
 | javascript | 9 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 API9 | API2 API3 API4 API6 API10 |
 | go | 62 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
-| ruby | 8 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | API1 API5 | API2 API3 API4 API6 API7 API8 API9 API10 |
+| ruby | 31 | A01 A02 A03 A04 A05 A06 A07 A08 A09 | A10 | API1 API2 API4 API5 API6 API8 API9 | API3 API7 API10 |
 | php | 29 | A01 A02 A04 A05 A06 A07 A08 A09 | A03 A10 | API7 API10 | API1 API2 API3 API4 API5 API6 API8 API9 |
 | dotnet | 82 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | sql | 106 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API7 API8 API9 API10 | none |
