@@ -48,6 +48,12 @@ def test_taint_rule_ids_tagged():
     assert "api2023" not in owasp_for("DNL-PATH-001", api_surface=True)
 
 
+def test_js_authz_rules_are_tagged():
+    assert owasp_for("JS-AUTHZ-001", api_surface=True)["api2023"] == "API5:2023 Broken Function Level Authorization"
+    assert "api2023" not in owasp_for("JS-AUTHZ-002")
+    assert owasp_for("JS-CFG-001", api_surface=True)["2021"] == "A05:2021 Security Misconfiguration"
+
+
 from core.models import Finding, Route, ScanResult
 from core.owasp_web import api_surface_for
 

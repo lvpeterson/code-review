@@ -41,6 +41,38 @@ def roslyn_helper() -> str:
     return str(binary)
 
 
+@pytest.fixture(scope="session")
+def ts_helper() -> Path:
+    """Node path with tools/ts-ir installed; skips without Node 18+. A failed
+    install is a real failure, not a skip."""
+    from checks.jsengine import helper
+
+    node = helper.find_node()
+    if node is None:
+        pytest.skip("node not on PATH; ts-ir helper cannot run")
+    major = helper.node_major(node)
+    if major is None or major < 18:
+        pytest.skip("node 18+ required for the ts-ir helper")
+    if not helper.helper_installed():
+        helper.install_helper()
+    return node
+
+
+@pytest.fixture(params=["helper", "degraded"])
+def js_mode(request, monkeypatch) -> str:
+    """Run a test once per JS frontend: the Node helper, then tree-sitter only.
+    The model cache is cleared so each mode builds its own model."""
+    from checks.jsengine import helper, project
+
+    project.reset_cache()
+    if request.param == "helper":
+        request.getfixturevalue("ts_helper")
+    else:
+        monkeypatch.setattr(helper, "find_node", lambda: None)
+    yield request.param
+    project.reset_cache()
+
+
 GO_IR_DIR = REPO_ROOT / "tools" / "go-ir"
 
 

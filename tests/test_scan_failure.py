@@ -264,3 +264,54 @@ def test_dotnet_failure_names_both(project, monkeypatch, language):
     monkeypatch.setattr(LANGUAGE_MODULES[language].detector, "detect_frameworks", returns(["config"]))
     text = next(r.failed for r in enumerate_target(project) if r.language == language)
     assert "Other dotnet and dotnet_legacy results can also be missing findings" in text
+
+
+JS_APP = ("const express = require('express');\nconst app = express();\n"
+          "app.get('/a', (req, res) => res.json({}));\napp.listen(1);\n")
+
+
+@pytest.fixture
+def with_js(project):
+    (project / "package.json").write_text('{"dependencies": {"express": "4"}}', encoding="utf-8")
+    (project / "server.js").write_text(JS_APP, encoding="utf-8")
+    return project
+
+
+def _crash_in_js(monkeypatch, where):
+    from checks.jsengine import project as jsproject, rules_auth, rules_cors
+    from languages.javascript import analyzers
+    if where in (0, 1, 2):   # finding routes, the login check, the never-denying check
+        entry = list(analyzers._FRAMEWORKS["express"])
+        entry[where] = boom()
+        monkeypatch.setitem(analyzers._FRAMEWORKS, "express", tuple(entry))
+    else:
+        target, name = {"rule": (rules_cors, "check"), "login rule": (rules_auth, "check"),
+                        "prepare": (jsproject, "prepare"), "results": (analyzers, "_results"),
+                        "extra": (analyzers, "frameworks_with_routes"),
+                        "analyzer": (get_analyzer("javascript", "express"), "find_routes")}[where]
+        monkeypatch.setattr(target, name, boom())
+
+
+@pytest.mark.parametrize("where, part, js_kept", [
+    (0, "javascript/express", True), (1, "javascript/express", True), (2, "javascript/express", True),
+    ("rule", "javascript/all frameworks", True), ("login rule", "javascript/express", True),
+    ("prepare", "javascript/all frameworks", False), ("results", "javascript/express", False),
+    ("extra", "javascript/all frameworks", True), ("analyzer", "javascript/express", False),
+])
+def test_a_crash_in_the_javascript_analyzers(with_js, tmp_path, monkeypatch, capsys, where, part, js_kept):
+    _crash_in_js(monkeypatch, where)
+    code, std, text = scan(with_js, tmp_path, monkeypatch, capsys, "--allow-degraded")
+    results = check_failed(code, std, text, part)
+    assert {("python", "flask"), ("python", "fastapi"), ("infra", "terraform")} <= others(results)
+    assert (("javascript", "express") in others(results)) == js_kept
+    if where == 1:
+        (login,) = [f for r in results for f in r["findings"] if f["check_id"] == "JS-AUTHZ-001"]
+        assert login["confidence"] == "REVIEW"
+
+
+def test_a_missing_node_still_stops_the_scan(with_js, monkeypatch, capsys):
+    from checks.jsengine import helper
+    monkeypatch.setattr(helper, "find_node", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["main.py", str(with_js)])
+    assert main.main() == 2
+    assert "--allow-degraded" in capsys.readouterr().err

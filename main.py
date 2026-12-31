@@ -8,7 +8,7 @@ Usage:
     python main.py <target_path> --language python --framework flask
     python main.py <target_path> --allow-path "/health" --allow-path "/api/public/*"
     python main.py <target_path> --fail-on medium   # exit 1 if any medium+ finding exists (CI use)
-    python main.py <target_path> --allow-degraded   # .NET Framework: continue without the Roslyn helper
+    python main.py <target_path> --allow-degraded   # continue without the Roslyn (.NET Framework) or TypeScript (JS/TS) helper
     python main.py <target_path> --sca              # + osv-scanner dependency CVEs (needs osv-scanner on PATH)
 
 Exit 3 means part of the scan failed and the reports are incomplete (see README.md).
@@ -21,6 +21,7 @@ import traceback
 from pathlib import Path
 
 from checks.dnl.helper import PreflightError
+from checks.jsengine.helper import JsPreflightError
 from core.allowlist import apply_allowlist
 from core.failures import expect, noted_failure, part
 from core.html_report import write_html
@@ -68,9 +69,9 @@ def main() -> int:
                         help="With --sca: download the OSV databases and match locally")
     parser.add_argument(
         "--allow-degraded", action="store_true",
-        help="Proceed without the Roslyn helper for .NET Framework targets: C# is parsed with tree-sitter "
-        "(no semantic symbols) and VB is scanned with patterns (REVIEW), so findings may be incomplete; "
-        "without this flag a missing helper exits 2 with install steps",
+        help="Proceed without the Roslyn helper (.NET Framework) or the TypeScript helper "
+        "(JavaScript/TypeScript): code is parsed with tree-sitter and findings may be incomplete "
+        "(REVIEW); without this flag a missing helper exits 2 with install steps",
     )
     args = parser.parse_args()
 
@@ -101,7 +102,7 @@ def main() -> int:
             force_framework=args.framework,
             allow_degraded=args.allow_degraded,
         )
-    except PreflightError as ex:
+    except (PreflightError, JsPreflightError) as ex:
         print(ex, file=sys.stderr)
         return 2
 

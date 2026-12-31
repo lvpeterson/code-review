@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from checks.dnl.helper import PreflightError
+from checks.jsengine.helper import JsPreflightError
 from core.models import Finding, ScanResult
 from core.owasp_web import owasp_for
 
@@ -80,7 +81,7 @@ def part(results: list[ScanResult], language: str, framework: str, step: str, no
     """Run one part of the scan. If it fails, add the result that says so and carry on."""
     try:
         yield
-    except (PreflightError, MemoryError):
+    except (PreflightError, JsPreflightError, MemoryError):
         raise
     except Exception as ex:
         if RERAISE:

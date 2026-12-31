@@ -11,9 +11,11 @@ import fnmatch
 from core.models import ScanResult
 
 # Missing-authentication check ids the allowlist may suppress: the generic
-# AUTH-001, the .NET legacy analyzer's DNL-AUTHZ-001, Go's GO-AUTHZ-001, the ORDS handler check
-# ORDS-AUTH-001, the Ruby engine's RB-AUTHN-001 (route without authentication) and Java's JAVA-AUTHZ-001.
-MISSING_AUTH_IDS = {"AUTH-001", "DNL-AUTHZ-001", "GO-AUTHZ-001", "ORDS-AUTH-001", "RB-AUTHN-001", "JAVA-AUTHZ-001"}
+# AUTH-001, the .NET legacy analyzer's DNL-AUTHZ-001, the JS engine's JS-AUTHZ-001, Go's GO-AUTHZ-001,
+# the ORDS handler check ORDS-AUTH-001, the Ruby engine's RB-AUTHN-001 (route without authentication) and
+# Java's JAVA-AUTHZ-001.
+MISSING_AUTH_IDS = {"AUTH-001", "DNL-AUTHZ-001", "JS-AUTHZ-001", "GO-AUTHZ-001", "ORDS-AUTH-001", "RB-AUTHN-001",
+                    "JAVA-AUTHZ-001"}
 
 
 def apply_allowlist(results: list[ScanResult], patterns: list[str]) -> None:
@@ -31,12 +33,12 @@ def apply_allowlist(results: list[ScanResult], patterns: list[str]) -> None:
         result.findings = [
             f for f in result.findings
             if not (f.check_id in MISSING_AUTH_IDS and f.route
-                    and _matches_any(f.route.path, patterns, ignore_case=f.check_id.startswith("DNL-")))
+                    and _matches_any(f.route.path, patterns, ignore_case=f.check_id.startswith(("DNL-", "JS-"))))
         ]
 
 
 def _matches_any(path: str, patterns: list[str], ignore_case: bool = False) -> bool:
     if ignore_case:
-        # ASP.NET routes are case-insensitive; fnmatch.fnmatch only folds case on Windows.
+        # ASP.NET and Express routes are case-insensitive; fnmatch.fnmatch only folds case on Windows.
         return any(fnmatch.fnmatchcase(path.lower(), pattern.lower()) for pattern in patterns)
     return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)

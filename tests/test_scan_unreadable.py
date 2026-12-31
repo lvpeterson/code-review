@@ -29,7 +29,8 @@ def unread(results):
 
 
 @pytest.mark.parametrize("name", [
-    "app.py", "templates/a.html", "C.java", "app.js", "a.ts", "app.rb", "index.php", "main.go", "C.cs", "a.csproj",
+    "app.py", "templates/a.html", "C.java", "app.js", "a.ts", "b.mjs", "b.cjs", "b.mts", "b.cts",
+    "app.rb", "index.php", "main.go", "C.cs", "a.csproj",
     "main.tf", "a.sh", ".gitlab-ci.yml",
 ])
 def test_utf16_file_is_reported(tmp_path, name):

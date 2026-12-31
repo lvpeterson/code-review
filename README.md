@@ -41,7 +41,7 @@ python main.py <target_path> --sarif report.sarif
 python main.py <target_path> --language python --framework flask   # skip detection
 python main.py <target_path> --allow-path "/health" --allow-path "/api/public/*"
 python main.py <target_path> --fail-on medium   # exit 1 if any medium+ finding exists (CI use)
-python main.py <target_path> --allow-degraded   # .NET: continue without the Roslyn helper (reduced precision)
+python main.py <target_path> --allow-degraded   # continue without the Roslyn (.NET) or Node/TypeScript (JS/TS) helper, findings REVIEW
 python main.py <target_path> --sca              # + known-vulnerable dependencies via osv-scanner (on PATH)
 ```
 
@@ -53,6 +53,12 @@ the SDK, copy a prebuilt binary to `tools/roslyn-ir/bin/` or set
 `CODE_REVIEW_ROSLYN_IR`. If the helper is unavailable the scan exits 2 with
 install steps; `--allow-degraded` parses C# with tree-sitter (no semantic symbols) and scans VB with
 patterns (REVIEW only) instead.
+
+JavaScript and TypeScript targets (Next.js included) need Node 18+ on PATH and the helper in `tools/ts-ir`
+(`npm ci` in that directory; it is installed automatically on first use when
+`npm` is available). Without Node or the install the scan exits 2 with steps;
+`--allow-degraded` analyses with tree-sitter instead and marks every JS finding
+REVIEW. Details: `languages/javascript/README.md`.
 
 A symlink or junction in the target that leads to a network host (`\\host\share`, a mapped drive) stops the
 scan with exit 2 before any file is read, since opening one can send your Windows login to that host. The message
@@ -272,7 +278,7 @@ Currently implemented (route extraction + baseline checks):
 - **java**: spring, webflux, jaxrs, servlet and java (the fallback for every other Java project, Quarkus and
   Camel included), all with taint rules for SQL, command, path and SSRF; the IDOR, validation, redirect and configuration checks run for Spring projects only (see
   `languages/java/README.md`)
-- **javascript**: express, nextjs, hono
+- **javascript**: express, hono, nextjs, fastify, koa, nestjs, node (plain and unmodelled servers); see `languages/javascript/README.md`
 - **go**: gin, echo, fiber, chi, gorilla_mux, net_http, grpc (facts from the `go-ir` helper when Go is installed, a degraded tree-sitter front end with `--allow-degraded`; see `languages/go/README.md`). Five supply chain rules (GO-SCA-001..005) read `go.mod`, `go.sum`, `go.work`, `vendor/modules.txt` and the build files against a dated, partial bundled table, with no Go toolchain, so no finding there is not proof of safety (run `--sca` or `govulncheck`)
 - **dotnet**: controllers, razorpages, minimalapi, config, deps (ASP.NET Core on modern .NET, on the
   shared C# engine; SDK projects, loose Core files and the modern build of multi-targeted projects;
@@ -351,11 +357,12 @@ entry in SARIF. Infrastructure and crypto rules additionally keep their
   the finding sits on an **API surface**. A finding is on an API surface
   when its route says so (`Route.meta["api_surface"]`: Spring
   `@RestController`, ASP.NET Core `[ApiController]` or a minimal-API route,
-  dotnet_legacy Web API/WCF/ASMX, ORDS handlers), otherwise when the scan's framework only
+  dotnet_legacy Web API/WCF/ASMX, ORDS handlers, Express routes per handler: JSON responses
+  versus rendered pages), otherwise when the scan's framework only
   serves APIs (`fastapi`, `gin`, `hono`), otherwise not. Rails routes are
   stamped only when the controller action decides it (`ActionController::API`,
   a JSON-only render, a JSON format constraint, or an HTML template) and Grape
-  routes are always API surfaces. Flask, Express, Sinatra, Django, net/http and
+  routes are always API surfaces. Flask, Sinatra, Django, net/http and
   Spring `@Controller` mix pages and JSON, so they are not guessed from the name.
 - Where a DNL rule and a shared rule describe the same risk they map to the
   same categories (hardcoded credentials A07/A07, weak crypto A04/A02, TLS
@@ -378,7 +385,7 @@ and the shared secret scanner counts for python (Lambda), php, infra and crypto.
 `sca` is the `--sca` osv-scanner path in `main.py`. An API 2023 category
 counts only if the tag can actually be emitted for that family (an "always"
 rule, or a family with an API-surface signal: python/fastapi, java,
-javascript/hono, go (gin, echo, fiber, grpc), dotnet). dotnet_legacy has its own table in
+javascript/express (per handler), javascript/hono, go (gin, echo, fiber, grpc), dotnet). dotnet_legacy has its own table in
 `languages/dotnet_legacy/README.md` (every category covered).
 `tests/test_owasp_readme.py` fails if this table drifts from `RULES`.
 
@@ -387,7 +394,7 @@ javascript/hono, go (gin, echo, fiber, grpc), dotnet). dotnet_legacy has its own
 |---|---|---|---|---|---|
 | python | 97 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | java | 32 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
-| javascript | 7 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
+| javascript | 9 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 API9 | API2 API3 API4 API6 API10 |
 | go | 62 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | ruby | 8 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | API1 API5 | API2 API3 API4 API6 API7 API8 API9 API10 |
 | php | 29 | A01 A02 A04 A05 A06 A07 A08 A09 | A03 A10 | API7 API10 | API1 API2 API3 API4 API5 API6 API8 API9 |
@@ -444,9 +451,9 @@ relative to the route decorator.
 - **java**: `tree-sitter-java` for routes and login checks
   (`checks/javaengine/`); the `javalang` package, a pure-Python Java parser,
   for the older Spring checks and the crypto rules. No JDK is required.
-- **javascript**: `tree-sitter` with the `tree-sitter-javascript`/
-  `tree-sitter-typescript` grammars -- prebuilt wheels, no Node.js or
-  compiler required either.
+- **javascript**: every framework runs on the TypeScript compiler via the Node
+  helper in `tools/ts-ir` (Node 18+, see below); the tree-sitter
+  fallback uses the `tree-sitter-javascript`/`tree-sitter-typescript` grammars.
 - **go**: the `go-ir` helper (`tools/go-ir`, built on `go/packages`) produces the fact model
   and needs Go 1.26+ on PATH. `tree-sitter-go` only drives the degraded front end,
   used when Go is missing or too old and the scan was started with `--allow-degraded`
@@ -475,7 +482,7 @@ route can carry *no* decorator at all and still be fully covered by a
 global mechanism (a Flask `@before_request`, FastAPI's app-level
 `dependencies=[Depends(...)]`, Django REST Framework's
 `DEFAULT_PERMISSION_CLASSES`, a Spring `SecurityFilterChain` bean, an
-Express `app.use(authMiddleware)`). Without detecting the global case, an
+Express `app.use(authMiddleware)`, which the JS engine resolves per route). Without detecting the global case, an
 app that does auth entirely through one of these would get every single
 route flagged; without detecting the infrastructure case, a route that
 *looks* protected gets treated as done when it isn't.
@@ -489,7 +496,10 @@ registration-order semantics -- Spring's Ant-style matcher chain is the one
 framework here that goes further and actually resolves this per-route (see
 `languages/java/README.md`); every other framework just attaches a caveat
 to each AUTH-001 finding pointing at where the global mechanism lives, for
-you to verify by hand.
+you to verify by hand. The JavaScript frameworks also resolve it per
+route, in three states (protected, unprotected, unknown): `app.use` order
+and mount prefixes are followed, and a route whose coverage cannot be proven
+is unknown (REVIEW), never protected.
 
 ## Notes on the current heuristics
 

@@ -28,7 +28,7 @@ def _cov(results):
 @pytest.mark.parametrize("language, files, location", [
     ("ruby", {"Gemfile": "source 'https://rubygems.org'\n", "lib/a.rb": "puts 1\n"}, "Gemfile"),
     ("ruby", {"cmd/b.rb": "puts 2\n", "cmd/a.rb": "puts 1\n"}, "cmd/a.rb"),
-    ("javascript", {"package.json": '{"dependencies": {"koa": "2"}}', "a.js": "let a = 1\n"}, "package.json"),
+    ("javascript", {"package.json": '{"dependencies": {"left-pad": "1"}}', "a.js": "let a = 1\n"}, "package.json"),
     ("ruby", {"lib/a.rb": "puts 1\n"}, "lib/a.rb"),
 ])
 def test_language_without_a_known_framework_is_reported(tmp_path, language, files, location):
@@ -40,6 +40,14 @@ def test_language_without_a_known_framework_is_reported(tmp_path, language, file
     assert Path(finding.file).as_posix() == location
     assert finding.line == 1
     assert finding.owasp
+
+
+def test_a_koa_project_is_analysed(tmp_path):
+    _write(tmp_path, "package.json", '{"dependencies": {"koa": "2"}}')
+    _write(tmp_path, "a.js", "let a = 1\n")
+    results = enumerate_target(tmp_path, allow_degraded=True)
+    assert _cov(results) == []
+    assert ("javascript", "koa") in {(r.language, r.framework) for r in results}
 
 
 def test_java_without_a_known_framework_runs_the_fallback_analyzer(tmp_path):

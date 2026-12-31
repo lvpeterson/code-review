@@ -15,6 +15,7 @@ from checks.dnl import files as dnl_files
 from checks.dnl import project as dnl_project
 from checks.dnl.rules_sca import _BUNDLE_DIRS
 from checks.iam_policy import POLICY_FILE_SUFFIXES
+from checks.jsengine.project import SOURCE_EXTS as JS_EXTS
 from checks.php import files as php_files
 from checks.py.project import _EXTRA_SKIP, _VENV_NAMES, _is_venv_dir
 from checks.py.templates import _SKIP_WALK, TEMPLATE_EXTS
@@ -33,7 +34,7 @@ _DOTNET = (".cs", ".vb", ".cshtml", ".vbhtml", ".aspx", ".ascx", ".master", ".as
 # Source of each language: looked at whether or not its detector saw it (it cannot see into a UTF-16 file).
 _SOURCE = {
     **dict.fromkeys((".py",), "Python"), **dict.fromkeys((".java", ".kt"), "Java"),
-    **dict.fromkeys((".js", ".jsx", ".ts", ".tsx"), "JavaScript"), ".rb": "Ruby", ".go": "Go",
+    **dict.fromkeys(JS_EXTS, "JavaScript"), ".rb": "Ruby", ".go": "Go",
     **dict.fromkeys(php_files.EXTENSIONS, "PHP"), **dict.fromkeys(_DOTNET, ".NET"),
     **dict.fromkeys(sql_files.SQL_EXTENSIONS - {".txt"}, "SQL"), **dict.fromkeys(tf_graph.TF_EXTENSIONS, "Terraform"),
     **dict.fromkeys(SHELL_EXTENSIONS, "shell"), ".gitlab-ci.yml": "GitLab CI",

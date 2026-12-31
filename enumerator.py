@@ -7,9 +7,11 @@ import sys
 from pathlib import Path
 
 from checks.dnl import project
+from checks.jsengine import project as jsproject
 from checks.dnl.helper import PreflightError
 import languages  # noqa: F401  (import triggers analyzer registration)
 from languages.go import model as go_model
+from languages.javascript import analyzers as js_analyzers
 from core.coverage import linked_folders, not_analysed
 from core.failures import copies, expect, part
 from core.links import network_links, refusal
@@ -92,7 +94,8 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
                       f"any of the {force_language} code"):
                 frameworks = expect(module.detector.detect_frameworks(target_path), (list, tuple))
         if frameworks is not None:
-            _run_frameworks(target_path, force_language, frameworks, results, allow_degraded)
+            _run_frameworks(target_path, force_language, frameworks, results, allow_degraded,
+                            forced=bool(force_framework))
         _tag(results)
         return results
 
@@ -171,7 +174,7 @@ def _report_without_failed(results: list[ScanResult], start: int, frameworks: li
 
 
 def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str], results: list[ScanResult],
-                    allow_degraded: bool = False, prepared: bool = False) -> bool:
+                    allow_degraded: bool = False, prepared: bool = False, forced: bool = False) -> bool:
     """Run the analyzers of one language. Returns True when the shared .NET model is
     prepared (here or by an earlier call), so the caller does not prepare it again."""
     if not frameworks:
@@ -198,6 +201,10 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
             go_model.prepare(target_path, allow_degraded).cache["enumerated"] = [
                 fw for fw in frameworks if fw != "config" and get_analyzer(language_name, fw) is not None]
 
+        if language_name == "javascript" and any(get_analyzer(language_name, fw) for fw in frameworks):
+            # Same contract: JsPreflightError -> CLI exit 2.
+            jsproject.prepare(target_path, allow_degraded)
+
         if language_name == "sql":
             set_reporting(frameworks)   # the dialects that report: a hit is merged only with these
         ready = True
@@ -216,6 +223,12 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
             analyzer = analyzer_cls(target_path)
             analyzer.peer_frameworks = list(frameworks)
             out.append(expect(analyzer.analyze(), ScanResult))
+
+    if language_name == "javascript" and not forced and any(get_analyzer(language_name, fw) for fw in frameworks):
+        # No manifest has to name a framework: a NestJS app may bring its own express().
+        with part(results, language_name, "all frameworks", "looking for frameworks that no manifest names",
+                  "the routes of frameworks other than " + ", ".join(frameworks)):
+            frameworks = sorted(set(frameworks) | js_analyzers.frameworks_with_routes(target_path, frameworks))
 
     # Analyzers that share one engine per scan (Ruby) learn here which of them
     # run, so project-level gaps and findings are reported exactly once.

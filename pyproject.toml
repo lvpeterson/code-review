@@ -32,6 +32,7 @@ packages = [
     "core",
     "checks",
     "checks.dnl",
+    "checks.jsengine",
     "checks.javaengine",
     "checks.php",
     "checks.py",
@@ -53,6 +54,7 @@ packages = [
 
 [tool.setuptools.package-data]
 "checks.dnl" = ["data/*.json"]
+"checks.jsengine" = ["data/*.json"]
 "checks.py" = ["data/*.json"]
 "languages.go" = ["data/*.json"]
 
@@ -60,6 +62,7 @@ packages = [
 pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
+    "requires_node: needs Node 18+ and the installed tools/ts-ir helper",
     "needs_go: requires the Go toolchain (skipped when go is not on PATH)",
     "real_git: starts git on a repository the test itself made",
 ]
