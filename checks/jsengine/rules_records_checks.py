@@ -14,6 +14,9 @@ from checks.jsengine.rules_records_common import (_GUARD_WORDS, _PERMISSION_CALL
                                                   _access, _root_of, _state, Code, Where)
 
 _SENDS = {"json", "send", "jsonp"}
+# what a user belongs to, or is, beside the names the schemas of owners go by
+_PARTY = re.compile(r"(?i)company|shop|store|merchant|vendor|client|business|clinic|school|household|family|"
+                    r"patient|student|doctor|driver")
 # fields that say who someone is, and fields of a record that name a person or point at a record
 _WHO = re.compile(r"^(?i:_?id|sub|uid|email|username|name|login|phone|handle|wallet|me|decoded|principal|claims|"
                   r"payload)$|[a-z0-9](Id|ID|Ids)$|_ids?$")
@@ -82,7 +85,7 @@ def _user_side(code: Code, fn, e) -> str:
         return "who"
     if _ROLE_FIELD.search(field) and not re.search(r"(Id|_id)s?$", field):
         return "role"
-    return "who" if _WHO.search(field) or _OWNER_FIELD.search(field) else "other"
+    return "who" if _WHO.search(field) or _OWNER_FIELD.search(field) or _PARTY.search(field) else "other"
 
 
 def _traced(code: Code, where: Where, fn, e, keys: set, depth=0, seen=None) -> bool:
@@ -167,12 +170,13 @@ def _anchors(code: Code, where: Where, access) -> set:
 
 def _same_record(code: Code, where: Where, fn, other, keys: set, side: str, anchors=frozenset()) -> str:
     """What comparing the user with `other` says about the record: "tie", "unclear" or "no"."""
-    if side == "other":
-        return "no"
     read = where.client_read(fn, other)
-    if read is not None:
+    if read is not None:  # `req.user.orders.includes(req.params.id)`
         return "tie" if read in keys else "no"
     other = _plain(other)
+    # of anything else of theirs, only a list of the records that are theirs says something: `..includes(o._id)`
+    if side == "other" and _field(code, fn, other) not in ("id", "_id"):
+        return "no"
     root = _root_of(other)
     if root in (None, "undefined", "process", "config") or not code.lookup(fn, root) \
             and root not in ("req", "request", "ctx", "res"):
@@ -185,7 +189,7 @@ def _same_record(code: Code, where: Where, fn, other, keys: set, side: str, anch
     field = _field(code, fn, other)
     if field is None:
         return "unclear"
-    return "tie" if _WHOSE.search(field) or _OWNER_FIELD.search(field) else "unclear"
+    return "tie" if _WHOSE.search(field) or _OWNER_FIELD.search(field) or _PARTY.search(field) else "unclear"
 
 
 def _passes(way, fn, s) -> Optional[bool]:

@@ -1228,3 +1228,13 @@ def test_role_checks_are_one_review_for_the_app(tmp_path, js_mode):
             "  await Order.findByIdAndDelete(req.params.id);\n});\nmodule.exports = router;\n")
     found = [f for f in _express(tmp_path, code, {"more.js": more}) if f.check_id == "JS-AUTHZ-004"]
     assert len(found) == 1 and found[0].severity == "low", [f.description for f in found]
+
+
+@pytest.mark.parametrize("body,expected", [
+    (_LOAD + "if (o.company !== req.user.company) return res.sendStatus(403);\n" + _AFTER, None),
+    (_LOAD + "if (!req.user.orders.includes(o._id)) return res.sendStatus(403);\n" + _AFTER, None),
+    ("if (!req.user.orders.includes(req.params.id)) return res.sendStatus(403);\n" + _DEL, None),
+    (_LOAD + "if (o.status !== req.user.status) return res.sendStatus(403);\n" + _AFTER, "review"),
+])
+def test_what_of_the_user_can_tie_a_record(tmp_path, js_mode, body, expected):
+    _expect(_express(tmp_path, _route(body)), "JS-AUTHZ-004", expected, js_mode)

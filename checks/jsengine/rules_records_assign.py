@@ -352,6 +352,12 @@ class Mass:
 
 def _app_filter(code: Code) -> Optional[str]:
     """A middleware of the whole app that may take fields out of the body."""
+    if not hasattr(code, "app_filter"):  # asked for every route, found once
+        code.app_filter = _find_app_filter(code)
+    return code.app_filter
+
+
+def _find_app_filter(code: Code) -> Optional[str]:
     for rel, f in code.model.ir.items():
         for fn in f.functions:
             for c in iter_calls(fn):
