@@ -1,0 +1,593 @@
+"""JS-AUTHZ-006, a whole record with a secret field sent in a response. It follows no request data.
+"""
+from __future__ import annotations
+
+import re
+from typing import NamedTuple, Optional
+
+from checks.jsengine.bindings import resolve_function
+from checks.jsengine.exprs import pattern_names, text as render
+from checks.jsengine.findings import js_finding
+from checks.jsengine.ir import _walk, iter_calls
+from checks.jsengine.taint_tables_records import EXPOSURE_RULE, READS
+from checks.jsengine.rules_records_common import (_DB_PACKAGES, _sensitive, _method, _links, Code, Where, _value_of,
+                                                  _props, _prop, _key_of, Schemas, _strings_of, _state, _name, Entry)
+
+
+# -- exposure ---------------------------------------------------------------------
+
+_SENDS = {"json", "send", "jsonp"}
+_RECORD_READS = READS | {"create", "findByIdAndUpdate", "findOneAndUpdate", "findByIdAndDelete",
+                         "findOneAndDelete", "save", "upsert", "update", "findAndCountAll"}
+_SAME_RECORD = {"lean", "exec", "populate", "sort", "limit", "skip", "where", "toJSON", "toObject", "get", "map",
+                "filter", "then", "catch", "orFail", "session", "slice", "reload", "select"}
+_THROUGH = ("map", "flatMap", "then")
+_PLAIN = ("lean", "toObject", "toJSON", "get")
+
+
+class Rec(NamedTuple):
+    model: str
+    fields: set  # the sensitive ones it still holds
+    sure: bool
+    line: int
+    live: bool  # a document: `delete` and a rest copy do not take a field out of it
+
+
+class Exposure:
+    def __init__(self, code: Code, schemas: Schemas, where: Where):
+        self.code, self.schemas, self.where = code, schemas, where
+        self.env: dict = {}  # (function, name) -> the records a callback is given under that name
+
+    def leaked(self, fn, e, depth=0) -> list:
+        """[Rec] of the whole records inside what is sent."""
+        code = self.code
+        if not isinstance(e, dict) or depth > 8:
+            return []
+        k = e.get("k")
+        if k in ("await", "spread"):
+            return self.leaked(fn, e.get("e"), depth + 1)
+        if k == "obj":
+            return self._object(fn, e, depth)
+        if k == "arr":
+            return [x for i in e.get("items") or [] for x in self.leaked(fn, i, depth + 1)]
+        if k == "cond":
+            return self.leaked(fn, e.get("then"), depth + 1) + self.leaked(fn, e.get("else"), depth + 1)
+        if k == "bin" and e.get("op") in ("||", "??", "&&"):
+            return self.leaked(fn, e.get("l"), depth + 1) + self.leaked(fn, e.get("r"), depth + 1)
+        if k in ("call", "new"):
+            return self._query(fn, e, depth)
+        if k == "member":
+            key = _key_of(e)
+            index = key is None and (e.get("computed") or {}).get("k") == "num" or str(key).isdigit()
+            if key == "_doc":
+                return self.leaked(fn, e.get("obj"), depth + 1)
+            if index or key == "rows" or (e.get("computed") or {}).get("k") == "num":
+                return self.leaked(fn, e.get("obj"), depth + 1)
+            return []
+        if k != "name":
+            return []
+        if (fn.id, e.get("id")) in self.env:
+            return self.env[fn.id, e.get("id")]
+        found = code.lookup(fn, e.get("id"))
+        if found is None:
+            return []
+        what, owner, got = found
+        if (owner.id, e.get("id")) in self.env:
+            return self.env[owner.id, e.get("id")]
+        if what == "param":
+            index, keys = got
+            if keys:
+                return []
+            bound = self._bound(owner, index, depth)
+            if bound is None:
+                bound = [x for c, a in self.where.arguments(owner, index) for x in self.leaked(c, a, depth + 1)]
+            return self._without(owner, e.get("id"), bound)
+        out = []
+        for value, keys in got:
+            if not keys:
+                out += self.leaked(owner, value, depth + 1)
+            elif keys[-1] is None and f"...{e.get('id')}" in code.source_of(owner):
+                removed = self._removed(owner, e.get("id"))  # `const {password, ...safe} = user`
+                if removed or keys == (None,) and not self._position(owner, e.get("id")):
+                    out += [r if r.live else r._replace(fields=r.fields - removed)
+                            for r in self.leaked(owner, value, depth + 1)]
+            else:
+                out += self._taken(owner, value, keys, e.get("id"), depth)
+        return self._without(owner, e.get("id"), out)
+
+    def _position(self, fn, name) -> Optional[int]:
+        """Where `name` stands in an array pattern: `const [n, users] = ..`."""
+        for d in _walk(fn.body):
+            pattern = d.get("pattern") if d.get("k") == "var" else None
+            if pattern and pattern.get("k") == "arr":
+                for i, item in enumerate(pattern.get("items") or []):
+                    if (item or {}).get("k") == "name" and item.get("id") == name:
+                        return i
+        return None
+
+    def _taken(self, fn, value, keys, name, depth) -> list:
+        """A record taken out of a pair or a result: `[a, users]`, `{ rows }`, `const [user] = ..`."""
+        if len(keys) != 1:
+            return []
+        inner = value
+        while (inner or {}).get("k") == "await":
+            inner = inner.get("e")
+        if keys[0] == "rows":
+            return self.leaked(fn, inner, depth + 1)
+        index = self._position(fn, name) if keys[0] is None else None
+        if index is None:
+            return []
+        if (inner or {}).get("k") == "call" and render(inner.get("callee") or {}) in ("Promise.all",
+                                                                                     "Promise.allSettled"):
+            given = (inner.get("args") or [{}])[0].get("items") or []
+            return self.leaked(fn, given[index], depth + 1) if index < len(given) else []
+        if any(_method(c) == "findAndCount" for c in _links(inner)) and index:
+            return []
+        return self.leaked(fn, inner, depth + 1)
+
+    def _without(self, fn, name, found) -> list:
+        """What is left of the records held by `name` after what `fn` does to them."""
+        gone, deleted, doubt = set(), set(), False
+        aliases = {name}
+        for d in _walk(fn.body):
+            if d.get("k") == "call" and _method(d) in ("forEach", "map") and d.get("args") \
+                    and ((d.get("callee") or {}).get("obj") or {}).get("id") == name:
+                each = self.code.function(d["args"][0].get("ref")) if d["args"][0].get("k") == "func" else None
+                if each and each.params and _method(d) == "forEach":
+                    more, more_deleted = self._takes(each, each.params[0].name)
+                    gone, deleted = gone | more, deleted | more_deleted
+            elif d.get("k") == "loop" and d.get("of") and d.get("body") \
+                    and ((d.get("head") or [{}])[0] or {}).get("id") == name:
+                aliases.add(d["body"][0].get("name"))
+        for alias in aliases - {None}:
+            more, more_deleted = self._takes(fn, alias)
+            gone, deleted = gone | more, deleted | more_deleted
+        for c in iter_calls(fn):
+            at = [i for i, a in enumerate(c.get("args") or []) if a.get("id") == name]
+            if not at:
+                continue
+            targets = self.code.called(fn, c)
+            for t in targets:
+                if at[0] < len(t.params):
+                    more, more_deleted = self._takes(t, t.params[at[0]].name)
+                    gone, deleted = gone | more, deleted | more_deleted
+                    doubt = doubt or self._picks_keys(t)
+            if not targets and self._first_party(fn, c):
+                doubt = True  # it is handed to code that was not read, which may take fields out
+        out = []
+        for r in found:
+            fields = r.fields - gone - (set() if r.live else deleted)
+            if fields:
+                out.append(r._replace(fields=fields, sure=r.sure and not doubt))
+        return out
+
+    @staticmethod
+    def _takes(fn, name) -> tuple:
+        """(fields written over, fields deleted) of `name` in `fn`."""
+        written, deleted = set(), set()
+        for d in _walk(fn.body):
+            if d.get("k") == "unary" and d.get("op") == "delete":
+                target, into = d.get("e") or {}, deleted
+            elif d.get("k") == "assign":
+                target, into = d.get("target") or {}, written
+                if render(d.get("value") or {}) == render(target):
+                    continue
+            else:
+                continue
+            if target.get("k") == "member" and render(target.get("obj") or {}).split(".")[0] == name:
+                into.add(_key_of(target))
+        return written, deleted
+
+    def _picks_keys(self, fn) -> bool:
+        """Does the helper take keys out that are only known as it runs?"""
+        for d in _walk(fn.body):
+            if d.get("k") == "unary" and d.get("op") == "delete" and _key_of(d.get("e") or {}) is None:
+                return True
+            if d.get("k") == "call" and _method(d) in ("fromEntries", "keys", "entries"):
+                return True
+        return False
+
+    def _first_party(self, fn, call) -> bool:
+        """Is what is called code of the project: a relative import, or a member of one?"""
+        root = re.split(r"[.(]", render(call.get("callee") or {}))[0]
+        return any(n.get("local") == root and i.spec.startswith((".", "/", "@/", "~"))
+                   for i in self.code.model.ir[self.code.rel(fn)].imports for n in i.names)
+
+    def _object(self, fn, e, depth) -> list:
+        spread, rest = [], []
+        for p in e.get("props") or []:
+            value = p.get("value")
+            if p.get("spread"):
+                spread += self.leaked(fn, value, depth + 1)
+                continue
+            key = p.get("key")
+            if key and not render(value or {}).endswith("." + key):
+                # a key after the spread takes its place; a copy of a document still carries `_doc`
+                spread = [r if r.live else r._replace(fields=r.fields - {key}) for r in spread]
+            rest += self.leaked(fn, value, depth + 1)
+        return [r for r in spread if r.fields] + rest
+
+    def _bound(self, fn, index, depth) -> Optional[list]:
+        """The records a callback of a query is given: `.then(users => ..)`, `find({}, (err, users) => ..)`."""
+        code = self.code
+        for outer in code.chain(fn)[1:2]:
+            for c in iter_calls(outer):
+                args = c.get("args") or []
+                at = next((i for i, a in enumerate(args) if a.get("k") == "func" and a.get("ref") == fn.id), None)
+                if at is None:
+                    continue
+                holder = (c.get("callee") or {}).get("obj")
+                if _method(c) in _THROUGH + ("forEach", "filter"):
+                    return self.leaked(outer, holder, depth + 1) if index == 0 else []
+                if _method(c) in _RECORD_READS and at == len(args) - 1 and at > 0 or \
+                        _method(c) in _RECORD_READS and at == len(args) - 1 and _method(c) in ("find", "findAll"):
+                    plain = {**c, "args": args[:-1]}
+                    return self.leaked(outer, plain, depth + 1) if index == 1 else []
+        return None
+
+    def _mapped(self, fn, call, depth) -> Optional[list]:
+        """`.map(cb)` and `.then(cb)`: what is sent is what the callback answers with."""
+        code = self.code
+        args = call.get("args") or []
+        if not args:
+            return None
+        if args[0].get("k") == "func":
+            f = code.function(args[0].get("ref"))
+        else:
+            got = resolve_function(code.model, code.rel(fn), args[0], fn)
+            f = got and got[1]
+        base = self.leaked(fn, (call.get("callee") or {}).get("obj"), depth + 1)
+        if not f:
+            return [r._replace(sure=False) for r in base]
+        if f.params:
+            p = f.params[0]
+            if p.name:
+                self.env[f.id, p.name] = self._without(f, p.name, base)
+            else:
+                names = list(pattern_names(p.pattern))
+                removed = {path[0] for _, path, _ in names if path and path[0]}
+                for node, path, _ in names:
+                    if path == (None,):  # the rest of `({ password, ...u }) => u`
+                        self.env[f.id, node.get("id")] = [
+                            r if r.live else r._replace(fields=r.fields - removed) for r in base
+                            if r.live or r.fields - removed]
+                    else:
+                        self.env[f.id, node.get("id")] = []
+        return [x for d in _walk(f.body) if d.get("k") == "return" and d.get("e")
+                for x in self.leaked(f, d["e"], depth + 1)]
+
+    def _removed(self, fn, rest) -> set:
+        for d in _walk(fn.body):
+            if d.get("k") == "var" and d.get("pattern"):
+                names = list(pattern_names(d["pattern"]))
+                if rest in [n.get("id") for n, _, _ in names]:
+                    return {path[0] for n, path, _ in names if n.get("id") != rest and path and path[0]}
+        return set()
+
+    def _made(self, fn, call) -> list:
+        """`new User({ .. })`: a record that was not loaded, so nothing is kept back from it."""
+        name, _ = self.schemas.of(fn, call.get("callee"))
+        model = self.schemas.get(name)
+        if not model:
+            return []
+        rec = self._record(model, _all_sensitive(self.schemas, model.name, made=True), True, call.get("line", 0))
+        rec = rec._replace(live=model.library in ("mongoose", "sequelize"))
+        return [rec] if rec.fields else []
+
+    def _record(self, model, fields, sure, line, lean=False) -> Rec:
+        """The record as its JSON form sends it: a lean one has no `toJSON`."""
+        change = self.schemas.transforms.get(model.name.lower())
+        if change and not lean:
+            fields = fields - change.removed
+            if change.kept is not None:
+                fields = fields & change.kept
+            sure = sure and not change.unread
+        return Rec(model.name, fields, sure, line, False)
+
+    def _table(self, fn, links) -> Optional[list]:
+        """A query that starts at a table: Drizzle `.returning()`, Knex `knex('users')`."""
+        names = [_method(c) for c in links]
+        inner = links[-1] if links else {}
+        args = inner.get("args") or []
+        if "returning" in names and not links[names.index("returning")].get("args"):
+            for c in links:
+                if _method(c) in ("insert", "update", "delete") and c.get("args"):
+                    table = self.schemas.get(c["args"][0].get("id") or c["args"][0].get("prop"))
+                    if table and table.library == "drizzle":
+                        fields = _all_sensitive(self.schemas, table.name)
+                        return [Rec(table.name, fields, True, c.get("line", 0), False)] if fields else []
+        if (inner.get("callee") or {}).get("k") == "name" and args and args[0].get("k") == "str" \
+                and re.match(r"(?i)^(user|account)s?$", args[0].get("v", "")) and self._imports_database(self.code.rel(fn)) \
+                and set(names[:-1]) <= {"select", "where", "andWhere", "first", "orderBy", "limit", "offset", "whereIn",
+                                        "then"} \
+                and not any(a.get("v") != "*" for c in links[:-1] if _method(c) == "select" for a in c.get("args") or []):
+            return [Rec(args[0]["v"], {"password"}, False, inner.get("line", 0), False)]
+        return None
+
+    def _query(self, fn, call, depth) -> list:
+        code, schemas = self.code, self.schemas
+        if call.get("k") == "new":
+            return self._made(fn, call)
+        links = _links(call)
+        for c in links:
+            if _method(c) in _THROUGH and (c.get("args") or [{}])[0].get("k") in ("func", "name"):
+                got = self._mapped(fn, c, depth)
+                if got is not None:
+                    return got
+        selected = self._selected(fn, links)
+        if selected is None:
+            selected = self._table(fn, links)
+        if selected is not None:
+            return selected
+        reads = [i for i, c in enumerate(links) if _method(c) in _RECORD_READS]
+        at = next((i for i in reads if schemas.of(fn, (links[i].get("callee") or {}).get("obj"))[0]), None)
+        if at is None:
+            at = next((i for i in reads
+                       if re.match(r"^(User|Account)s?$", render((links[i].get("callee") or {}).get("obj") or {}))
+                       and self._imports_database(code.rel(fn))), None)
+        if at is None:
+            return self._other(fn, call, depth)
+        query, after = links[at], links[:at]
+        if any(_method(c) not in _SAME_RECORD for c in after):
+            return []
+        receiver = (query.get("callee") or {}).get("obj")
+        name, traced = schemas.of(fn, receiver)
+        model = schemas.get(name)
+        line = query.get("line", 0)
+        selects = [s for c in after if _method(c) == "select" for a in c.get("args") or []
+                   for s in _strings_of(code, fn, a)]
+        chosen_objects = [a for c in after if _method(c) == "select" for a in c.get("args") or []
+                          if a.get("k") == "obj"]
+        args = query.get("args") or []
+        options = next((a for a in args if (_value_of(code, fn, a)[1] or {}).get("k") == "obj"), None)
+        if model is None:
+            plain = name or render(receiver or {})
+            narrowed = any(k in ("select", "omit", "attributes", "projection")
+                           for a in args for k, _, _ in _props(code, fn, a) or ())
+            if re.match(r"^(user|account)s?$", plain or "", re.I) and not selects and not chosen_objects \
+                    and not narrowed:
+                return [Rec(plain, {"password"}, False, line, False)]
+            return []
+        # what is only just made or saved was not loaded, so `select: false` kept nothing back
+        made = _method(query) in ("create", "save")
+        fields = _all_sensitive(schemas, model.name, made) | {f for f in model.hidden if f"+{f}" in selects}
+        if selects:
+            if all(s.startswith(("-", "+")) for s in selects):
+                fields -= {s[1:] for s in selects if s.startswith("-")}
+            else:
+                fields &= set(selects) | {s[1:] for s in selects if s.startswith("+")}
+        for obj in chosen_objects:
+            picked = {p.get("key") for p in obj.get("props") or [] if (p.get("value") or {}).get("v") not in (0, False)}
+            dropped = {p.get("key") for p in obj.get("props") or []} - picked
+            fields = fields & picked if picked else fields - dropped
+        if model.library == "mongoose" and len(args) > 1 and _method(query) in ("find", "findOne", "findById"):
+            projection = _strings_of(code, fn, args[1])
+            got = _props(code, fn, args[1])
+            if projection:
+                fields = fields - {s[1:] for s in projection} if all(s.startswith("-") for s in projection) \
+                    else fields & set(projection)
+            elif got is not None:
+                fields -= {k for k, _, _ in got}
+        fields = self._options(fn, options, fields)
+        methods = {_method(c) for c in after}
+        lean = "lean" in methods or any(
+            k in ("raw", "lean") and (v or {}).get("v") is True for k, v, _ in _props(code, fn, options) or ())
+        live = model.library in ("mongoose", "sequelize") and not lean and not methods & set(_PLAIN) \
+            and render(receiver or {}).split(".")[-2:-1] != ["prisma"]
+        rec = self._record(model, fields, traced, line, lean)._replace(live=live)
+        out = [rec] if rec.fields else []
+        return out + self._related(fn, model, after, options, traced, line, live)
+
+    def _other(self, fn, call, depth) -> list:
+        """A call that is no query: a helper, or a way of copying what it is given."""
+        code = self.code
+        name, args = _method(call), call.get("args") or []
+        holder = (call.get("callee") or {}).get("obj")
+        targets = code.called(fn, call)
+        if targets:
+            out = [x for t in targets for d in _walk(t.body) if d.get("k") == "return" and d.get("e")
+                   for x in self.leaked(t, d["e"], depth + 1)]
+            return [r._replace(sure=False) for r in out] if any(self._picks_keys(t) for t in targets) else out
+        if name in _PLAIN:
+            return [r._replace(live=False) for r in self.leaked(fn, holder, depth + 1)]
+        if name in ("filter", "slice", "sort", "reverse", "at", "find") and holder:
+            return self.leaked(fn, holder, depth + 1)
+        if name == "save" and not args:  # `await user.save()` answers with the record
+            return self.leaked(fn, holder, depth + 1)
+        label = render(call.get("callee") or {})
+        if label in ("JSON.stringify", "Object.assign", "Promise.all", "Promise.resolve", "structuredClone"):
+            return [x for a in args for x in self.leaked(fn, a, depth + 1)]
+        if name == "omit" and args:
+            left = {t for a in args[1:] for t in _strings_of(code, fn, a)}
+            return [r._replace(fields=r.fields - left) for r in self.leaked(fn, args[0], depth + 1) if r.fields - left]
+        if self._first_party(fn, call):
+            return [r._replace(sure=False) for a in args for r in self.leaked(fn, a, depth + 1)]
+        return []
+
+    def _selected(self, fn, links) -> Optional[list]:
+        """drizzle `db.select().from(users)`: every column of the table. None when it is no such chain."""
+        names = [_method(c) for c in links]
+        if "from" not in names or "select" not in names:
+            return None
+        source = links[names.index("from")].get("args") or []
+        if links[names.index("select")].get("args") or not source:
+            return []  # the columns are named
+        table = self.schemas.get(source[0].get("id") or source[0].get("prop"))
+        if not table or table.library != "drizzle":
+            return []
+        fields = _all_sensitive(self.schemas, table.name)
+        return [Rec(table.name, fields, True, links[0].get("line", 0), False)] if fields else []
+
+    def _imports_database(self, rel) -> bool:
+        return any(_DB_PACKAGES.match(i.spec) or i.resolved for i in self.code.model.ir[rel].imports)
+
+    def _options(self, fn, options, fields) -> set:
+        code = self.code
+        for key, value, f in (_props(code, fn, options) or ()) if options is not None else ():
+            got = _props(code, f, value)
+            if key in ("select", "projection", "attributes", "columns") and got is None:
+                chosen = set(_strings_of(code, f, value))
+                fields = fields & chosen
+            elif key in ("select", "projection", "columns"):
+                on = {k for k, v, _ in got if (v or {}).get("v") not in (False, 0)}
+                fields = fields & on if on else fields - {k for k, _, _ in got}
+            elif key == "omit":
+                fields = fields - {k for k, _, _ in got or ()}
+            elif key == "attributes":
+                for k, v, g in got:
+                    if k == "exclude":
+                        fields = fields - set(_strings_of(code, g, v))
+        return fields
+
+    def _related(self, fn, model, after, options, traced, line, live) -> list:
+        """Records pulled in with the one asked for: `populate`, `include`, `relations`."""
+        code, schemas = self.code, self.schemas
+        refs = dict(model.refs)
+        wanted = []  # (model name, the sensitive fields that come with it)
+        for c in after:
+            args = c.get("args") or []
+            if _method(c) != "populate" or not args:
+                continue
+            if args[0].get("k") == "str":
+                chosen = _strings_of(code, fn, args[1]) if len(args) > 1 else []
+                wanted += [(refs.get(part), self._chosen(refs.get(part), chosen)) for part in args[0]["v"].split()]
+            else:
+                path = _prop(code, fn, args[0], "path")
+                select = _prop(code, fn, args[0], "select")
+                if path:
+                    name = refs.get((path[1] or {}).get("v"))
+                    wanted.append((name, self._chosen(name, _strings_of(code, *select) if select else [])))
+        keys = ("include", "relations", "populate") + (("select",) if model.library == "prisma" else ())
+        for key, value, f in (_props(code, fn, options) or ()) if options is not None else ():
+            if key in keys:
+                wanted += self._included(f, model, value, 0)
+        out = []
+        for name, fields in wanted:
+            other = schemas.get(name)
+            if other and fields:
+                rec = self._record(other, fields, traced, line)._replace(live=live)
+                if rec.fields:
+                    out.append(rec)
+        return out
+
+    def _chosen(self, name, chosen) -> set:
+        fields = _all_sensitive(self.schemas, name)
+        if chosen:
+            fields = fields - {s[1:] for s in chosen} if all(s.startswith("-") for s in chosen) \
+                else fields & set(chosen)
+        return fields
+
+    def _included(self, fn, model, value, depth) -> list:
+        """[(model name, sensitive fields)] of what `include` or `relations` names, however deep."""
+        code, schemas = self.code, self.schemas
+        if depth > 4 or not value:
+            return []
+        refs = dict(model.refs) if model else {}
+        fn, v = _value_of(code, fn, value)
+        out = []
+
+        def add(name, options):
+            other = schemas.get(name)
+            if not other:
+                return
+            fields = _all_sensitive(schemas, other.name)
+            if options is not None:
+                fields = self._options(fn, options, fields)
+                for key, nested, g in _props(code, fn, options) or ():
+                    if key in ("include", "relations", "select", "populate"):
+                        out.extend(self._included(g, other, nested, depth + 1))
+            out.append((other.name, fields))
+
+        if (v or {}).get("k") == "str":
+            current = model
+            for part in v.get("v", "").split("."):
+                name = dict(current.refs).get(part) if current else None
+                add(name, None)
+                current = schemas.get(name)
+        elif (v or {}).get("k") == "arr":
+            for item in v.get("items") or []:
+                _, inner = _value_of(code, fn, item)
+                if (inner or {}).get("k") == "obj":
+                    given = _prop(code, fn, item, "model")
+                    if given:
+                        add(schemas.of(*given)[0] or render(given[1]), item)
+                elif (inner or {}).get("k") == "str":
+                    out += self._included(fn, model, inner, depth + 1)
+                else:
+                    add(schemas.of(fn, item)[0] or render(item or {}), None)
+        elif (v or {}).get("k") == "obj":
+            for key, nested, g in _props(code, fn, v) or ():
+                if key in refs and (nested or {}).get("v") is not False:
+                    other = schemas.get(refs[key])
+                    if model.library != "prisma" and (nested or {}).get("k") == "obj" and other:
+                        add(other.name, None)  # TypeORM: the keys are relations of the relation
+                        out += self._included(g, other, nested, depth + 1)
+                    else:
+                        add(refs[key], nested if (nested or {}).get("k") == "obj" else None)
+        return out
+
+
+def _all_sensitive(schemas, name, made=False) -> set:
+    model = schemas.get(name)
+    if not model:
+        return set()
+    hidden = model.excluded if made else model.hidden
+    return {f for f in model.fields if _sensitive(f)} - set(hidden) \
+        - {f for m, f in schemas.omitted if m == model.name.lower()}
+
+
+def _sent(code: Code, entry: Entry) -> list:
+    """[(function, expr, line)] of what the route answers with."""
+    out = []
+    handler = entry.handler
+    framework = entry.route.meta.get("framework") or "express"
+    inner = [handler]
+    for fn in inner:  # the callbacks, and theirs
+        inner += [f for d in _walk(fn.body) if d.get("k") == "func" and (f := code.function(d.get("ref")))
+                  and len(inner) < 40]
+    for fn in inner:
+        for d in _walk(fn.body):
+            k = d.get("k")
+            if k == "call" and _method(d) in _SENDS and d.get("args"):
+                holder = (d.get("callee") or {}).get("obj") or {}
+                root = re.split(r"[.(]", render(holder))[0]
+                if root in ("res", "response", "reply", "ctx", "c", "NextResponse", "Response") \
+                        or holder.get("k") == "call":
+                    out.append((fn, d["args"][0], d.get("line", 0)))
+            elif k == "assign" and render(d.get("target") or {}) in ("ctx.body", "ctx.response.body"):
+                out.append((fn, d.get("value"), d.get("line", 0)))
+    if framework in ("nestjs", "fastify", "hono") or entry.route.handler_name == "getServerSideProps":
+        out += [(handler, d["e"], d.get("line", 0)) for d in _walk(handler.body)
+                if d.get("k") == "return" and d.get("e")]
+    return out
+
+
+def _exposure_findings(code: Code, schemas: Schemas, entries: list, wheres: dict) -> list:
+    sites: dict = {}
+    for entry in entries:
+        if entry.handler is None:
+            continue
+        judge = Exposure(code, schemas, wheres[id(entry)])
+        found = [(x, fn, line) for fn, e, line in _sent(code, entry) for x in judge.leaked(fn, e) if x.fields]
+        if not found:
+            continue
+        best, fn, line = max(found, key=lambda x: (x[0].sure, -x[2]))
+        others = sorted({x.model for x, _, _ in found} - {best.model})
+        sites.setdefault((code.rel(fn), line, best.model), (best.fields, best.sure, entry.route, others))
+    out = []
+    for (rel, line, name), (fields, sure, route, others) in sorted(sites.items(), key=lambda x: x[0]):
+        many = len(fields) > 1
+        text = (f"A whole {name} record is sent in the response, with the field{'s' if many else ''} "
+                f"{', '.join(sorted(fields))}. No select, exclude, toJSON transform or serializer was found that "
+                f"removes {'them' if many else 'it'}. Route: {_name(route)}.")
+        if others:
+            text += f" The same route also sends records with secret fields of {', '.join(others)}."
+        if not sure:
+            text += " The schema, the model or what changes the record on the way could not be fully read."
+        if _state(route) == "unprotected":
+            text += " The route has no login (JS-AUTHZ-001)."
+        out.append(js_finding(
+            EXPOSURE_RULE, "medium", "A record with a secret field is sent whole", text, rel, line,
+            model=code.model, route=route, api_surface=bool(route.meta.get("api_surface")),
+            confidence=None if sure else "REVIEW"))
+    return out

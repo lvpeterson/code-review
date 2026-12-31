@@ -562,7 +562,8 @@ through a function or component, template engines not named above, and `pino-pre
 
 ## Records (data layer)
 
-Access to single records (`checks/jsengine/rules_records.py`, tables in
+Access to single records (`checks/jsengine/rules_records.py` and its `_common`, `_owner`, `_assign` and
+`_exposure` modules, tables in
 `checks/jsengine/taint_tables_records.py`): Mongoose, MongoDB, Sequelize, TypeORM, Prisma, Knex, Drizzle,
 `pg` and `mysql`. There is at most one finding for each route.
 

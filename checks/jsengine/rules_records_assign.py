@@ -1,0 +1,495 @@
+"""JS-AUTHZ-005, mass assignment: request data written to a record without choosing the fields.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Optional
+
+from checks.jsengine.bindings import resolve_value
+from checks.jsengine.exprs import pattern_names, text as render
+from checks.jsengine.findings import js_finding
+from checks.jsengine.ir import _walk
+from checks.jsengine.taint_tables_records import MASS_RULE
+from checks.jsengine.rules_records_common import (_PRIVILEGE, _ROLE_FIELD, _method, _links, _OWNER_FIELD, Code, Where,
+                                                  _value_of, _props, _prop, _is_record, _strings_of, _state, _name,
+                                                  Entry)
+from checks.jsengine.rules_records_owner import _route_key
+
+
+# -- mass assignment --------------------------------------------------------------
+
+_WHOLE, _FILTERED = "whole", "filtered"
+_OPEN = "the schema lets unknown keys through"
+_PICKERS = {"pick", "pickBy", "matchedData", "only"}
+_DENIERS = {"omit", "omitBy", "without"}
+_KEEPERS = {"assign", "merge", "defaults", "cloneDeep", "clone", "freeze", "structuredClone", "create",
+            "fromEntries", "entries"}
+_PARSES = {"parse", "parseAsync", "safeParse", "validate", "validateAsync", "validateSync", "cast"}
+
+
+def _worst(found: list) -> Optional[tuple]:
+    kept = [f for f in found if f]
+    return next((f for f in kept if f[0] == _WHOLE), kept[0] if kept else None)
+
+
+def _closed_body(code: Code, route) -> bool:
+    """Does the body schema of this route, at its top level, refuse other fields?"""
+    for fn, call in code.calls_by_line.get((route.file, route.line), ()):
+        for a in call.get("args") or []:
+            got = (fn, a)
+            for key in ("schema", "body", "additionalProperties"):
+                got = _prop(code, got[0], got[1], key)
+                if not got:
+                    break
+            if got and (got[1] or {}).get("v") is False:
+                return True
+    return False
+
+
+class Mass:
+    def __init__(self, code: Code, where: Where, entry: Entry):
+        self.code, self.where, self.entry = code, where, entry
+        self.seen: dict = {}  # (function, name) -> kind
+
+    def kind(self, fn, e, depth=0) -> Optional[tuple]:
+        """("whole"|"filtered", why) of a value that is written; None when its keys are chosen by the code."""
+        code, where = self.code, self.where
+        if not isinstance(e, dict) or depth > 8:
+            return None
+        k = e.get("k")
+        if k in ("await", "spread"):
+            return self.kind(fn, e.get("e"), depth + 1)
+        if k == "name" and (found := code.lookup(fn, e.get("id"))) and found[0] == "var":
+            for value, keys in found[2]:  # `const {password, ...rest} = req.body` names what is left out
+                if keys and keys[-1] is None and f"...{e.get('id')}" in code.source_of(found[1]):
+                    inner = self.kind(found[1], value, depth + 1)
+                    return inner and (_FILTERED, "only the named fields are left out")
+        path = where.request_path(fn, e)
+        if path is not None:
+            if path[:1] in (("request",), ("req",)):
+                path = path[1:]
+            if not path:
+                return (_WHOLE, "") if k == "name" and e.get("id") in ("body", "dto") else None
+            if path[0] in ("body", "query", "json", "parseBody", "formData"):
+                if len(path) == 1:
+                    return self._validated(fn, e, path[0])
+                # `req.body.user`, `const { user } = req.body`, `const { data } = await req.json()`
+                if len(path) == 2 and path[0] in ("body", "json") and self._object_name(path[1]):
+                    return _FILTERED, "an object inside the request body is written whole"
+            return None
+        if k == "member" and e.get("prop") in ("data", "value"):
+            f, made = _value_of(code, fn, e.get("obj"))  # `schema.safeParse(req.body).data`
+            if (made or {}).get("k") == "call" and _method(made) in _PARSES:
+                return self.kind(f, made, depth + 1)
+        if k == "obj":
+            return _worst([self.kind(fn, p.get("value"), depth + 1) for p in e.get("props") or []
+                           if p.get("spread") or str(p.get("key", "")).startswith("$")
+                           or p.get("key") in ("data", "values", "attributes")])
+        if k == "arr":
+            return _worst([self.kind(fn, i, depth + 1) for i in e.get("items") or []])
+        if k == "cond":
+            return _worst([self.kind(fn, e.get("then"), depth + 1), self.kind(fn, e.get("else"), depth + 1)])
+        if k == "bin":
+            return _worst([self.kind(fn, e.get("l"), depth + 1), self.kind(fn, e.get("r"), depth + 1)])
+        if k in ("call", "new"):
+            return self._call(fn, e, depth)
+        if k != "name":
+            return None
+        key = (fn.id, e.get("id"))
+        if key not in self.seen:
+            self.seen[key] = None  # while it is being worked out
+            self.seen[key] = self._named(fn, e, depth)
+        return self.seen[key]
+
+    def _named(self, fn, e, depth) -> Optional[tuple]:
+        code, where = self.code, self.where
+        found = code.lookup(fn, e.get("id"))
+        if found is None:
+            return None
+        what, owner, got = found
+        if what == "var":
+            for value, keys in got:
+                if keys:  # a field taken out by name, except what a parse call answers with
+                    made = value or {}
+                    while made.get("k") == "await":
+                        made = made.get("e") or {}
+                    if not (keys[-1] in ("data", "value") and made.get("k") == "call" and _method(made) in _PARSES):
+                        continue
+                inner = self.kind(owner, value, depth + 1)
+                if inner:
+                    if any(d.get("k") == "unary" and d.get("op") == "delete"
+                           and render((d.get("e") or {}).get("obj") or {}) == e.get("id") for d in _walk(owner.body)):
+                        return _FILTERED, "some fields are removed first"
+                    return inner
+            added = [{"key": k, "value": v} for k, v in code.fields(owner, e.get("id"))]
+            return self.kind(owner, {"k": "obj", "props": added}, depth + 1) if added else None
+        index, keys = got
+        if keys:
+            return None
+        return _worst([self.kind(caller, arg, depth + 1) for caller, arg in where.arguments(owner, index)])
+
+    @staticmethod
+    def _object_name(name) -> bool:
+        return str(name) in ("data", "user", "profile", "update", "updates", "payload", "attributes", "fields",
+                             "users", "items", "records", "rows", "entries")
+
+    def _call(self, fn, e, depth) -> Optional[tuple]:
+        code = self.code
+        name, args = _method(e), e.get("args") or []
+        holder = (e.get("callee") or {}).get("obj") or {}
+        if name == "valid" and render(holder).endswith(".req"):
+            return self._checked_by_route(e)
+        targets = code.called(fn, e)
+        if targets:
+            return _worst([self.kind(t, d["e"], depth + 1) for t in targets for d in _walk(t.body)
+                           if d.get("k") == "return" and d.get("e")])
+        inner = _worst([self.kind(fn, a, depth + 1) for a in args])
+        if name in _PARSES:
+            if render(holder) == "JSON":
+                return inner
+            strips = self._strips(fn, holder, args)
+            if strips is True or not inner:
+                return None
+            if strips is False:
+                return _WHOLE, _OPEN
+            return _FILTERED, f"it goes through `{render(e.get('callee') or {})}`, whose schema could not be read"
+        if inner is None or name in _PICKERS:
+            return None
+        if name in _DENIERS:
+            return _FILTERED, "only the named fields are left out"
+        if name in _KEEPERS:
+            return inner
+        return _FILTERED, f"it goes through `{render(e.get('callee') or {})}`, whose effect could not be read"
+
+    def _strips(self, fn, holder, args) -> Optional[bool]:
+        """Does the schema keep only its own keys? None: not known."""
+        code = self.code
+        chain, cur, f, rel = [], holder, fn, code.rel(fn)
+        for _ in range(12):
+            if not isinstance(cur, dict):
+                break
+            if cur.get("k") == "call":
+                chain.append(_method(cur))
+                if _method(cur) in ("object", "strictObject", "looseObject"):
+                    break
+                cur = (cur.get("callee") or {}).get("obj")
+            elif cur.get("k") == "member":
+                cur = cur.get("obj")
+            elif cur.get("k") == "name":
+                found = resolve_value(code.model, rel, cur, f, deep=True)
+                if not found:
+                    break
+                cur, rel, f = found
+            else:
+                break
+        if not {"object", "strictObject", "looseObject"} & set(chain):
+            return None
+        if {"passthrough", "loose", "catchall", "looseObject", "unknown"} & set(chain):
+            return False
+        root = render((cur or {}).get("callee") or {}).split(".")[0]
+        specs = [i.spec for i in code.model.ir[rel].imports for n in i.names if n.get("local") == root]
+        given = json.dumps(args[1:]) + json.dumps((cur or {}).get("args") or [])
+        if any(s == "zod" or s.startswith("zod/") for s in specs):
+            return True
+        if any(s in ("joi", "@hapi/joi") for s in specs):
+            return True if "stripUnknown" in given else None
+        if "yup" in specs:
+            return "stripUnknown" in given
+        return None
+
+    def powers(self, fn, e) -> list:
+        """The fields that give a right, taken from the request one by one."""
+        code, where = self.code, self.where
+        out = []
+        for key, value, f in _props(code, fn, e) or ():
+            if key and _PRIVILEGE.match(key) and (where.client_read(f, value) or "").startswith(
+                    ("req.body", "req.json", "req.query")):
+                out.append(key)
+        f, made = _value_of(code, fn, e)
+        if (made or {}).get("k") != "call":
+            return out
+        args = made.get("args") or []
+        if _method(made) in _PICKERS and args and _body_of(where, f, args[0]):
+            out += [k for a in args[1:] for k in _strings_of(code, f, a) if _PRIVILEGE.match(k)]
+        elif _method(made) in _PARSES and any(_body_of(where, f, a) for a in args):
+            cur, rel = (made.get("callee") or {}).get("obj"), code.rel(f)
+            for _ in range(12):
+                if not isinstance(cur, dict):
+                    break
+                if cur.get("k") == "call" and _method(cur) in ("object", "strictObject", "looseObject"):
+                    given = (cur.get("args") or [{}])[0]
+                    out += [p.get("key") for p in given.get("props") or [] if _PRIVILEGE.match(p.get("key") or "")]
+                    break
+                if cur.get("k") == "name":
+                    found = resolve_value(code.model, rel, cur, f, deep=True)
+                    if not found:
+                        break
+                    cur, rel, f = found
+                    continue
+                cur = (cur.get("callee") or {}).get("obj") if cur.get("k") == "call" else cur.get("obj")
+        return out
+
+    def _checked_by_route(self, call) -> Optional[tuple]:
+        """Hono `c.req.valid('json')`: what the validator on the route lets through."""
+        code, route = self.code, self.entry.route
+        if (call.get("args") or [{}])[0].get("v") not in ("json", "form", "query"):
+            return None
+        for fn, made in code.calls_by_line.get((route.file, route.line), ()):
+            for a in made.get("args") or []:
+                given = a.get("args") or []
+                if a.get("k") == "call" and _method(a).endswith("alidator") and len(given) > 1:
+                    strips = self._strips(fn, given[1], [])
+                    if strips is True:
+                        return None
+                    if strips is False:
+                        return _WHOLE, _OPEN
+        return _FILTERED, "it goes through a validator whose schema could not be read"
+
+    def _validated(self, fn, e, part) -> Optional[tuple]:
+        """The whole body, after what may have filtered it on the way in."""
+        code, where = self.code, self.where
+        route = self.entry.route
+        # Nest: the DTO, when a validation pipe strips what it does not declare
+        cur, f = e, fn
+        for _ in range(6):
+            if (cur or {}).get("k") != "name":
+                break
+            found = code.lookup(f, cur.get("id"))
+            if not found:
+                break
+            what, owner, got = found
+            if what == "var":
+                cur, f = got[0][0], owner
+                continue
+            param = owner.params[got[0]]
+            if param.decorators:
+                return self._pipe(owner, param)
+            given = where.arguments(owner, got[0])
+            if not given:
+                break
+            f, cur = given[0]
+        schema = route.meta.get("schema")
+        if schema and "body" in schema:
+            if _closed_body(code, route):
+                return None
+            return _FILTERED, "the route has a body schema, which may remove fields"
+        if self.entry.unread:
+            return _FILTERED, f"`{self.entry.unread}` runs first and its code could not be read"
+        guard = next((t for t in self.entry.guard_texts
+                      if re.search(r"valid|schema|celebrate|sanitiz|pick|filter|allow", t or "", re.I)), None)
+        if guard:
+            return _FILTERED, f"`{guard}` runs first and may remove fields"
+        for g in where.fns:
+            source = code.source_of(g)
+            if re.search(r"Object\.(keys|entries)\([^)]*\)[\s\S]{0,40}?\.(every|some|filter)\(", source) \
+                    or re.search(r"\.(includes|has)\(\s*(key|k|field|prop)\b", source):
+                return _FILTERED, "the keys may be checked against a list first"
+            for d in _walk(g.body):
+                if d.get("k") == "unary" and d.get("op") == "delete" \
+                        and where.client_read(g, (d.get("e") or {}).get("obj")):
+                    return _FILTERED, "some fields are removed first"
+                # `ctx.body` is what a Koa handler answers with, not what it was sent
+                if d.get("k") == "assign" and where.client_read(g, d.get("target")) == f"req.{part}" \
+                        and not re.match(r"ctx\.(body|response)\b", render(d.get("target") or {})):
+                    return _FILTERED, "the request body is replaced first"
+        return _WHOLE, ""
+
+    def _pipe(self, fn, param) -> Optional[tuple]:
+        code = self.code
+        text = code.settings()
+        rel = code.rel(fn)
+        type_name = (param.type or "").partition("<")[0].strip()
+        if not type_name and param.name:
+            found = re.search(rf"\b{re.escape(param.name)}\??\s*:\s*([A-Za-z_]\w*)", code.source_of(fn))
+            type_name = found.group(1) if found else ""
+        if "ValidationPipe" not in text:
+            return _WHOLE, ""
+        cls = code.program.class_named(rel, type_name) if type_name else None
+        if re.search(r"whitelist\s*:\s*true", text):
+            if not cls:
+                return _WHOLE, "the parameter has no DTO class, so the validation pipe checks nothing"
+            everywhere = re.search(r"(useGlobalPipes|APP_PIPE)[\s\S]{0,200}?whitelist\s*:\s*true", text)
+            if everywhere and code.program.checked_class(rel, type_name):
+                return None
+            return _FILTERED, "a validation pipe with `whitelist` may remove fields the DTO does not declare"
+        if re.search(r"new ValidationPipe\(\s*[A-Za-z_.]", text):
+            return _FILTERED, "the options of the validation pipe could not be read"
+        return _WHOLE, "the validation pipe has no `whitelist`, so extra fields stay"
+
+
+def _mass(code, schemas, flow, fn, call, access, routes_of) -> list:
+    if not access.data:
+        return []
+    out = []
+    receiver = (call.get("callee") or {}).get("obj")
+    if _method(call) == "assign":
+        receiver = (call.get("args") or [None])[0]
+    elif call.get("k") == "new":
+        receiver = call.get("callee")
+    name, traced = schemas.of(fn, receiver)
+    if not name and _is_record(code, fn, receiver) and receiver.get("k") == "name":
+        found = code.lookup(fn, receiver.get("id"))
+        for value, _ in found[2]:
+            for d in _links(value):
+                if not name:
+                    name, traced = schemas.of(found[1], (d.get("callee") or {}).get("obj"))
+    if "params" in flow.source[2]:  # the id that picks the record is not what is written
+        return out
+    fixed = _fixed_keys(code, access.data)
+    schema = schemas.get(name)
+    if not schema and receiver and receiver.get("k") == "member" and receiver.get("prop") == "user":
+        schema, name = schemas.get("user"), "User"
+    for entry, where in routes_of(flow, fn):
+        judge = Mass(code, where, entry)
+        got = _worst([judge.kind(f, e) for e, f in access.data])
+        route = entry.route
+        if not got:
+            picked = sorted({k for e, f in access.data for k in judge.powers(f, e)} - fixed)
+            if picked and not entry.role_guard() and not _role_checked(where):
+                label = name or render(receiver or {}) or "a record"
+                text = (f"{', '.join(picked)} of {label} is taken from the request body, and no role check was "
+                        f"found on the way, so the client may choose it. Route: {_name(route)}.")
+                out.append((False, "medium", flow.file, flow.line, route, text))
+            continue
+        kind, why = got
+        doubts = [d for d in flow.doubts if "chain of calls" not in d
+                  and not (traced and ("is not traced" in d or "may be the same object" in d
+                                       or "may be more than one function" in d))
+                  and not (why == _OPEN and "passes through" in d)
+                  and not ("has a schema" in d and not route.meta.get("schema"))
+                  # the solver takes `ctx.body = ..`, the response, for a new request body
+                  and not ("replaces `ctx.request.body`" in d
+                           and not re.search(r"\brequest\.body\s*=(?!=)", code.text()))]
+        certain = kind == _WHOLE and not doubts
+        notes = [why[0].upper() + why[1:]] if why else []
+        severity = "medium"
+        if schema:
+            powers = sorted(f for f in schema.fields if _PRIVILEGE.match(f) and f not in fixed)
+            owners = [f for f in schema.fields if _OWNER_FIELD.search(f) and f not in fixed]
+            if powers:
+                severity = "high"
+                notes.append(f"The model declares {', '.join(powers)}, which the client can then set")
+            elif schema.fields and not owners:
+                certain = False
+                notes.append("No field that gives a right or names an owner was found in the schema")
+            if schema.library == "mongoose":
+                notes.append("Mongoose strict mode drops only fields the schema does not declare")
+        if receiver and receiver.get("k") == "member" and receiver.get("prop") == "user":
+            certain = False  # it is saved, so it is taken for a record; what made it was not read
+            notes.append(f"What `{render(receiver)}` is could not be read")
+        if _state(route) == "unprotected":
+            notes.append("The route has no login (JS-AUTHZ-001)")
+        if not certain and doubts and kind == _WHOLE:
+            notes.append("Not certain: " + "; ".join(doubts))
+        label = name or render(receiver or {}) or "a record"
+        what = "request query" if "query" in flow.source[2] else "request body"
+        text = (f"The {what} is written to {label} without choosing the fields, so the client decides which "
+                f"fields are set. Source: {flow.source[2]} ({flow.source[0]}:{flow.source[1]}). "
+                f"Route: {_name(route)}.")
+        if notes:
+            text += " " + ". ".join(notes) + "."
+        out.append((certain, severity, flow.file, flow.line, route, text))
+    return out
+
+
+def _fixed_keys(code, data) -> set:
+    """The fields the code writes itself after the request: `{ ...req.body, role: 'user' }`."""
+    out = set()
+    for index, (e, f) in enumerate(data):
+        props = _props(code, f, e)
+        if props is None:
+            continue
+        given = _value_of(code, f, e)[1].get("props") or []
+        spreads = [i for i, p in enumerate(given) if p.get("spread")]
+        if spreads:
+            out |= {p.get("key") for p in given[spreads[-1] + 1:]}
+        elif index:  # `Object.assign(user, req.body, { role })`
+            out |= {k for k, _, _ in props}
+    return out
+
+
+def _role_checked(where: Where) -> bool:
+    """Does anything on the way test a role or a flag of the user?"""
+    return any(d.get("k") == "member" and _ROLE_FIELD.search(d.get("prop") or "") and where.is_user(fn, d.get("obj"))
+               for fn in where.fns for s in _walk(fn.body) if s.get("k") in ("if", "cond")
+               for d in _walk(s.get("cond") or s.get("test")))
+
+
+def _body_of(where: Where, fn, e) -> Optional[str]:
+    """"body" or "query" when `e` is the whole of it, or the list of its keys."""
+    if (e or {}).get("k") == "call" and _method(e) in ("keys", "entries") \
+            and render((e.get("callee") or {}).get("obj") or {}) == "Object" and e.get("args"):
+        e = e["args"][0]
+    path = where.request_path(fn, e)
+    if path and path[:1] in (("request",), ("req",)):
+        path = path[1:]
+    return path[0] if path and len(path) == 1 and path[0] in ("body", "query", "json") else None
+
+
+def _copies(code: Code, where: Where, fn) -> list:
+    """(function, the loop's statements, the loop's names, line) of each walk over the whole body."""
+    out = []
+    for s in _walk(fn.body):
+        if s.get("k") == "loop" and s.get("head") and _body_of(where, fn, s["head"][0]):
+            body = s.get("body") or []
+            first = body[0] if body and body[0].get("k") == "var" else {}
+            names = {first.get("name")} | {n.get("id") for n, _, _ in pattern_names(first.get("pattern"))}
+            out.append((fn, body[1:], names - {None}, s.get("line", 0)))
+        elif s.get("k") == "call" and _method(s) == "forEach" and s.get("args") \
+                and _body_of(where, fn, (s.get("callee") or {}).get("obj")):
+            given = code.function(s["args"][0].get("ref")) if s["args"][0].get("k") == "func" else None
+            if given and given.params:
+                names = {p.name for p in given.params}
+                names |= {n.get("id") for p in given.params for n, _, _ in pattern_names(p.pattern)}
+                out.append((given, given.body, names - {None}, s.get("line", 0)))
+    return out
+
+
+def _copied(code: Code, entry: Entry, where: Where) -> list:
+    """`for (const k in req.body) user[k] = req.body[k]`: the whole body, written field by field."""
+    out = []
+    route = entry.route
+    for outer in where.fns:
+        for fn, body, names, line in _copies(code, where, outer):
+            for s in _walk(body):
+                target = s.get("target") or {} if s.get("k") == "assign" else {}
+                key = (target.get("computed") or {}).get("id")
+                record = target.get("obj")
+                if key not in names or not (_is_record(code, fn, record) or _is_record(code, outer, record)
+                                            or where.is_user(fn, record)):
+                    continue
+                value = s.get("value") or {}
+                if not (value.get("id") in names or value.get("k") == "member"
+                        and (value.get("computed") or {}).get("id") == key):
+                    continue
+                # certain only when every key is copied, with nothing that leaves one out
+                sure = not where.code.model.degraded and any(x is s or x.get("e") is s for x in body) \
+                    and not any(x.get("k") in ("if", "cond", "jump") for x in _walk(body))
+                text = (f"The request body is copied field by field to {render(record)}, so the client decides which "
+                        f"fields are set. Route: {_name(route)}.")
+                if not sure:
+                    text += " Some keys may be left out by the code around it."
+                out.append((sure, "medium", code.rel(fn), s.get("line", line), route, text))
+    return out
+
+
+def _mass_findings(model, found: list) -> list:
+    best: dict = {}
+    for item in found:
+        key = _route_key(item[4])
+        if key not in best or (item[0], item[1] == "high") > (best[key][0], best[key][1] == "high"):
+            best[key] = item
+    sites: dict = {}
+    for item in best.values():
+        sites.setdefault((item[2], item[3]), []).append(item)
+    out = []
+    for (file, line), items in sorted(sites.items()):
+        certain, severity, _, _, route, text = max(items, key=lambda x: (x[0], x[1] == "high"))
+        if len(items) > 1:
+            text += f" {len(items) - 1} other routes write here too."
+        out.append(js_finding(
+            MASS_RULE, severity, "Mass assignment: the request object is written to a record", text, file, line,
+            model=model, route=route, api_surface=bool(route.meta.get("api_surface")),
+            confidence=None if certain else "REVIEW"))
+    return out

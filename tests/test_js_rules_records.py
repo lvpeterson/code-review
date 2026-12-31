@@ -889,3 +889,28 @@ def test_other_records_of_the_route_are_named(tmp_path, js_mode):
     body = "res.json({ me: await User.findById(req.user.id), keys: await Key.find() });"
     found = _expect(_express(tmp_path, head + _route(body, "get")), "JS-AUTHZ-006", "certain", js_mode)
     assert "User" in found.description and "Key" in found.description
+
+
+# -- places that are close together ---------------------------------------------
+
+def test_a_refusal_on_the_line_of_the_write_is_a_check(tmp_path, js_mode):
+    code = ("app.delete('/o/:id', login, async (req, res) => { const o = await Order.findById(req.params.id); "
+            "if (o.owner !== req.user.id) return res.sendStatus(403); await o.deleteOne(); res.end(); });\n")
+    assert not _owned(_express(tmp_path, code))
+
+
+def test_a_repository_that_updates_is_no_record(tmp_path, js_mode):
+    controller = ("  @Patch(':id')\n  up(@Param('id') id: string, @Body() dto: any) "
+                  "{ return this.orders.up(id, dto); }\n")
+    service = "  up(id: string, dto: any) { return this.repo.update(id, dto); }\n"
+    extra = {"orders.controller.ts": _NEST_HEAD.replace("Delete,", "Delete, Patch,")
+             + "import { OrdersService } from './orders.service';\n@Controller('orders')\n"
+             "export class OrdersController {\n  constructor(private readonly orders: OrdersService) {}\n"
+             + controller + "}\n"}
+    _expect(_nest(tmp_path, controller, service, extra), "JS-AUTHZ-005", "certain", js_mode)
+
+
+def test_a_prisma_record_is_plain_beside_a_model_of_its_name(tmp_path, js_mode):
+    head = "const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n"
+    body = "const u = await prisma.user.findUnique({ where: { id: 1 } });\nres.json({ ...u, password: undefined });"
+    _expect(_express(tmp_path, head + _route(body, "get")), "JS-AUTHZ-006", None, js_mode)
