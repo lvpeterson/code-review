@@ -560,7 +560,9 @@ Server code only.
 - **JS-LOG-001** (`low`) log injection: `console`, `log4js`, Nest's `Logger`, and `winston` when the project
   sets up a text format. There is one finding for each file, which lists the other lines. Quiet: pino,
   bunyan and the Fastify and request loggers (JSON), objects and whole request parts, `JSON.stringify`,
-  headers and the address (no line break can be in them), and values that were not traced.
+  headers and the address (no line break can be in them), and values that were not traced. A `replace`
+  removes line breaks only when it is global, covers both `\r` and `\n` in one pattern and puts in text
+  without them.
 
 Not covered: browser DOM sinks, `res.locals` in templates, values that reach `dangerouslySetInnerHTML`
 through a function or component, template engines not named above, and `pino-pretty`.

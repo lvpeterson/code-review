@@ -558,3 +558,25 @@ def test_a_deeper_type_property_is_not_the_content_type(tmp_path, js_mode, body,
 def test_koa_type_property(tmp_path, js_mode, body, expected):
     code = ("const Koa = require('koa');\nconst app = new Koa();\napp.use(async (ctx) => {\n" + body + "\n});\n")
     _expect(_scan(tmp_path, {"server.js": code}, routes_koa.discover), "JS-XSS-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("replaced,expected", [
+    (".replace(/\\n/, '')", "review"),
+    (".replace(/\\n/g, '')", "review"),
+    (".replace(/[\\r\\n]/, '')", "review"),
+    (".replace(/^\\s+|\\s+$/g, '')", "review"),
+    (".replace(/[^\\s\\w]/g, '')", "review"),
+    (".replace(/\\r\\n/g, '')", "review"),
+    (".replace(/[\\r\\n]/g, '$&')", "review"),
+    (".replace(/[\\r\\n]/g, '\\n> ')", "review"),
+    (".replaceAll('\\n', '')", "review"),
+    (".replace(/-/g, '')", "review"),
+    (".replace(/[\\r\\n]/g, '')", None),
+    (".replace(/[\\n\\r]+/g, ' ')", None),
+    (".replace(/\\r?\\n|\\r/g, '\\\\n')", None),
+    (".replace(/(\\r\\n|\\n|\\r)/gm, '')", None),
+    (".replace(/\\s+/g, ' ')", None),
+])
+def test_log_line_break_removal(tmp_path, js_mode, replaced, expected):
+    body = "console.log('q=' + String(req.query.n)" + replaced + ");\nres.json(1);"
+    _expect(_handler(tmp_path, body), "JS-LOG-001", expected, js_mode)

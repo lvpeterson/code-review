@@ -1523,6 +1523,34 @@ def _text_format(model) -> bool:
     return cache["js_text_format"]
 
 
+# what each way of writing a line break in a pattern is sure to match on its own
+_BREAKS = {r"\r": "r", r"\n": "n", r"\r?\n": "n", r"\r\n?": "r", r"\r\n": "", r"\n\r": "", r"\s": "rn"}
+_MAY_BREAK = re.compile(r"\\[nrsSWDcxu]|\[\^|[\r\n]")
+
+
+def _removes_line_breaks(scope: Scope, args: list) -> bool:
+    """Surely a replacement of every line break, both characters, by text without one."""
+    if len(args) != 2:
+        return False
+    regex = _regex(_strip(scope.follow(args[0])))
+    text = _constant(_strip(scope.follow(args[1])))
+    if not regex or "g" not in regex[1] or text is None or set("\r\n$") & set(text):
+        return False
+    source = regex[0]
+    group = re.fullmatch(r"\((?:\?:)?([^()]*)\)[+*]?", source)
+    covered = ""
+    for way in (group[1] if group else source).split("|"):
+        way = re.sub(r"(?<=.)[+*]$", "", way)
+        held = _CLASS.fullmatch(way)
+        if held:
+            covered += "".join(_BREAKS.get(t, "") for t in re.findall(r"\\.|.", held[1], re.S))
+        elif way in _BREAKS:
+            covered += _BREAKS[way]
+        else:
+            return False
+    return {"r", "n"} <= set(covered)
+
+
 def _quoted(scope: Scope, e, depth: int = 0) -> bool:
     """Is the value written to the log so that a line break in it cannot start a line?"""
     value = _strip(_start(scope, e))
@@ -1545,8 +1573,7 @@ def _quoted(scope: Scope, e, depth: int = 0) -> bool:
     callee = value.get("callee") or {}
     args = value.get("args") or []
     if callee.get("prop") in ("replace", "replaceAll") and args:
-        pattern = str(args[0].get("v"))
-        return "\\n" in pattern or "\\s" in pattern or "\n" in pattern
+        return _removes_line_breaks(scope, args)
     return False
 
 
