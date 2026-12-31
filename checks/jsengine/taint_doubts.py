@@ -282,7 +282,7 @@ def command_shape(model, rel: str, e: dict) -> str | None:
 # -- SQL text on a receiver that is not traced ---------------------------------------
 
 _SQL_TEXT = re.compile(
-    r"\s*(?:--[^\n]*\n\s*|/\*.*?\*/\s*)*(?:select\s|insert\s+into\s|update\s+\S+.*?\sset\s|delete\s+from\s|"
+    r"\s*(?:--[^\n]*\n\s*|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/\s*)*(?:select\s|insert\s+into\s|update\s+\S+.*?\sset\s|delete\s+from\s|"
     r"with\s+(?:recursive\s+)?[\w\"]+\s*(?:\([^)]*\)\s*)?as\s|merge\s+into\s|truncate\s|(?:create|alter|drop)\s+(?:unique\s+|"
     r"or\s+replace\s+|temp(?:orary)?\s+)?(?:table|index|view|schema|database|type|role|user|function|trigger|policy)\s)",
     re.I | re.S)
