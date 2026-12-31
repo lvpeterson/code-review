@@ -19,7 +19,7 @@ from checks.php.harmless import (CLIENT, HARMLESS_CALLS, HARMLESS_CLASSES, HARML
 from checks.php.login import EFFECT, PROOF, UNKNOWN, Login, Step, judge
 from checks.php.login_seen import LoginSeen
 from checks.php.nodes import _EXITS, _children, _exits, _named_call, _operator
-from checks.php.pages import Page, framework_files, inert, not_served, pages
+from checks.php.pages import Page, framework_files, not_served, pages
 from checks.php.parse import _preorder, node_text
 from checks.php.project import (_CALLS, _CLASSES, _INCLUDES, Budget, Func, PhpFile, Project, _arguments, _bare,
                                 _literal, _value)
@@ -1568,9 +1568,8 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
     for f in others:
         lines.setdefault(f.file, []).append(f.line)
     states, quiet, why = Counter(), 0, Counter()
-    silent: list[str] = []      # pages that need no finding: opening them directly does nothing
-    servers: dict = {}
-    nothing: dict = {}
+    outside_root = {rel: front for front, files in not_served(project).items() for rel in files}
+    together: dict[str, list[str]] = {}     # the front file of an application -> its files that share one finding
     outside: dict[str, bool] = {}       # a file -> whether a finding of it is outside its functions
 
     def at_top(rel: str) -> bool:
@@ -1599,21 +1598,20 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
         else:
             quiet += state == "unprotected"
             continue
-        # a file that runs before it could define the constant it asks for, or load a parent class
-        if not _server_files(project, route.file, servers)[1] and inert(project, project.files[route.file], nothing):
-            silent.append(route.file)
+        if route.file in outside_root and not reached:
+            together.setdefault(outside_root[route.file], []).append(route.file)
             continue
         out.append(Finding(check_id="AUTH-001", severity="medium" if item.changes else "low", title=title,
                            description=text, file=route.file, line=route.line, route=route, confidence="REVIEW"))
-    outside_root = not_served(project)
-    for front, files in outside_root.items():
+    for front, files in together.items():
         folder = front.rpartition("/")[0]
         out.append(Finding(
             check_id="AUTH-001", severity="low", confidence="REVIEW", file=front, line=1,
-            title="Files outside the web root are not judged one by one",
-            description=(f"{len(files)} files only return settings or definitions: {_listed(files)}. They matter "
-                         "only if the server hands out the whole project folder, so check that the web root is "
-                         f"{folder}/.")))
+            title="Pages outside the web root share one finding",
+            description=(f"Whether a login is required was not proven for {len(files)} files outside the web root: "
+                         f"{_listed(files)}. They look like settings or definitions, which was not proven either. They "
+                         "can be opened only if the server hands out the whole project folder, so check that the web "
+                         f"root is {folder}/.")))
     notes = []
     skipped = framework_files(project)
     # also with no page at all, so that none is missing without a word; a file of an open tag says nothing
@@ -1633,17 +1631,13 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
                           "__unset, property hooks, ArrayAccess and iterators run. A password hash from the "
                           "client that a function puts in a global variable. A correct page can be unknown when a "
                           "closure takes the hash by reference.")
-        if silent:
-            notes[-1] += (f" Files that do nothing when opened directly (they only define something, or leave unless "
-                          f"a constant is defined) got no AUTH-001 finding ({len(silent)}): "
-                          f"{_listed(silent)}.")
         if skipped:
             notes[-1] += (f" Files that boot Laravel or Symfony are not judged ({len(skipped)}): "
                           f"{', '.join(skipped[:5])}.")
-        left = sorted(f for files in outside_root.values() for f in files)
+        left = sorted(f for files in together.values() for f in files)
         if left:
-            notes[-1] += (f" Files of a Laravel or Symfony application outside its web root ({len(left)}) are not "
-                          f"pages one by one, see the AUTH-001 finding of its front file: {_listed(left)}.")
+            notes[-1] += (f" Pages of a Laravel or Symfony application outside its web root ({len(left)}) share the "
+                          f"AUTH-001 finding of its front file: {_listed(left)}.")
         other = _other_includes(project)
         if other:
             notes[-1] += (f" Includes of files with another extension, whose PHP is not read, writes of the session "

@@ -221,6 +221,10 @@ is not judged.
   whose includes only define things. Files that start with `#!` and Blade views
   are not pages. Files that boot Laravel or Symfony are not judged; the scan
   note counts them.
+  In such an application, pages outside the web root that look like settings or
+  that return a class (migrations) stay in the list, but share one AUTH-001 per
+  application, which names them and asks to check the web root. One with another
+  finding keeps its own.
 - **Protected** means a login is required, not that it is the right one. Only
   these prove it, before anything is printed or done:
   `if (!isset($_SESSION['key']))` or `if (empty($_SESSION['key']))`, with
