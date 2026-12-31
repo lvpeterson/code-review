@@ -343,6 +343,21 @@ more time, at least 5 seconds, over all such methods): sinks that walk reaches
 are REVIEW, sinks behind calls not yet analysed are not reported, and the note
 counts the unfinished methods.
 
+## Logging and error handling
+
+These rules run on every Java project. Most look inside one method only.
+
+| Rule | Reports | REVIEW when | Can be missed |
+|---|---|---|---|
+| `JAVA-LOG-001` | a `String` request parameter or `getParameter`/`getHeader` value logged uncleaned, once per method | always (low) | values passed to another method, fields of a request object. Not reported where every message pattern of the logback or log4j2 file escapes line breaks or writes JSON (a scan note says so) |
+| `JAVA-LOG-002` | a password, secret, token, API key or `Authorization` header logged or printed; a whole request body, header map or object that prints its secret field | the name is a bare `token`, the holder or type is not clear, the whole body or object is logged, or it is in `main` | secrets under other names, values passed to another method first. Key material is left to `JC-016` |
+| `JAVA-LOG-003` | a failure handler, 401/403 answer or login with no log call, and no failure event listener; once per module | always | logging by a called service is only seen as far as the class itself |
+| `JAVA-LOG-004` | `${ctx:...}` or `${jndi:...}` in a log4j2 file | always | layouts built in code; the Log4j version is not checked here |
+| `JAVA-ERR-001` | a `catch` that is empty or only calls `printStackTrace()`, in a handler, filter, interceptor or security class | it is not empty, has a comment, catches a narrow type, or the class is only guessed to matter | a `catch` that does other work but never logs; helper classes. `InterruptedException`, `NumberFormatException` and `close()` are skipped |
+| `JAVA-ERR-002` | exception text or stack trace put in the response or returned by a handler; `server.error.include-*` in production | the exception type is narrow, the text goes through a project method or into a page model, or the setting is `on-param` | text returned by a helper or service; messages of the project's own and validation exceptions are by design and skipped |
+| `JAVA-ERR-003` | a `catch` in an access check that grants access (`return true`, granted, authenticated token) | the request only goes on after the `catch`, or the method is only guessed to be a check | checks split over several methods, reactive chains. A filter that only signs a user in and carries on is not reported |
+| `JAVA-ERR-004` | an API with no `@ControllerAdvice`, `ExceptionMapper`, error page or `server.error` setting; once per module | always (low) | a handler added by a library |
+
 ## What's not covered at all
 
 Real gaps, not built this session, worth knowing about explicitly rather
