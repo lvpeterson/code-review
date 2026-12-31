@@ -385,7 +385,7 @@ def _render_group(result: ScanResult, target_path: Path, route_ids: itertools.co
         vfile, vline, vdescription = result.framework_version_source
         ide_link = _vscode_uri(target_path, vfile, vline)
         version_finding = next(
-            (f for f in result.findings if f.check_id == "CONFIG-003" and f.file == vfile and f.line == vline),
+            (f for f in result.findings if f.check_id in ("CONFIG-003", "JAVA-SCA-002") and f.file.replace("\\", "/") == vfile.replace("\\", "/") and f.line == vline),
             None,
         )
         sev = version_finding.severity if version_finding else "info"

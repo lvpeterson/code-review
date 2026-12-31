@@ -1,0 +1,357 @@
+"""JAVA-SCA-001..006. The advisory rows here are made up."""
+from __future__ import annotations
+
+import json
+import sys
+import zipfile
+
+import pytest
+
+import main
+from checks.javaengine import maven_version, sca
+from tests.javaengine_util import fresh_model, write_tree
+from tools import refresh_java_advisories, refresh_java_boot_versions
+
+ORDER = ["1.0-alpha", "1.0-beta", "1.0-milestone", "1.0-rc", "1.0-SNAPSHOT", "1.0", "1.0-sp", "1.0.1", "1.1", "1.9",
+         "1.10", "2.0.RC1", "2.0"]
+
+
+@pytest.mark.parametrize("low, high", list(zip(ORDER, ORDER[1:])))
+def test_version_order(low, high):
+    assert maven_version.parse(low) < maven_version.parse(high)
+
+
+@pytest.mark.parametrize("a, b", [("1.0", "1.0.0"), ("1.0", "1.0.Final"), ("1.0", "1.0-ga"), ("1.0", "1"),
+                                  ("5.3.39.RELEASE", "5.3.39"), ("1.0a1", "1.0-alpha-1"), ("1.0-CR1", "1.0-rc1")])
+def test_version_equal(a, b):
+    assert maven_version.parse(a) == maven_version.parse(b)
+
+
+@pytest.mark.parametrize("text", ["[1.0,)", "1.+", "${x}", "LATEST", "", None, "1-" * 500])
+def test_not_a_version(text):
+    assert maven_version.parse(text) is None
+
+
+def test_ranges():
+    spec = ">=2.0,<2.15.0||<1.9"
+    for inside in ("2.0", "2.14.1", "2.15.0-rc1", "1.8"):
+        assert maven_version.in_range(spec, maven_version.parse(inside)), inside
+    for outside in ("2.15.0", "1.9", "3.0"):
+        assert not maven_version.in_range(spec, maven_version.parse(outside)), outside
+    assert maven_version.parse_range("about 2") is None
+
+
+def row(package, affected="<2.0", severity="high"):
+    return {"package": package, "ghsa": "GHSA-test-" + package.split(":")[1], "cve": None,
+            "url": "https://example.org/advisory", "affected": affected, "fixed": ["2.0"], "severity": severity,
+            "summary": "made-up flaw"}
+
+
+@pytest.fixture
+def table(tmp_path, monkeypatch):
+    def install(*rows, boot=None):
+        data = tmp_path / "_data"
+        data.mkdir(exist_ok=True)
+        (data / "a.json").write_text(json.dumps({"as_of": "2026-01-02", "source": "test", "license": "CC-BY-4.0",
+                                                 "advisories": list(rows)}), encoding="utf-8")
+        (data / "b.json").write_text(json.dumps({"boot": boot or {}}), encoding="utf-8")
+        monkeypatch.setattr(sca, "ADVISORY_PATH", data / "a.json")
+        monkeypatch.setattr(sca, "BOOT_PATH", data / "b.json")
+    return install
+
+
+def scan(tmp_path, files):
+    root = tmp_path / "app"
+    write_tree(root, files)
+    model = fresh_model(root)
+    return sca.check(model, []), model
+
+
+def of(found, number):
+    return [f for f in found if f.check_id == f"JAVA-SCA-00{number}"]
+
+
+def dep(group, artifact, version=None, extra=""):
+    v = f"<version>{version}</version>" if version else ""
+    return (f"<dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId>{v}{extra}</dependency>\n")
+
+
+def pom(deps="", head="", version="1.0.0"):
+    return (f"<project>\n<groupId>org.example</groupId><artifactId>app</artifactId><version>{version}</version>\n"
+            f"{head}\n<dependencies>\n{deps}</dependencies>\n</project>\n")
+
+
+def parent(version, artifact="spring-boot-starter-parent", group="org.springframework.boot"):
+    return (f"<parent>\n<groupId>{group}</groupId><artifactId>{artifact}</artifactId>\n"
+            f"<version>{version}</version>\n</parent>")
+
+
+def line_of(text, needle):
+    return next(i for i, x in enumerate(text.split("\n"), 1) if needle in x)
+
+
+# -- 001 -------------------------------------------------------------------------------------------------------------
+def test_advisory_on_a_vulnerable_version_only(tmp_path, table):
+    table(row("org.example:lib"), row("org.example:other"))
+    text = pom(dep("org.example", "lib", "1.5") + dep("org.example", "other", "2.0"))
+    found, model = scan(tmp_path, {"pom.xml": text})
+    (f,) = of(found, 1)
+    assert (f.file, f.line, f.confidence, f.severity) == ("pom.xml", line_of(text, "lib"), None, "high")
+    assert any("2026-01-02" in n and "curated" in n for n in model.notes)
+    assert not of(found, 3)
+
+
+def test_advisory_through_property_and_managed_version(tmp_path, table):
+    table(row("org.example:lib"), row("org.example:pinned"))
+    root = pom("", "<properties><lib.version>1.1</lib.version></properties><packaging>pom</packaging>"
+               "<modules><module>web</module></modules><dependencyManagement><dependencies>\n"
+               + dep("org.example", "pinned", "1.2") + "</dependencies></dependencyManagement>")
+    child = ("<project>" + parent("1.0.0", "app", "org.example") + "<artifactId>web</artifactId>\n<dependencies>\n"
+             + dep("org.example", "lib", "${lib.version}") + dep("org.example", "pinned")
+             + "</dependencies></project>")
+    found, _ = scan(tmp_path, {"pom.xml": root, "web/pom.xml": child})
+    got = sorted((f.file, f.line, f.confidence) for f in of(found, 1))
+    assert got == [("pom.xml", line_of(root, "pinned"), None), ("web/pom.xml", line_of(child, "lib.version"), None)]
+
+
+def test_advisory_in_a_profile_is_review_and_test_scope_left_out(tmp_path, table):
+    table(row("org.example:lib"), row("org.example:t"))
+    text = pom(dep("org.example", "t", "1.0", "<scope>test</scope>"),
+               "<profiles><profile><id>x</id><dependencies>\n" + dep("org.example", "lib", "1.0")
+               + "</dependencies></profile></profiles>")
+    found, _ = scan(tmp_path, {"pom.xml": text})
+    (f,) = of(found, 1)
+    assert "lib" in f.title and f.confidence == "REVIEW"
+
+
+def test_gradle_advisory_with_variable_and_catalog(tmp_path, table):
+    table(row("org.example:lib"), row("org.example:cat"))
+    build = ("plugins { id 'java' }\next {\n    libVersion = '1.4'\n}\ndependencies {\n"
+             '    implementation "org.example:lib:${libVersion}"\n    implementation libs.cat\n}\n')
+    toml = '[libraries]\ncat = { module = "org.example:cat", version = "1.0" }\n'
+    found, _ = scan(tmp_path, {"build.gradle": build, "gradle/libs.versions.toml": toml})
+    got = sorted((f.file, f.line, f.confidence) for f in of(found, 1))
+    assert got == [("build.gradle", 6, None), ("gradle/libs.versions.toml", 2, None)]
+
+
+def test_boot_managed_version_from_the_table(tmp_path, table):
+    boot = {"3.4.1": {"org.example:lib": "1.0"}}
+    table(row("org.example:lib"), boot=boot)
+    text = pom(dep("org.example", "lib"), parent("3.4.1"))
+    found, _ = scan(tmp_path, {"pom.xml": text})
+    (f,) = of(found, 1)
+    assert (f.line, f.confidence) == (line_of(text, "<artifactId>lib"), None)
+    assert not of(found, 3)
+    # an override property may change what Boot manages
+    over = pom(dep("org.example", "lib"), parent("3.4.1") + "<properties><lib.version>9</lib.version></properties>")
+    found, _ = scan(tmp_path / "o", {"pom.xml": over})
+    assert of(found, 1)[0].confidence == "REVIEW"
+    # a Boot version that is not in the table stays unchecked
+    found, _ = scan(tmp_path / "n", {"pom.xml": pom(dep("org.example", "lib"), parent("3.9.9"))})
+    assert not of(found, 1)
+    assert "org.example:lib" in of(found, 3)[0].description
+
+
+# -- 003 -------------------------------------------------------------------------------------------------------------
+def test_one_review_for_versions_from_outside(tmp_path, table):
+    table(row("org.example:lib"))
+    text = pom(dep("org.example", "lib") + dep("org.example", "b") + dep("org.example", "c", "${nowhere}")
+               + dep("org.springframework.boot", "spring-boot-starter-web"), parent("3.5.0"))
+    found, _ = scan(tmp_path, {"pom.xml": text})
+    (f,) = of(found, 3)
+    assert f.confidence == "REVIEW" and "2 dependency version(s) come from outside" in f.description
+    assert "spring-boot-starter-parent:3.5.0" in f.description and "org.example:c" in f.description
+    assert "Advisories are on file for: org.example:lib" in f.description
+    assert "spring-boot-starter-web" not in f.description     # it has Boot's own version
+
+
+@pytest.mark.parametrize("files", [
+    {"pom.xml": pom(dep("org.example", "lib", "3.0"))},
+    {"pom.xml": "<project><dependencies>"},
+    {"pom.xml": pom(dep("org.example", "lib"), parent("3.5.0"))},
+    {"build.gradle": "dependencies {\n    implementation libs.unknown\n}\n"},
+])
+def test_no_data_is_never_clean(tmp_path, files):
+    found, model = scan(tmp_path, files)          # the shipped, empty table
+    hits = [f for f in of(found, 3) if f.title == "Known vulnerabilities were not checked"]
+    assert len(hits) == 1 and hits[0].confidence == "REVIEW" and "--sca" in hits[0].description
+    assert sca.NO_DATA in model.notes
+
+
+def test_unreadable_table_is_never_clean(tmp_path, monkeypatch):
+    monkeypatch.setattr(sca, "ADVISORY_PATH", tmp_path / "missing.json")
+    found, model = scan(tmp_path, {"pom.xml": pom(dep("org.example", "lib", "1.0"))})
+    assert "could not be read" in of(found, 3)[0].description
+    assert any("run --sca" in n for n in model.notes)
+
+
+def test_no_dependencies_no_finding(tmp_path):
+    found, model = scan(tmp_path, {"pom.xml": pom()})
+    assert not found and sca.NO_DATA not in model.notes
+
+
+@pytest.mark.parametrize("code", [False, True])
+def test_command_line_report_says_not_checked(tmp_path, monkeypatch, capsys, code):
+    files = {"pom.xml": pom(dep("org.example", "lib", "1.0"))}
+    if code:
+        files["src/main/java/org/example/A.java"] = "package org.example;\nclass A {}\n"
+    write_tree(tmp_path / "app", files)
+    out, page = tmp_path / "out.json", tmp_path / "out.html"
+    monkeypatch.setattr(sys, "argv", ["main.py", str(tmp_path / "app"), "--json", str(out), "--html", str(page)])
+    main.main()
+    text, html = out.read_text(encoding="utf-8"), page.read_text(encoding="utf-8")
+    for report in (text, html):
+        assert "Known vulnerabilities were not checked" in report
+        assert "known advisories were not checked; run --sca" in report
+    assert "JAVA-SCA-003" in text and "JAVA-FW-001" in text
+
+
+def test_one_finding_per_place(tmp_path):
+    found, _ = scan(tmp_path, {"pom.xml": pom(dep("org.example", "lib"))})
+    (f,) = of(found, 3)
+    assert f.title == "Known vulnerabilities were not checked" and "org.example:lib" in f.description
+
+
+# -- 002 -------------------------------------------------------------------------------------------------------------
+def test_end_of_life_boot_and_framework(tmp_path):
+    text = pom(dep("org.springframework", "spring-web", "${spring.version}")
+               + dep("org.springframework", "spring-core", "${spring.version}"),
+               parent("2.7.18") + "\n<properties>\n<spring.version>5.3.39.RELEASE</spring.version>\n</properties>")
+    found, _ = scan(tmp_path, {"pom.xml": text})
+    got = {f.line: f for f in of(found, 2)}
+    assert set(got) == {line_of(text, "<version>2.7.18"), line_of(text, "<spring.version>")}
+    assert "support ended November 2023" in got[line_of(text, "<version>2.7.18")].description
+    assert all(f.confidence is None for f in got.values())
+
+
+def test_supported_lines_and_lts_java_are_quiet(tmp_path):
+    files = {"pom.xml": pom(dep("org.springframework", "spring-web", "6.2.1"),
+                            parent("4.0.1") + "<properties><java.version>17</java.version></properties>"),
+             "Dockerfile": "FROM eclipse-temurin:8-jre\n"}
+    found, _ = scan(tmp_path, files)
+    assert not of(found, 2)
+
+
+def test_java_levels(tmp_path):
+    files = {"pom.xml": pom("", "<properties><maven.compiler.source>1.7</maven.compiler.source></properties>"),
+             "Dockerfile": "FROM maven:3-eclipse-temurin-17 AS build\nFROM openjdk:16-jdk-slim\n",
+             ".java-version": "11\n"}
+    found, _ = scan(tmp_path, files)
+    got = {(f.file, f.confidence, f.severity) for f in of(found, 2)}
+    assert got == {("pom.xml", "REVIEW", "medium"), ("Dockerfile", None, "low")}
+
+
+# -- 004 -------------------------------------------------------------------------------------------------------------
+def test_moving_versions(tmp_path):
+    root = pom("", "<packaging>pom</packaging><modules><module>a</module><module>b</module></modules>")
+    a = ("<project>" + parent("1.0.0", "app", "org.example") + "<artifactId>a</artifactId>\n<dependencies>\n"
+         + dep("org.example", "b", "1.0.0-SNAPSHOT") + dep("org.example", "self", "${project.version}")
+         + dep("org.other", "snap", "2.0-SNAPSHOT") + dep("org.other", "range", "[1.0,)")
+         + dep("org.other", "exact", "[1.0]") + dep("org.other", "latest", "LATEST") + "</dependencies></project>")
+    b = "<project>" + parent("1.0.0", "app", "org.example") + "<artifactId>b</artifactId></project>"
+    found, _ = scan(tmp_path, {"pom.xml": root, "a/pom.xml": a, "b/pom.xml": b})
+    got = {f.title.split(": ", 1)[1]: f.confidence for f in of(found, 4)}
+    assert got == {"org.other:snap 2.0-SNAPSHOT": None, "org.other:range [1.0,)": None,
+                   "org.other:latest LATEST": None}
+
+
+def test_snapshot_in_a_snapshot_build_is_review(tmp_path):
+    found, _ = scan(tmp_path, {"pom.xml": pom(dep("org.other", "snap", "2-SNAPSHOT"), version="1-SNAPSHOT")})
+    assert [f.confidence for f in of(found, 4)] == ["REVIEW"]
+
+
+def test_gradle_dynamic(tmp_path):
+    build = "dependencies {\n    implementation 'org.example:a:1.+'\n    implementation 'org.example:b:1.2'\n}\n"
+    found, _ = scan(tmp_path, {"build.gradle": build})
+    assert [(f.line, f.confidence) for f in of(found, 4)] == [(2, None)]
+
+
+# -- 005 -------------------------------------------------------------------------------------------------------------
+def test_repositories_over_http(tmp_path):
+    head = ("<repositories>\n<repository><url>http://user:secretpw@repo.example.org/m2</url></repository>\n"
+            "<repository><url>http://localhost:8081/m2</url></repository>\n"
+            "<repository><url>https://repo.example.org/m2</url></repository>\n</repositories>")
+    found, _ = scan(tmp_path, {"pom.xml": pom("", head)})
+    (f,) = of(found, 5)
+    assert f.confidence is None and "secretpw" not in f.description
+
+
+def test_gradle_repositories_and_maven_local(tmp_path):
+    build = ("// url 'http://comment.example.org'\nrepositories {\n    mavenLocal()\n"
+             "    maven { url 'http://repo.example.org/m2' }\n}\n"
+             "publishing { repositories { maven { url 'https://x.example.org' } } }\n"
+             "task x { doLast { println 'http://docs.example.org' } }\n")
+    found, _ = scan(tmp_path, {"build.gradle": build})
+    assert sorted((f.line, f.confidence or "") for f in of(found, 5)) == [(3, "REVIEW"), (4, "")]
+
+
+def test_wrappers(tmp_path):
+    props = "distributionUrl=http\\://dist.example.org/gradle.zip\n"
+    good = "distributionUrl=https\\://dist.example.org/gradle.zip\ndistributionSha256Sum=ab\n"
+    found, _ = scan(tmp_path, {"gradle/wrapper/gradle-wrapper.properties": props,
+                               ".mvn/wrapper/maven-wrapper.properties": "distributionUrl=https://d.example.org/m.zip\n",
+                               "x/gradle/wrapper/gradle-wrapper.properties": good})
+    got = sorted((f.confidence or "", f.severity) for f in of(found, 5))
+    assert got == [("", "medium"), ("REVIEW", "low")]
+
+
+# -- 006 -------------------------------------------------------------------------------------------------------------
+def jar(path, entries):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        for name, text in entries.items():
+            z.writestr(name, text)
+
+
+def test_jars(tmp_path, table):
+    table(row("org.example:lib"))
+    root = tmp_path / "app"
+    jar(root / "lib/known.jar", {"META-INF/maven/org.example/lib/pom.properties":
+                                 "groupId=org.example\nartifactId=lib\nversion=1.0\n"})
+    jar(root / "lib/mystery.jar", {"META-INF/MANIFEST.MF": "Implementation-Title: Thing\nImplementation-Version: 3\n"})
+    (root / "lib/broken.jar").write_bytes(b"PK\x03\x04not a zip")
+    jar(root / "lib/sys.jar", {"a": "b"})
+    jar(root / "gradle/wrapper/gradle-wrapper.jar", {"a": "b"})
+    jar(root / "src/test/resources/t.jar", {"a": "b"})
+    text = pom(dep("com.example", "sys", "1", "<scope>system</scope><systemPath>${basedir}/lib/sys.jar</systemPath>"))
+    found, _ = scan(tmp_path, {"pom.xml": text})
+    assert [(f.file, f.confidence) for f in of(found, 1)] == [("lib/known.jar", None)]
+    got = {f.file: f for f in of(found, 6)}
+    assert set(got) == {"pom.xml", "lib/broken.jar"}
+    assert "2 jar file(s)" in got["lib/broken.jar"].description and "Thing 3" in got["lib/broken.jar"].description
+    assert all(f.confidence == "REVIEW" for f in got.values())
+
+
+# -- tools -----------------------------------------------------------------------------------------------------------
+def test_refresh_advisories_reads_a_local_archive(tmp_path, table, monkeypatch):
+    record = {"id": "GHSA-made-up", "aliases": ["CVE-0000-1"], "summary": "made up",
+              "database_specific": {"severity": "CRITICAL"},
+              "affected": [{"package": {"ecosystem": "Maven", "name": "org.apache.logging.log4j:log4j-core"},
+                            "ranges": [{"type": "ECOSYSTEM", "events": [
+                                {"introduced": "2.0"}, {"fixed": "2.5"}, {"introduced": "0"},
+                                {"last_affected": "1.1"}]}]},
+                           {"package": {"ecosystem": "Maven", "name": "org.example:not-curated"}, "ranges": []}]}
+    archive = tmp_path / "all.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("GHSA-made-up.json", json.dumps(record))
+        z.writestr("GHSA-gone.json", json.dumps({**record, "id": "GHSA-gone", "withdrawn": "2026-01-01"}))
+    monkeypatch.setattr(refresh_java_advisories, "OUTPUT", tmp_path / "out.json")
+    assert refresh_java_advisories.main([str(archive)]) == 0
+    data = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    (got,) = data["advisories"]
+    assert (got["affected"], got["severity"], data["license"]) == (">=2.0,<2.5||<=1.1", "critical", "CC-BY-4.0")
+    monkeypatch.setattr(sca, "ADVISORY_PATH", tmp_path / "out.json")
+    packages, _, missing, _ = sca.load_advisories()
+    assert not missing and "org.apache.logging.log4j:log4j-core" in packages
+
+
+def test_refresh_boot_versions_reads_local_poms(tmp_path, monkeypatch):
+    text = ('<project xmlns="http://maven.apache.org/POM/4.0.0"><properties><l.version>2.1</l.version></properties>'
+            "<dependencyManagement><dependencies>" + dep("org.yaml", "snakeyaml", "${l.version}")
+            + dep("org.springframework", "spring-framework-bom", "6.9") + "</dependencies></dependencyManagement>"
+            "</project>")
+    write_tree(tmp_path / "poms", {"spring-boot-dependencies-9.9.0.pom": text})
+    monkeypatch.setattr(refresh_java_boot_versions, "OUTPUT", tmp_path / "boot.json")
+    assert refresh_java_boot_versions.main([str(tmp_path / "poms")]) == 0
+    got = json.loads((tmp_path / "boot.json").read_text(encoding="utf-8"))["boot"]["9.9.0"]
+    assert got["org.yaml:snakeyaml"] == "2.1" and got["org.springframework:spring-web"] == "6.9"

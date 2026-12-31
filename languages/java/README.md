@@ -343,6 +343,48 @@ more time, at least 5 seconds, over all such methods): sinks that walk reaches
 are REVIEW, sinks behind calls not yet analysed are not reported, and the note
 counts the unfinished methods.
 
+## Dependencies (`JAVA-SCA-*`)
+
+Read from the build files, `gradle/libs.versions.toml`, wrapper properties,
+Dockerfiles and the jar files in the tree. Nothing is run or downloaded.
+
+| Id | What it reports | REVIEW when |
+|---|---|---|
+| JAVA-SCA-001 | A version with a known advisory in the bundled data (also a committed jar that names its Maven coordinates) | the version may not be the one used: a profile, a Gradle platform or constraint, `dependencyManagement` only, a Boot version that a property or another BOM may change |
+| JAVA-SCA-002 | Spring Boot, Spring Framework or Java past its end of support (`data/java_eol.json`) | a Java compile level or tool setting; only a Dockerfile's final `FROM` is certain |
+| JAVA-SCA-003 | Versions that could not be checked, one per module; and one per scan while there is no advisory data | always |
+| JAVA-SCA-004 | Dynamic versions (`1.+`, `LATEST`, open ranges) and outside `SNAPSHOT`s | the build is itself a `SNAPSHOT`, a lockfile exists, or the declaration may not apply |
+| JAVA-SCA-005 | A repository, applied script or wrapper download over `http://` (not localhost) | `mavenLocal()`, a wrapper with no `distributionSha256Sum` (at most one) |
+| JAVA-SCA-006 | `system`-scoped dependencies and jars with no Maven coordinates, one per folder | always |
+
+**The advisory data ships empty.** Until it is filled, no known advisory is
+checked: the scan says so in a note and in a `JAVA-SCA-003` finding. Run
+`--sca` (osv-scanner) instead, or fill the data from files you downloaded:
+
+    python tools/refresh_java_advisories.py path/to/all.zip     # OSV Maven export
+    python tools/refresh_java_boot_versions.py path/to/poms     # spring-boot-dependencies-<version>.pom
+
+The second file gives the versions Spring Boot manages; without it, or for a
+Boot version it does not list, those versions are reported as not checked. The
+data covers a curated set of packages only.
+
+Advisory data: [OSV](https://osv.dev/), licensed
+[CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/); the scripts keep only
+the curated packages and shorten summaries.
+
+What can be missed:
+
+- Test-scope dependencies, build plugins and transitive dependencies are not
+  checked (`gradle.lockfile` is only used to mark dynamic versions REVIEW).
+- A POM or build file that is not part of a module found from the root, and the
+  Gradle build of a directory that also has a POM, are not read for versions.
+- Properties that override a version Spring Boot manages are not applied.
+- Servlet and Jakarta EE API levels, Spring Framework 6.1 and Spring Boot 4 are
+  not judged for end of life.
+- Jars under build output or test folders, larger than 100 MB, or inside other
+  archives are not opened; the wrapper jars are not verified. Gradle
+  verification metadata and Maven checksum policy are not checked.
+
 ## What's not covered at all
 
 Real gaps, not built this session, worth knowing about explicitly rather
