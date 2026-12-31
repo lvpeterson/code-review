@@ -745,13 +745,13 @@ def _draw_targets(fir: FileIR, file: str, project: RubyProject | None = None) ->
     return out
 
 
-def rails_routes(project: RubyProject) -> list[RailsRoute]:
+def rails_routes(project: RubyProject, walker: "_Walker | None" = None) -> list[RailsRoute]:
     """Every route of every `<X>.routes.draw` block in a .rb file under the
     scan root's or an in-repo engine's `config/` (`config/routes.rb` always
     counts, wherever it sits). Files loaded through `draw(:name)` are walked
     only in their drawing scope. A routes.draw call outside any `config/`
     directory is a gap."""
-    walker = _Walker(project)
+    walker = walker or _Walker(project)
     cfg_prefixes = [""] + [p.relative_to(project.root).as_posix() + "/" for p in sorted(project._engine_roots())]
 
     def in_config(rel: str) -> bool:

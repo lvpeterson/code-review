@@ -61,6 +61,9 @@ def project(tmp_path_factory):
     (models / "application_record.rb").write_text("class ApplicationRecord < ActiveRecord::Base\nend\n")
     (models / "user.rb").write_text("class User < ApplicationRecord\nend\n")
     (models / "report.rb").write_text("class Report\nend\nmodule Runner\nend\n")
+    (root / "config").mkdir()
+    (root / "config" / "routes.rb").write_text(    # the url helpers the rows name
+        'Rails.application.routes.draw do\n  resources :things\n  root to: "a#b"\nend\n')
     return RubyProject(root).build()
 
 
@@ -202,7 +205,7 @@ F, R = False, True
     ("link_to 'x', T", [("url", F)]), ("link_to T, '/a'", []), ("link_to(T) { 'x' }", [("url", F)]),
     ("link_to 'x', thing_path(T)", []), ('link_to "x", "/a/#{T}"', []), ('link_to "x", "https://a.test/#{T}"', []),
     ('link_to "x", "#{BASE}/#{T}"', [("url", R)]), ("button_to 'x', T", [("url", F)]),
-    ("image_tag T", [("url", R)]), ("iframe(T)", [("url", F)]),
+    ("image_tag T", []), ("iframe(T)", [("url", F)]),
     ("render json: x, callback: T", [("script", R)]), ("render json: T, callback: 'f'", []),
     # log
     ("Rails.logger.info(T)", [("log", F)]), ('logger.warn("a #{T}")', [("log", F)]), ("logger.info('a', T)", [("log", F)]),

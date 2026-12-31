@@ -827,6 +827,21 @@ def parse_source(src: str, rel: str = "<mem>") -> FileIR:
     return lw.out
 
 
+def without_comment(code: str) -> str:
+    """A fragment of Ruby without a comment on its last line, which would swallow what is written after it."""
+    if "#" not in code:
+        return code
+    data = code.encode("utf-8", errors="ignore")
+    end = data.rstrip()
+    stack = [_PARSER.parse(data).root_node]
+    while stack:
+        n = stack.pop()
+        if n.type == "comment" and n.end_byte >= len(end):
+            return data[:n.start_byte].decode("utf-8", errors="ignore")
+        stack += n.children
+    return code
+
+
 def parse_file(root: Path, path: Path) -> FileIR:
     try:
         rel = path.relative_to(root).as_posix()

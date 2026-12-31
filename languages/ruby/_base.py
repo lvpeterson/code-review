@@ -143,6 +143,7 @@ def _compute(project: RubyProject, caller: str) -> Engine:
     except Exception as e:  # noqa: BLE001 -- a failed rule is a gap, never a clean result
         project.gap(".", 1, f"ruby code rules failed: {type(e).__name__}: {e}")
     (eng.own_notes["config"] if "config" in running else eng.notes).extend(code_notes(project))
+    eng.notes.extend(project.cache.get("rb_notes", []))
     if "deps" in running:
         eng.findings["deps"], eng.own_notes["deps"] = deps_analyzer.build(project)
     try:

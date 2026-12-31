@@ -1,7 +1,7 @@
 """Records in loops, common names, and what may have rejected or left before a sink."""
 import pytest
 
-from test_rb_flow2 import CMD, REDIR, SCHEMA, XSS, of, quiet, review, run
+from test_rb_flow2 import CMD, REDIR, ROUTES, SCHEMA, XSS, of, quiet, review, run
 
 LOG = "RB-LOG-003"
 MODEL = """class User < ApplicationRecord
@@ -92,7 +92,7 @@ QUIET = [
 @pytest.mark.parametrize("use", QUIET)
 def test_the_limits_of_a_record_in_a_loop(tmp_path, use):
     schema = FILES["db/schema.rb"].replace('t.integer "size"', 't.integer "size"\n    t.datetime "created_at"')
-    quiet(tmp_path, block("User.find_each", use), {**FILES, "db/schema.rb": schema})
+    quiet(tmp_path, block("User.find_each", use), {**FILES, "db/schema.rb": schema}, route=ROUTES)
 
 
 @pytest.mark.parametrize("use", [
@@ -100,7 +100,7 @@ def test_the_limits_of_a_record_in_a_loop(tmp_path, use):
     "Rails.logger.info(current_user.title)", "system(current_user.id)", "Post.where(user: current_user)",
 ])
 def test_the_limits_of_the_current_user(tmp_path, use):
-    quiet(tmp_path, "    " + use, FILES)
+    quiet(tmp_path, "    " + use, FILES, route=ROUTES)
 
 
 @pytest.mark.parametrize("code", [

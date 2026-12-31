@@ -3,6 +3,7 @@ as a route helper, but only where that is proven from its body for every value i
 from __future__ import annotations
 
 from languages.ruby.engine.ir import Expr, MethodIR, Stmt
+from languages.ruby.engine.route_names import in_table, is_direct, is_route
 from languages.ruby.engine.solver import _stmts
 from languages.ruby.engine.solver_resolve import Resolver
 from languages.ruby.engine.taint import mentioned
@@ -118,10 +119,14 @@ def _route(resolver: Resolver, e: Expr | None, method: MethodIR, cls: str | None
         after = anc[anc.index(method.owner) + 1:] if method.owner in anc else []
         defs = [(m, cls) for a in after for m in resolver.members(a).inst.get(name, [])]
     elif r is not None and r.kind == "call":
-        return True
+        return not is_direct(resolver.project, name)
     else:
         hit = resolver.lookup(cls, name, False, len(e.args)) if cls else None
         defs = [(m, cls) for m in hit[1]] if hit else [(m, c) for m, c, _ in resolver.bare(name, cls)]
         if not defs and cls and resolver.defines(cls, name):
             return False
+    if not defs:
+        return is_route(resolver, name)
+    if not above and (in_table(resolver.project, name) or is_direct(resolver.project, name)):
+        return False
     return all(only_routes(resolver, m, c, safe_url, depth + 1) for m, c in defs)

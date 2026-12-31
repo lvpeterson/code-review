@@ -24,7 +24,6 @@ UNREAD = "part of what runs for this route was not read"
 # library callbacks that only decide who goes on: missing from the project, they do not put a value in doubt
 _AUTH_CALLBACK = re.compile(r"callback :(authenticate_\w+!|verify_authenticity_token) is not in the project")
 REQUEST_KINDS = frozenset({"source", "external", "stored"})
-_TEMPLATES = (".erb", ".haml", ".slim")
 
 
 @dataclass
@@ -65,6 +64,10 @@ class RunResult:
     ret: Value
     complete: bool
     unread: str = ""        # why none of the hits is certain
+    checked: frozenset = frozenset()    # what a condition of a body asked about
+    halted: bool = False                # a callback before the action always ends the request
+    renders: list = field(default_factory=list)     # the render calls the bodies made
+    dev: bool = False                   # part of the run is for development or test only
 
 
 def entry_solver(project):
@@ -154,6 +157,8 @@ class _Chain:
         self.unsure = ""
         self.checked: set = set()       # what a condition of an earlier body asked about
         self.halted = False
+        self.renders: list = []
+        self.dev = False
         self.env = Env({name: CLEAN for name in run.safe})
         route = run.route
         for name in run.patterned:
@@ -163,7 +168,8 @@ class _Chain:
     def body(self, b: Body, stmts: list, env: Env, own: dict | None = None):
         """(the state after `b`, the outcome). `own`: an around callback's locals."""
         frame = Frame(self.project, self.run.cls, False, b.file, self.run.framework, self.run.helpers,
-                      self.solver.hook, self.solver.guard, bool(b.method is not None and b.method.partial))
+                      self.solver.hook, self.solver.guard, bool(b.method is not None and b.method.partial),
+                      renders=self.renders)
         start = env.copy()
         start.locals.update(_captures(b))
         start.locals.update(own or {})
@@ -183,6 +189,7 @@ class _Chain:
             if key not in self.hits or self.hits[key].review and not h.review:
                 self.hits[key] = h
         self.checked |= out.checked
+        self.dev = self.dev or out.dev
         state = _carried(out.env)
         if b.maybe:
             state.ivars = {k: v if env.ivars.get(k) is v else weaken(v) for k, v in state.ivars.items()}
@@ -233,7 +240,7 @@ def run_route(project, run: RouteRun) -> RunResult:
         project.gap(route.file, route.line, f"taint analysis failed ({type(e).__name__}): {_name(route)} was not "
                                             "checked")
     return RunResult(run, list(chain.hits.values()), chain.env, chain.ret, chain.complete and run.complete,
-                     chain.unsure)
+                     chain.unsure, frozenset(chain.checked), chain.halted, chain.renders, chain.dev)
 
 
 def _name(route) -> str:
@@ -247,14 +254,13 @@ def _run_key(run: RouteRun) -> tuple:
     return run.framework, run.cls, bodies, run.safe, run.patterned, helpers
 
 
-def _unread_files(project) -> tuple[int, int]:
-    """(view templates, rake files) under the root: neither is analyzed."""
-    views = rake = 0
+def _rake_files(project) -> int:
+    """Rake files under the root: they are not analyzed."""
+    rake = 0
     for _, dirs, files in os.walk(project.root):
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and d not in RUBY_SKIP_DIRS]
-        views += sum(f.endswith(_TEMPLATES) for f in files)
         rake += sum(f.endswith(".rake") for f in files)
-    return views, rake
+    return rake
 
 
 def _notes(project, runs: list) -> None:
@@ -264,9 +270,7 @@ def _notes(project, runs: list) -> None:
             causes[cause] = causes.get(cause, 0) + 1
     for cause, n in sorted(causes.items()):
         project.gap(".", 1, f"ruby taint: {cause} ({n} route(s))")
-    views, rake = _unread_files(project)
-    if views:
-        project.gap(".", 1, f"ruby taint: {views} view template(s) are not analyzed")
+    rake = _rake_files(project)
     if rake:
         project.gap(".", 1, f"ruby taint: {rake} rake file(s) are not read")
 
@@ -301,8 +305,11 @@ def taint_results(project, runs: list, clock=time.monotonic) -> tuple[list[RunRe
             done[key] = run_route(project, run)
             results.append(done[key])
     _notes(project, runs)
+    from languages.ruby.engine.view_flow import other_views, run_views
+    results = run_views(project, results, clock, deadline)
     routed = frozenset((h.kind, h.file, h.line) for r in results for h in r.hits)
     hits = run_unreached(project, runs, routed)
+    hits = hits + [h for h in other_views(project, runs) if (h.kind, h.file, h.line) not in routed]
     methods = project.cache.get("rb_taint_skipped", 0)
     if skipped or methods:
         named = f": {', '.join(skipped[:3])}{', ...' if len(skipped) > 3 else ''}" if skipped else ""

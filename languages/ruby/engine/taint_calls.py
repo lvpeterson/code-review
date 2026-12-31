@@ -9,24 +9,28 @@ from languages.ruby.engine.ir import Expr
 from languages.ruby.engine.rejects import framework_call, harmless, library
 from languages.ruby.engine.sinks import SinkCtx, match_sinks
 from languages.ruby.engine.solver_resolve import get_resolver, reader_ivars
-from languages.ruby.engine.taint import (MAX_DEPTH, _VARS, _answers, covered, exits_expr, literal_after, live, merge,
-                                         plain, root_var, tested, text, unguarded)
+from languages.ruby.engine.taint import (MAX_DEPTH, _VARS, Rendered, _answers, covered, exits_expr, literal_after, live,
+                                         merge, plain, root_var, tested, text, unguarded)
+from languages.ruby.engine.view_lookup import RENDERS
+from languages.ruby.engine.view_sinks import script_place
 from languages.ruby.engine.taint_expr import never_runs
 from languages.ruby.engine.stores import interactor, plain_write, read_back, written
 from languages.ruby.engine.taint_blocks import _bare_call, _const
 from languages.ruby.engine.taint_results import (_CONVERTERS, _PASS_CONSTS, Results, _placed, last_is_mixed)
 from languages.ruby.engine.taint_sources import _INDEX, _SOURCES, _direct
 from languages.ruby.engine.taint_tables import CLEAN_METHODS, CLEANSERS, MUTATORS, PASS_THROUGH, REQUEST_ATTRS
-from languages.ruby.engine.taint_values import CLEAN, KEYS, Value, add_hop, rows_of, weaken
+from languages.ruby.engine.taint_values import CLEAN, KEYS, Value, add_hop, cleanse, rows_of, weaken
 
 # the framework's own objects: what is put into them is not read back as this object's state
 _FRAMEWORK_OBJECTS = _SOURCES | {"session", "flash", "response", "logger"}
 _SENDS = frozenset({"send", "public_send", "__send__"})
+_OUTPUTS = frozenset({"__rb_out", "__rb_raw"})      # what `views.py` makes of an output tag
+CONTENT = "__content_"
 # calls whose result is thrown away and that are no check of what they are given
 _NO_CHECK = frozenset(("__rb_body __rb_body_unsure puts print p pp log debug info warn error fatal render redirect_to "
                        "redirect head halt body raise fail send_file send_data respond_to create create! save save! "
                        "update update! insert perform_later perform_async deliver_later deliver_now set_header "
-                       "expires_in fresh_when stale? content_type status headers URI String Array Hash format sprintf").split())
+                       "expires_in fresh_when stale? content_type status headers URI String Array Hash format sprintf __rb_out __rb_raw content_for provide").split())
 _VALIDATOR = re.compile(r"(validate|check|verify|assert|ensure|authorize|sanitize|restrict)")
 
 
@@ -38,6 +42,11 @@ def _not_a_page(e: Expr) -> bool:
     if kind is not None:
         return kind.kind in ("str", "sym") and "htm" not in str(kind.value).lower()
     return "html" not in e.kwargs and any(k in e.kwargs for k in ("plain", "json", "body", "xml", "js"))
+
+
+def _content_key(e: Expr | None) -> str:
+    """The instance variable that stands for what `content_for` collects under a written name."""
+    return f"@{CONTENT}{str(e.value).lstrip(':')}" if e is not None and e.kind in ("sym", "str") else ""
 
 
 class Calls(Results):
@@ -119,6 +128,14 @@ class Calls(Results):
         if kind == "heredoc":
             self.frame.gap(e.line, "taint: a heredoc that could not be read")
             return self.mention_join(e.args)
+        if kind == "yield" and self.frame.framework == "view":
+            args = [a for group in e.args for a in (group.args if group.kind == "other" else [group])]
+            key = _content_key(args[0] if args else None)
+            if key:
+                return self.env.ivars.get(key, CLEAN)
+        if kind in ("if_modifier", "unless_modifier") and self.frame.framework == "view" and len(e.args) == 2:
+            self.condition(e.args[1])       # what is written is the value, never the condition
+            return weaken(self.expr(e.args[0]))
         if kind == "super":       # without arguments or parentheses it passes on the method's own
             return self.call(Expr("call", e.line, name="super", args=e.args, value=None if e.args else "zsuper"))
         if kind in ("return", "next", "break"):
@@ -312,7 +329,8 @@ class Calls(Results):
                 return tested(self.expr(e.receiver))
         elif name in ("!", "not") and e.args:
             return tested(merge(*[self.expr(a) for a in e.args]))
-        if name in ("it", "_1") and e.receiver is None and not e.args and name in self.env.locals:
+        if e.receiver is None and not e.args and name in self.env.locals \
+                and (name in ("it", "_1") or self.frame.framework == "view" and not e.kwargs and e.block is None):
             return self.read(name)
         closure = self.closures(e)
         if closure:
@@ -331,7 +349,28 @@ class Calls(Results):
             return handed
         if name in _SENDS and e.args:
             return self.dispatch(e)
+        if self.frame.framework == "view" and e.receiver is None and name in ("content_for", "provide"):
+            return self.content(e)
         return self.invoke(e)
+
+    def content(self, e: Expr) -> Value:
+        """`content_for :x, v` keeps `v`, escaped, for the place that yields `:x`."""
+        key = _content_key(e.args[0] if e.args else None)
+        if not key or e.block is not None:
+            return self.invoke(e)
+        if len(e.args) < 2:
+            self.invoke(e)
+            return self.env.ivars.get(key, CLEAN)
+        from languages.ruby.engine.views import yield_places
+        place, self.place = self.place, yield_places(self.frame.project).get(key[len(CONTENT) + 1:], "")
+        try:        # a partial rendered here is read where `:x` is yielded
+            self.invoke(e)
+            value = cleanse(self.expr(e.args[1]), "html")       # raw text is reported where it is marked
+        finally:
+            self.place = place
+        old = self.env.ivars.get(key)
+        self.env.ivars[key] = value if old is None else merge(old, value)
+        return CLEAN
 
     def dispatch(self, e: Expr) -> Value:
         first = e.args[0]
@@ -426,19 +465,43 @@ class Calls(Results):
         if indexing:
             self.mention(recv)
         nonhtml = _not_a_page(e)
+        output = e.name in _OUTPUTS and e.receiver is None and bool(e.args)
+        script = output and e.args[0].value in ("script", "jsbare")
+        if e.receiver is not None and not e.args and not e.kwargs:     # `x.name`: what class `x` is
+            self.arg_values[id(e.receiver)] = recv
+        place = self.place
+        if where := script_place(e):
+            self.place = where
+        if output:
+            self.place = "" if e.args[0].value == "html" else str(e.args[0].value)
+        elif e.name in ("j", "escape_javascript") and e.receiver is None:
+            self.place = ""         # what `j` is given is read as HTML
         self.nonhtml += nonhtml
+        self.in_script += script
         try:
             return self.argued(e, recv, chosen)
         finally:
+            self.place = place
             self.nonhtml -= nonhtml
+            self.in_script -= script
+
+    def rendered(self, e: Expr, args: list, kwargs: dict) -> None:
+        values = {"first": args[0]} if args else {}
+        each = kwargs.get("collection", values.get("first"))
+        if each is not None:
+            values["each"] = self.element(each, e) if rows_of(each) is not None or "collection" in kwargs else each
+        self.frame.renders.append(Rendered(e, args, kwargs, values, dict(self.env.ivars), self.frame.file,
+                                           self.doubts[-1] if self.doubts else "", self.place))
 
     def argued(self, e: Expr, recv: Value, chosen: dict | None) -> Value:
         """`invoke` from the arguments on."""
         args = [self.expr(a) for a in e.args]
-        if e.name.endswith("_url") or e.name == "url_for":
+        if e.name.endswith("_url") or e.name in ("url_for", "merge"):
             self.arg_values.update((id(a), v) for a, v in zip(e.args, args))
         kwargs = {k: self.expr(v) for k, v in e.kwargs.items()}
         keys = plain(*[self.expr(k) for k in e.dyn_keys]) if e.dyn_keys else CLEAN
+        if self.frame.renders is not None and e.receiver is None and e.name in RENDERS:
+            self.rendered(e, args, kwargs)
         if chosen is not None and args:
             chosen["name"] = args[0]
         passed = e.block_pass
@@ -454,10 +517,11 @@ class Calls(Results):
             block_value = merge(block_value or CLEAN, weaken(given))
         sure = result is not None and result.certain
         sink = self.sinks(e, recv, args, kwargs, keys, block_value, sure, result is not None and not sure)
-        if e is self.discarded and not sure and not sink and self.may_reject(e):
+        if e is self.discarded and not sure and not sink and e.name not in RENDERS and self.may_reject(e):
             # it takes the value and gives nothing back that is used: it may be what rejects it
             self.checked |= {(o.kind, o.detail) for v in (*args, *kwargs.values()) for o in v.flows}
-        if e is not self.discarded and not sink and (args or kwargs) and self.may_reject_kept(e, result):
+        if e is not self.discarded and not sink and (args or kwargs) and e.name not in RENDERS \
+                and self.may_reject_kept(e, result):
             # `r = reject_bad(x)`: the result is kept, and the call may still be what turns x away
             self.checked |= {(o.kind, o.detail) for v in (*args, *kwargs.values()) for o in v.flows}
         if result is not None and result.leaves:
@@ -505,11 +569,13 @@ class Calls(Results):
     def sinks(self, e, recv, args, kwargs, keys, block_value, resolved: bool, doubted: bool = False) -> bool:
         """Report what is dangerous here; True when the call is a known dangerous one."""
         f = self.frame
-        ctx = SinkCtx(f.project, f.cls, f.framework, text, resolved, lambda a: self.arg_values.get(id(a)))
+        ctx = SinkCtx(f.project, f.cls, f.framework, text, resolved, lambda a: self.arg_values.get(id(a)),
+                      f.form_fields)
         found = match_sinks(e, recv, args, kwargs, ctx, keys, block_value or CLEAN)
         for s in found:
+            kind = "script" if self.in_script and s.kind == "html" else s.kind
             for origin, flow in s.value.flows.items():
-                self.add_hit(s.kind, s.label, f.file, e.line, origin, flow, s.review or doubted,
+                self.add_hit(kind, s.label, f.file, e.line, origin, flow, s.review or doubted,
                              s.why or "a project method of this name may be what runs")
         return bool(found)
 

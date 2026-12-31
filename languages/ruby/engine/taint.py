@@ -25,7 +25,7 @@ MAX_LAMBDA_RUNS = 3
 NOT_CHECKED = "a check on this value was not understood"
 _UNRESOLVED_WHY = "passed through a call that was not resolved"
 _PARTIAL_WHY = "the code could not be fully read"
-_STORED_KINDS = frozenset("html cmd code template deser sql path redirect url ssrf".split())
+_STORED_KINDS = frozenset("html unquoted script cmd code template deser sql path redirect url ssrf".split())
 _SAVES = frozenset("save save! update update! update_attributes".split())
 
 
@@ -58,6 +58,19 @@ class CallResult:
 
 
 @dataclass
+class Rendered:
+    """A call that renders, as it was seen: the values it passes and the instance variables at that moment."""
+    call: Expr
+    args: list
+    kwargs: dict
+    values: dict            # "first": the first argument; "each": one element of the collection rendered
+    ivars: dict
+    file: str
+    doubt: str = ""
+    place: str = ""         # the context of the output it is written in, "" for plain text
+
+
+@dataclass
 class Frame:
     project: object
     cls: str | None
@@ -68,6 +81,10 @@ class Frame:
     call: "CallHook | None" = None
     guard: "GuardHook | None" = None
     partial: bool = False
+    renders: list | None = None             # `Rendered`s are collected here (a run's bodies, a template)
+    view_helpers: dict | None = None        # a template: {name: [(method, class)]} a bare call may run
+    plain: bool = False                     # a template that is no page
+    form_fields: frozenset = frozenset()    # a template: the block parameters of its form helpers
 
     def gap(self, line: int, reason: str) -> None:
         self.project.gap(self.file, line, reason)
@@ -125,6 +142,7 @@ class Outcome:
     yields: list
     checked: frozenset = frozenset()    # (kind, detail) of origins a condition tested without being understood
     steps: int = 0                      # statements evaluated
+    dev: bool = False                   # part of it runs in development or test only
 
 
 CallHook = Callable[[Frame, Expr, Value, list, dict, Env], "CallResult | None"]
@@ -162,7 +180,10 @@ class Evaluator:
         self.recorders: list = []       # writes inside a `begin` body
         self.mentions: list = []        # what the condition being evaluated reads
         self.doubts: list = []          # why the code being run is not certain to run at all
-        self.nonhtml = 0                # inside what is sent with a content type that is not HTML
+        self.nonhtml = int(frame.plain)     # inside what is sent with a content type that is not HTML
+        self.in_script = 0              # inside an output of a template that lands in a script
+        self.place = ""                 # the context of the output of a template being evaluated
+        self.dev = False
 
     # -- variables ----------------------------------------------------------------------------------------------------
     def read(self, name: str) -> Value:
@@ -253,8 +274,15 @@ class Evaluator:
 
     def add_hit(self, kind: str, label: str, file: str, line: int, origin: Origin, flow: Flow, review: bool,
                 why: str) -> None:
-        if "*" in flow.cleansed or kind in flow.cleansed or origin.kind == "stored" and kind not in _STORED_KINDS:
+        # `j` escapes for the inside of a string only
+        unquoted = kind == "script" and self.place == "jsbare" and "jsstring" in flow.cleansed
+        if "*" in flow.cleansed or kind in flow.cleansed and not unquoted \
+                or origin.kind == "stored" and kind not in _STORED_KINDS:
             return
+        if unquoted:
+            review, why = True, "escaped for a script string, but it may not be inside one"
+        elif kind == "script" and "html" in flow.cleansed:
+            review, why = True, "HTML escaping does not make a value safe in a script"
         if kind == "html" and self.nonhtml:
             return
         if self.is_checked(origin):
@@ -381,6 +409,7 @@ class Evaluator:
                     self.doubts.append("this code is after an unconditional return or raise")
                 if self.left_in_production:
                     self.left_in_production = False
+                    self.dev = True
                     self.doubts.append("this code is after a guard that leaves outside development and test")
                 content = self.other_content(s)
                 if content:
@@ -690,7 +719,7 @@ class Evaluator:
         for env in self.return_envs:
             self.env.absorb(env)
         ret = merge(*self.returns[0], *([] if exited else [last]))
-        return Outcome(ret, self.env, list(self.hits.values()), self.yields, frozenset(self.checked), self.steps)
+        return Outcome(ret, self.env, list(self.hits.values()), self.yields, frozenset(self.checked), self.steps, self.dev)
 
 
 def evaluate(stmts: list, frame: Frame, env: Env) -> Outcome:
@@ -699,5 +728,5 @@ def evaluate(stmts: list, frame: Frame, env: Env) -> Outcome:
     return Calls(frame, env.copy()).outcome(stmts)
 
 
-__all__ = ["CallHook", "CallResult", "Env", "Evaluator", "Frame", "GuardHook", "Hit", "Outcome", "evaluate",
+__all__ = ["CallHook", "CallResult", "Env", "Evaluator", "Frame", "GuardHook", "Hit", "Outcome", "Rendered", "evaluate",
            "default_stmts", "Block"]

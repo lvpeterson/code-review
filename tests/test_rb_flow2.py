@@ -1,7 +1,7 @@
 """Blind spots and noise of the second review round, each beside its neighbour."""
 import pytest
 
-from test_rb_rules_taint import rails
+from test_rb_rules_taint import SHOW, rails
 
 CMD, SQL, XSS, REDIR, LINK, CODE, PATH, LOG = ("RB-INJ-002", "RB-INJ-001", "RB-XSS-001", "RB-REDIR-001", "RB-XSS-002",
                                                "RB-INJ-003", "RB-PATH-001", "RB-LOG-003")
@@ -14,6 +14,9 @@ SCHEMA = """ActiveRecord::Schema.define do
   end
 end
 """
+
+
+ROUTES = SHOW + "\n  resources :posts, :users, :repos"     # the names a quiet link uses
 
 
 def post(body, extra=""):
@@ -207,7 +210,7 @@ def test_a_url_helper_given_options_from_the_request(tmp_path, target):
 ])
 def test_a_url_helper_given_ids_is_quiet(tmp_path, target):
     code = f"    @post = Post.find(params[:id])\n    opts = params[:o]\n    q = {{ page: params[:p] }}\n    redirect_to {target}"
-    quiet(tmp_path, code, post("def x\n  end"))
+    quiet(tmp_path, code, post("def x\n  end"), route=ROUTES)
 
 
 @pytest.mark.parametrize("recv", ["helpers", "view_context"])
@@ -309,12 +312,11 @@ def routes_module(body, include="  include Rails.application.routes.url_helpers\
     "def title_path(post)\n    post_path(post, title: post.title)\n  end",
     "def title_path(post)\n    if post.title\n      post_path(post)\n    else\n      posts_path\n    end\n  end",
     "def title_path(post)\n    return posts_path unless post\n    short_path(post)\n  end\n  def short_path(p)\n    post_path(p)\n  end",
-    "def title_path(post)\n    super(post, title: post.title)\n  end",
 ])
 def test_a_helper_that_only_builds_routes_is_one(tmp_path, body):
     files = routes_module(body)
-    quiet(tmp_path, "    redirect_to Links.title_path(Post.find(params[:id]))", files)
-    quiet(tmp_path / "b", "    link_to 'x', Links.title_path(Post.find(params[:id]))", files)
+    quiet(tmp_path, "    redirect_to Links.title_path(Post.find(params[:id]))", files, route=ROUTES)
+    quiet(tmp_path / "b", "    link_to 'x', Links.title_path(Post.find(params[:id]))", files, route=ROUTES)
 
 
 @pytest.mark.parametrize("body", [
@@ -323,6 +325,7 @@ def test_a_helper_that_only_builds_routes_is_one(tmp_path, body):
     "def title_path(post)\n    post_url(post, host: post.url)\n  end",
     "def title_path(post)\n    begin\n      posts_path\n    rescue\n      post.url\n    end\n  end",
     "def title_path(post)\n    post.url || posts_path\n  end",
+    "def title_path(post)\n    super(post, title: post.title)\n  end",      # the route table names no `title_path`
 ])
 def test_a_helper_that_builds_anything_else_stays(tmp_path, body):
     review(tmp_path, "    redirect_to Links.title_path(Post.find(params[:id]))", REDIR, routes_module(body))
@@ -331,7 +334,8 @@ def test_a_helper_that_builds_anything_else_stays(tmp_path, body):
 @pytest.mark.parametrize("call", ["repo_path(params[:q])", "repo_path(Post.find(params[:id]))"])
 def test_a_bare_call_does_not_reach_an_unrelated_class(tmp_path, call):
     files = post("def repo_path(x = nil)\n    url\n  end")
-    quiet(tmp_path, f"    redirect_to {call}", files)
+    found = review(tmp_path, f"    redirect_to {call}", REDIR, files, route=ROUTES)      # a name with two meanings
+    assert "post.rb" not in found.description
     files = {"app/helpers/repos_helper.rb": "module ReposHelper\n  def repo_path(x)\n    x\n  end\nend\n"}
     assert of(tmp_path / "b", "    redirect_to repo_path(params[:q])", REDIR, files)
 

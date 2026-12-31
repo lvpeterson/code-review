@@ -486,6 +486,9 @@ class Resolver:
     def resolve(self, frame, e: Expr, recv) -> Found | None:
         name, r, cls = e.name, e.receiver, frame.cls
         arity = len(e.args)
+        if frame.view_helpers is not None and (r is None or r.kind == "self"):
+            defs = frame.view_helpers.get(name)     # a template reaches its helpers and no other method by name
+            return Found([(m, c, False) for m, c in defs], len(defs) == 1, "self") if defs else None
         if r is None or r.kind == "self":
             if r is None and name in frame.helpers:
                 return Found([(frame.helpers[name], cls, False)])

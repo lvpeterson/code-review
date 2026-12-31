@@ -19,6 +19,7 @@ from languages.ruby.engine.taint_blocks import literal_keys
 from languages.ruby.engine.taint_tables import HTTP_CALLS, HTTP_VERBS
 from languages.ruby.engine.taint_values import CLEAN, SERVER_PREFIX, Value, join
 from languages.ruby.engine.versions import version_at_least
+from languages.ruby.engine.view_sinks import ViewSinks
 
 
 @dataclass(frozen=True)
@@ -38,12 +39,37 @@ class SinkCtx:
     text: Callable[[Expr | None], str]
     resolved: bool
     peek: Callable[[Expr], Value | None] = lambda e: None      # the value of an argument of a url helper
+    form_fields: frozenset = frozenset()                        # the block parameters of form helpers
 
 
 # the constants whose rows name a whole path: they match even a call that resolved to a project method
 _LIBRARY = frozenset({"File", "IO", "Dir", "FileUtils", "Marshal", "YAML", "Psych", "Oj", "JSON", "ERB",
                       "Liquid::Template", "Haml::Engine", "Slim::Template", "Net::LDAP::Filter", "Open3", "Arel",
                       "Sequel", *HTTP_CALLS})
+
+
+def json_unescaped(project) -> bool:
+    """The app switches ActiveSupport's escaping of `<`, `>` and `&` in `to_json` off, for every environment."""
+    if "rb_json_unescaped" not in project.cache:
+        def off(stmts: list) -> bool:
+            for s in stmts:
+                t = s.target
+                if s.kind == "assign" and t is not None and t.kind == "call" and t.name == "escape_html_entities_in_json" \
+                        and s.expr is not None and s.expr.kind == "false":
+                    return True
+                if s.expr is not None and s.expr.kind == "call" and s.expr.name == "configure" \
+                        and s.expr.block is not None and off(s.expr.block.body):
+                    return True
+            return False
+
+        found = False
+        for rel, fir in project.files.items():
+            if rel.endswith("config/application.rb"):
+                found = found or any(off(c.body) for c in fir.classes)
+            if "config/initializers/" in rel or rel.endswith("config/application.rb"):
+                found = found or off(fir.top)
+        project.cache["rb_json_unescaped"] = found
+    return project.cache["rb_json_unescaped"]
 
 
 def _only_path(e: Expr) -> bool:
@@ -75,7 +101,7 @@ def _fixed_text(ctx: SinkCtx, e: Expr, v: Value) -> bool:
         and (r is not None or wraps_translation(get_resolver(ctx.project), e.name, ctx.cls))
 
 
-class _Match(SqlSinks):
+class _Match(ViewSinks, SqlSinks):
     def __init__(self, call: Expr, recv: Value, args: list[Value], kwargs: dict[str, Value], ctx: SinkCtx,
                  keys: Value, block: Value):
         self.call, self.recv, self.args, self.kwargs, self.ctx = call, recv, args, kwargs, ctx
@@ -319,7 +345,7 @@ class _Match(SqlSinks):
             self.add("path", self.kw(key)[1], f"render {key}:", True, chosen)
         e, v = self.arg(0)
         if e is not None and e.kind not in ("sym", "hash") and v.tag not in ("hash", "record", "relation") \
-                and not _new_object(e, v):
+                and not _new_object(e, v) and not self.records_of(e, v):
             self.add("path", v, "render", True, chosen)
 
     # -- redirects -----------------------------------------------------------
@@ -334,23 +360,34 @@ class _Match(SqlSinks):
         self.out[before:] = [replace(s, review=True, why="a Location header set by hand") for s in self.out[before:]]
 
     def route_helper(self, e: Expr) -> bool:
-        """`x_path` / `x_url` / `url_for` of the routes: bare or of the url helpers, and no method of the project."""
-        from languages.ruby.engine.route_helpers import module_helper, only_routes, url_module
+        """`url_for`, or an `x_path` / `x_url` that the route table certainly defines: bare or of the url helpers. Or a
+        project method proven to return only those."""
+        from languages.ruby.engine.route_helpers import only_routes
+        from languages.ruby.engine.route_names import in_table, is_direct, is_route, resolved_by_block
         from languages.ruby.engine.solver_resolve import get_resolver
         r, resolver = e.receiver, get_resolver(self.ctx.project)
+        if resolved_by_block(self.ctx.project, e):
+            return False
         if r is not None and r.kind == "const":
             return self.built_of_routes(resolver, resolver.const(str(r.value), self.ctx.cls), e.name)
         if r is not None and r.kind != "self":
             to = self.text(r)
-            if to.endswith(("url_helpers", "main_app", "request")):
+            if to.endswith(("url_helpers", "main_app")):
+                return not is_direct(self.ctx.project, e.name)
+            if to.endswith("request"):
                 return True
             # `helpers.x` / `view_context.x` where the project writes an `x` of its own
-            return to.endswith(("helpers", "view_context")) and not resolver.by_name(e.name)
+            return to.endswith(("helpers", "view_context")) and not resolver.by_name(e.name) \
+                and (e.name == "url_for" or is_route(resolver, e.name))
         cls = self.ctx.cls
         hit = resolver.lookup(cls, e.name, False, len(e.args)) if cls else None
         defs = [(m, cls) for m in hit[1]] if hit else [(m, c) for m, c, _ in resolver.bare(e.name, cls)]
         if not defs:
-            return not (cls and resolver.defines(cls, e.name))
+            if e.name == "url_for":
+                return not (cls and resolver.defines(cls, e.name))
+            return is_route(resolver, e.name)
+        if in_table(self.ctx.project, e.name) or is_direct(self.ctx.project, e.name):
+            return False            # a route and a method of the project: which one runs is not decided here
         return all(only_routes(resolver, m, c, self.route_url_is_safe) for m, c in defs)
 
     def built_of_routes(self, resolver, cls: str | None, name: str) -> bool:
@@ -367,11 +404,12 @@ class _Match(SqlSinks):
             return False
         for a in e.args:
             v = None if a.kind == "hash" else self.ctx.peek(a)
-            if v is None or v.tag in ("record", "relation") or not live(v):
+            if v is None or v.tag in ("record", "relation") or not live(v) \
+                    or e.name not in ("url_for", "polymorphic_url") and self.not_a_hash(a, v):
                 continue
             if e.name != "url_for":
                 key = a.kind == "call" and a.name in ("[]", "dig", "fetch", "require") and _root(a).name == "params"
-                if key or v.tag == "attr" or v.tag == "hash" and literal_keys(v) \
+                if key or v.tag == "attr" and not self.structured_column(a) or v.tag == "hash" and literal_keys(v) \
                         and not set(v.fields) & set(self._URL_PARTS):
                     continue
             return True
@@ -410,7 +448,7 @@ class _Match(SqlSinks):
             if key:
                 self.add("redirect", v, label, True, f"the {key} may come from input")
             return
-        if _is_call(e, "merge") and _only_path(e):
+        if _is_call(e, "merge") and _only_path(e) or self.current_page(e) or e.kind == "other" and self.own_address(e):
             return
         if e.kind == "call" and _root(e).name == "params" and (
                 _is_call(e, "params") or e.name in ("merge", "permit", "permit!", "to_unsafe_h", "to_h", "except",
@@ -572,14 +610,16 @@ class _Match(SqlSinks):
     def html(self) -> None:
         name, call = self.name, self.call
         escaped = "to_json escapes HTML characters by default"
+        as_json = lambda e: _is_call(e, "to_json") and not json_unescaped(self.ctx.project)     # noqa: E731
+        self.script_text()
         if name.startswith("__rb_body") and self.bare and self.arg(0)[1].tag != "record":   # a Sinatra body
             self.add("html", self.arg(0)[1], "the response body", name.endswith("unsure"),
                      "the content type may not be HTML")
         if name == "html_safe" and call.receiver is not None and not call.args and not _fixed_text(self.ctx, call.receiver, self.recv):
-            self.add("html", self.recv, name, _is_call(call.receiver, "to_json"), escaped)
+            self.add("html", self.recv, name, as_json(call.receiver), escaped)
         elif name == "raw" and self.bare and len(call.args) == 1 and not _fixed_text(self.ctx, *self.arg(0)):
             e, v = self.arg(0)
-            self.add("html", v, name, _is_call(e, "to_json"), escaped)
+            self.add("html", v, name, as_json(e), escaped)
         elif name == "safe_concat":
             self.add("html", self.arg(0)[1], name)
         elif name in ("content_tag", "tag") or self.text(call.receiver) == "tag":
@@ -602,18 +642,9 @@ class _Match(SqlSinks):
     # a target that starts like this cannot be a script URL; at worst it leads to another host
     _NO_SCRIPT = re.compile(r"^(/|https?:)", re.I)
 
-    def page_url(self) -> None:
-        name = self.name
-        if not self.bare:
-            return
-        if name in ("link_to", "button_to"):
-            i = 0 if self.call.block is not None else 1
-        elif name in ("image_tag", "iframe", "iframe_tag"):
-            i = 0
-        else:
-            return
-        e, v = self.arg(i)
-        if e is None or e.kind in ("hash", "sym", "array") or v.tag in ("record", "relation", "hash", "array"):
+    def address(self, e: Expr, v: Value, name: str, doubt: str = "") -> None:
+        """`v` as the whole of a link target, or its beginning."""
+        if self.a_record(e, v) or self.current_page(e) or e.kind == "other" and self.own_address(e):
             return
         first = next(iter(_pieces(e)), e)
         if first.kind == "call" and (first.name.endswith(("_path", "_url")) or first.name == "url_for") \
@@ -633,6 +664,8 @@ class _Match(SqlSinks):
             review, why = True, "starts like an address: it may lead to another host"
         elif name == "image_tag":
             review, why = True, "browsers do not run a script URL in an image"
+        if doubt and not review:
+            review, why = True, doubt
         self.add("url", v, name, review, why)
 
     def log(self) -> None:
@@ -656,6 +689,6 @@ def match_sinks(call: Expr, recv: Value, args: list[Value], kwargs: dict[str, Va
         return []
     m = _Match(call, recv, args, kwargs, ctx, keys, block)
     for rule in (m.sql, m.cmd, m.code, m.template, m.ldap, m.path, m.redirect, m.ssrf, m.deser, m.html, m.page_url,
-                 m.log):
+                 m.writers, m.view, m.log):
         rule()
     return m.out

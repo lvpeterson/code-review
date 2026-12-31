@@ -168,6 +168,8 @@ class SqlSinks:
             return
         raw_client(self)
         r = call.receiver
+        if name == "select" and self.form_select():
+            return
         # request objects, hashes, clients and literals have these method names too
         if self.recv.tag in ("params", "hash", "array", "http_client", "http_response", "upload", "pathname") \
                 or (r is not None and r.kind in ("array", "hash", "str")):

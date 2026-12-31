@@ -123,7 +123,7 @@ HARMLESS = [
 
 @pytest.mark.parametrize("line", HARMLESS)
 def test_harmless_look_alikes_are_not_reported(tmp_path, line):
-    assert rails(tmp_path, line) == [], line
+    assert rails(tmp_path, line, route=SHOW + "\n  resources :posts") == [], line
 
 
 def test_a_numeric_route_constraint(tmp_path):

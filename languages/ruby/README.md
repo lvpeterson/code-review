@@ -9,8 +9,8 @@ plus an API Security Top 10 2023 tag where it applies. It covers routes,
 effective authentication and authorization evidence, the CSRF rules, rules
 over settings and secrets, code rules, rate limit and exposure hints over the
 route list, dependency rules, a list of non-HTTP entry points, and the flow of
-request input into dangerous calls (see "Taint findings"). ERB views arrive in
-a later plan.
+request input into dangerous calls (see "Taint findings"), also into ERB views
+(see "Views").
 
 The overriding rule is **never a false safe**: anything the engine cannot
 evaluate becomes `unknown` / `REVIEW` plus an analysis gap, never `protected`
@@ -684,7 +684,7 @@ Sinatra `configure :development` / `:test` blocks are not read; another environm
 | RB-ERR-002 | -- | broad or unrecognised rescue, `rescue_from`, Sinatra `error` sends the exception or its text |
 | RB-ERR-003 | -- | a callback, `authorize*`, predicate or validation method goes on after it raises |
 | RB-ERR-004 | -- | `rescue_from StandardError` / `Exception` answering with a success status |
-| RB-INT-001 | -- | a third-party script or stylesheet without `integrity` in a `.rb` file. **ERB, Haml and Slim templates are not read yet** |
+| RB-INT-001 | -- | a third-party script or stylesheet without `integrity` in a `.rb` file. **ERB, Haml and Slim templates are not checked by this rule** |
 | RB-INT-002 | `VERIFY_NONE` / `verify: false` on a Net::HTTP, Faraday, HTTParty, RestClient, Excon, Redis or OpenSSL client connection | unknown receiver, other libraries, mail settings. A server's verify mode is not reported |
 | RB-INT-003 | -- | webhook route where nothing compares or verifies the request (followed into methods); a check that cannot be read is named |
 | RB-LOG-002 | -- | `params`, `request.headers`, `request.env` or a secret-sounding value written to the log |
@@ -697,7 +697,8 @@ Sinatra `configure :development` / `:test` blocks are not read; another environm
 ## Taint findings
 
 Each route is run in the framework's order (callbacks or filters, then the action), and request input is followed across
-assignments, project methods and objects. Code no route reaches is read on its own. View templates are not read yet.
+assignments, project methods and objects. The templates an action renders are then read
+with the same values (see "Views"). Code no route reaches is read on its own.
 
 | Id | Severity | Trigger |
 |---|---|---|
@@ -706,9 +707,10 @@ assignments, project methods and objects. Code no route reaches is read on its o
 | RB-INJ-003 | high | request data evaluated as code, or naming the method or class to use |
 | RB-INJ-004 | high | request data rendered as a template (`render inline:`, `ERB.new`, a Sinatra template string) |
 | RB-INJ-005 | high | request data in an LDAP filter; REVIEW in `Net::LDAP::Filter.eq` / `ne` / `ge` / `le`, which do not escape it |
-| RB-XSS-001 | high | `html_safe` / `raw` on request data outside views, or request data in a Sinatra response body |
-| RB-XSS-002 | medium | request data as the target of `link_to` and its relatives |
-| RB-XSS-004 | medium | request data in script output (a JSONP callback name) |
+| RB-XSS-001 | high | request data in `html_safe` / `raw` / `<%==`, in a Sinatra response body, or written into markup outside quotes |
+| RB-XSS-002 | medium | request data as the target of `link_to` and its relatives, or at the start of a link attribute in a view |
+| RB-XSS-003 | medium, REVIEW | `html_safe` / `raw` / `<%==` (or Sinatra's unescaped `<%=`) on a value that is no literal, where no request data was followed to it |
+| RB-XSS-004 | medium | request data in script output (a JSONP callback name, a `<script>` or `on*` attribute of a view) |
 | RB-PATH-001 | high | request data in a file path |
 | RB-REDIR-001 | medium | request data chooses a redirect target |
 | RB-SSRF-001 | high | request data chooses the address of an outbound request |
@@ -746,6 +748,72 @@ is not read. A raise that is rescued leaves the value unchecked. Data sent to jo
 outside the project is only counted in a note. A method called on a relation or association whose model cannot be told
 is followed into the one to four models that define it (REVIEW), and named in a gap when there are more.
 
+### Views
+
+ERB templates are turned into Ruby with the same line numbers and read after the action, with its instance variables,
+`locals:`, `params`, `request` and `cookies`. Followed: the implicit view when the action may not have answered,
+`render` with a name, `action:`, `template:`, `partial:` (`locals:`, `collection:`, `object:`, `as:`), a record or a
+collection, `layout`, `yield`, `content_for`, nested and layout partials, `helper_method` methods and `app/helpers`,
+ViewComponent sidecar templates, mails the code sends, and Sinatra's `erb` (also after `__END__`). Grape has no views.
+A partial, a `yield` or a `content_for` block takes the context of the place it lands in: rendered inside a script or a
+tag, it is read as part of it.
+
+Sinatra's ERB escapes nothing by itself, so in a template a Sinatra app renders `<%= x %>` counts as `<%== x %>`. It is
+read as escaped only when `escape_html: true` is proven (a literal `set :erb` of the app or a class it inherits,
+unconditional and not changed, or in the render call) and erubi is in the bundle. A setting that cannot be read, or no
+erubi, makes those findings REVIEW with the reason. So does a response that may not be HTML (a `content_type`
+anywhere in the route, its filters or helpers, or in the render call), for every output of the template. An output that is a whole call to `h`, `html_escape`,
+`escape_html`, `escapeHTML`, `url_encode`, `CGI.escape` or another template is read as escaped; an app's own `h` is
+followed. Haml and Slim defaults are not modelled. In the table, "escaped" means Rails, or Sinatra with escaping on.
+
+Where an output lands decides what is dangerous there:
+
+| Place | `<%= x %>` (escaped) | `<%== x %>`, `raw x`, `x.html_safe` |
+|---|---|---|
+| text, a quoted attribute | never reported | RB-XSS-001 |
+| the start of `href`, `src`, `action`, `formaction`, `data` | RB-XSS-002, REVIEW | RB-XSS-001 |
+| an unquoted attribute, a tag or attribute name, `srcdoc` | RB-XSS-001, REVIEW | RB-XSS-001 |
+| `<script>`, `on*`, `javascript:`, `javascript_tag`, `.js.erb`, an `on*:` option of a helper | RB-XSS-004, REVIEW (`j` inside a quoted string is quiet) | RB-XSS-004 |
+| a `data:` page in `iframe` or `a`, a meta refresh address | RB-XSS-001 / 002, REVIEW | RB-XSS-001 |
+| `.json.erb`, `.text.erb`, `.csv.erb` | no HTML or script finding | no HTML or script finding |
+
+An escaper counts only in the context it is made for: `j` / `escape_javascript` protect inside a quoted script
+string, not in bare script code and not in HTML (`raw j(x)` is RB-XSS-001); `h` in a script is REVIEW.
+
+A link is quiet when the address cannot begin with the value: after a fixed path, host, `#` or `?`, for a route helper
+whose arguments cannot be a Hash (text, a number, `to_s`, a plain column or a method proven to return text), for a
+record or a `belongs_to` / `has_one`, for a `{controller: .., action: ..}.merge(..)` that no host can be merged into,
+and as the address of an image, video or audio (no script runs there); `"/#{x}"` is REVIEW. A name is judged by the
+class of its receiver when that is known, else by every meaning it has in the project. `f.select :x, choices` of a form
+is no SQL, and `render` of the `has_many` of a known class is no file path. Text given to `javascript_tag`,
+`content_tag(:script, ..)` or `tag.script` is script output. A view finding is **certain** only for request data in `raw` / `html_safe` /
+`<%==` or Sinatra's unescaped `<%=` (in a script also `to_json` when the app switches `escape_html_entities_in_json` off), in a template a route
+provably renders. It is REVIEW when the template could be more than one file, when a `respond_to` lists no HTML format,
+when the layout or the render call is conditional in a way that is not proven, for mail, and for a template no route
+renders.
+
+In templates and in Ruby code a bare `x_url` / `x_path` counts as a **route helper** only when the route table
+certainly defines that name (`resources` / `resource`, `member` / `collection`, `as:`, namespaces, nesting, `root`, a
+verb with a plain path) and the project's code gives the name no meaning of its own (`def`, `delegate`,
+`define_method`, `attr_reader` ...). Asset helpers, gem helpers, names made by `direct`, routes under a condition, an
+unknown block or an engine, and nouns whose plural Rails may not form plainly do not count; with a `resolve` in the
+routes, `url_for(record)` does not either. A method gives back a record only through a finder chain that starts at a
+known model, with nothing in between but plain query calls and its associations.
+
+**RB-XSS-003** is read from the text of the code and of the templates. Quiet: literals, `t("key")` with literal
+arguments, Rails' HTML builders (`content_tag`, `tag`, `link_to`, `safe_join`, `sanitize`, `simple_format`,
+`button_tag`, `image_tag`, `render`, `capture`, `content_for`, `yield`), a constant of literals mapped into markup, escaping helpers, numbers and route helpers,
+`to_json` / `json_escape` outside attributes while escaping is on, arithmetic with a written number, `strftime` with a
+written format, a lookup in a constant that holds only literals, and a file read from a literal path. More than 50 in
+one project are all listed, with one note that says how many.
+
+**Haml and Slim** are not modelled: each file is a gap, and each `!=`, `==`, `.html_safe` or `raw` on something that is
+not literal is RB-XSS-003. A missing template, a target chosen at run time, a layout chosen by a method, a cycle and a
+template that cannot be read or parsed are gaps. A note names what else the project renders that is not followed:
+ViewComponent `erb_template`, Phlex views, `ApplicationController.render`, `helpers.render`, a `.render` of another
+object in a template, `content_for` with a value written in Ruby code, and `flash` values written where escaping is not
+enough.
+
 **Stored data.** A record or relation looked up by a request value (`find`, `find_by`, `where(..).first`, an association
 of it) is not the request: it carries a weaker mark, and so does every attribute read from a record. It is reported
 (REVIEW, "stored data from a record") at SQL, a command, code, a template, a file path, an outbound address, a redirect
@@ -767,8 +835,7 @@ referer, a parameter or the request URL there; keeping only `request.path` or `r
 
 Not reported: integers (`to_i`, `Integer()`, `%d` in a format, numeric route constraints, typed Grape params), values
 checked against a fixed list (also a readable Grape `values:` or anchored `regexp:`), `url_from`, `only_path: true`,
-redirects and links to the project's route helpers (and to a project method proven to return only what route helpers
-give), to a record or association (also the record of `if x.save` / `if x.update(..)`), or, for a link, starting with a
+redirects and links to the route helpers below (and to a project method proven to return only what they give), to a record or association (also the record of `if x.save` / `if x.update(..)`), or, for a link, starting with a
 fixed path (`/a...`) or a fixed host followed by `/`,
 `render` of an object made on the spot (`Component.new`), names for `send` / `constantize` from literals, Arel nodes and
 symbols in SQL calls, a relation or record of a known model in a SQL call, `raw t(".key")` with a written key (also
@@ -797,7 +864,8 @@ the first Ruby result. The engine records gaps for, among others:
 - a Grape API mounted in Rails when the grape analyzer does not run;
 - Gemfile statements that cannot be followed, a lockfile or rake file that
   cannot be read, and an unreadable advisory table;
-- taint: a route or method whose analysis failed or ran out of time, callbacks and templates that are not followed,
+- taint: a route or method whose analysis failed or ran out of time, callbacks that are not followed; a template that
+  is missing, unreadable, broken, Haml or Slim, or a render target chosen at run time;
   request data written to `session`, `Current` or `context` in a way that is not followed, and an inline login check
   looked for only in the first 120 statements of a very long method.
 
@@ -810,7 +878,15 @@ the first Ruby result. The engine records gaps for, among others:
   in the class body only, not in a class macro, a hook or another file. The `block:` of `allow_browser` is not read, nor is a
   controller reached through a second constant (`K = ApplicationController; K.protect_from_forgery ...`).
 - Only `devise_for` keys the engine knows are evaluated; an unknown or non-literal key (for example `path_names:`) becomes an analysis gap and the default paths are assumed.
-- Haml and Slim templates are not modelled (ERB only, later plans).
+- Haml and Slim templates are not modelled: only their unescaped outputs are listed.
+- Views: an app helper that calls a controller `helper_method` which reads request data is a gap, not followed. One
+  that calls `controller.x` or `controller.send(:x)` itself is silent.
+- Views, silent: the block form `javascript_tag { .. }`, `helpers.javascript_tag` / `view_context.javascript_tag`,
+  `send(:helper)` in a template, `x = render 'a'` printed later inside a script, the `yield` of a layout partial inside
+  a script, `flash` through a variable or `link_to`, `on*` options given through simple_form or `**opts`, `src:` of
+  script tags, and a subclass that overrides an association with text.
+- Views: locals of a `render` written inside a method or helper are not followed; `flash` is not traced; in a script,
+  whether a place is inside a string is read from the text around it, without the branches of the template.
 - `mount` ignores inline `constraints:` / `defaults:` options; an engine's
   routes are looked up from its `lib/` directory only.
 - A Rack middleware is matched by its constant name only, across mounts.
@@ -905,7 +981,7 @@ the first Ruby result. The engine records gaps for, among others:
   set in production (TLS, allowed hosts, headers, secret values).
 - Dependencies: the bundled list is short; run `--sca`. Whether an affected
   gem's vulnerable feature is used is not traced.
-- Taint: every REVIEW flow, and views (not read yet).
+- Taint: every REVIEW flow, and Haml and Slim templates.
 - Authorization quality: whether a policy or ability actually restricts the
   right users, and whether a lookup is scoped to the current user (the
   IDOR-001 candidate list is a starting point, not a verdict).

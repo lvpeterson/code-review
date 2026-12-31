@@ -1,8 +1,8 @@
 """Data of the taint engine: sources, pass-through methods, cleansers, mutators and client libraries."""
 from __future__ import annotations
 
-SINK_KINDS = ("sql", "cmd", "code", "template", "ldap", "html", "url", "script", "path", "redirect", "ssrf", "deser",
-              "log")
+SINK_KINDS = ("sql", "cmd", "code", "template", "ldap", "html", "unquoted", "url", "script", "path", "redirect", "ssrf",
+              "deser", "log")
 
 # -- sources -----------------------------------------------------------------
 REQUEST_ATTRS = frozenset(
@@ -50,7 +50,7 @@ _CMD = frozenset({"cmd"})
 _HTML = frozenset({"html"})
 _URLISH = frozenset({"redirect", "ssrf", "url", "path", "html"})
 _LOG = frozenset({"log"})
-_JS = frozenset({"script", "html"})
+_JS = frozenset({"script", "jsstring"})           # not HTML: `<` passes
 
 # these quote what they bind and give a string back unchanged (`Results.sanitized`)
 SQL_SANITIZERS = frozenset("sanitize_sql sanitize_sql_array sanitize_sql_for_conditions sanitize_sql_for_order "
@@ -72,7 +72,7 @@ CLEANSERS: dict[str, frozenset[str]] = {
     "CGI.escape": _URLISH, "ERB::Util.url_encode": _URLISH, "URI.encode_www_form_component": _URLISH,
     "j": _JS, "escape_javascript": _JS,
     "inspect": _LOG, "to_json": _LOG, "dump": _LOG,
-    "parameterize": frozenset({"sql", "cmd", "path", "html", "redirect", "ssrf", "log", "ldap", "url", "script"}),
+    "parameterize": frozenset({"sql", "cmd", "path", "html", "unquoted", "redirect", "ssrf", "log", "ldap", "url", "script"}),
 }
 
 # change their receiver: the arguments flow into the receiver's variable

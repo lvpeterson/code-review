@@ -10,6 +10,7 @@ import re
 from core.models import Finding, Route
 from languages.ruby.engine.findings import rb_finding
 from languages.ruby.engine.stores import THROUGH
+from languages.ruby.engine.view_xss import unproven_output
 
 RULE_FOR_KIND: dict[str, tuple[str, str, str]] = {
     "sql": ("RB-INJ-001", "high", "Request data in SQL text"),
@@ -18,6 +19,7 @@ RULE_FOR_KIND: dict[str, tuple[str, str, str]] = {
     "template": ("RB-INJ-004", "high", "Request data is rendered as a template"),
     "ldap": ("RB-INJ-005", "high", "Request data in an LDAP filter"),
     "html": ("RB-XSS-001", "high", "Request data is output as unescaped HTML"),
+    "unquoted": ("RB-XSS-001", "high", "Request data is written into markup outside quotes"),
     "url": ("RB-XSS-002", "medium", "Request data becomes a link target"),
     "script": ("RB-XSS-004", "medium", "Request data in script output"),
     "path": ("RB-PATH-001", "high", "Request data in a file path"),
@@ -152,4 +154,6 @@ def taint_findings(project, results: list, unreached: list, running: list) -> li
             add(hit, r)
     for hit in unreached:
         add(hit, None)
-    return [sinks[k].finding(running) for k in sorted(sinks, key=lambda k: (k[1], k[2], k[0]))]
+    out = [sinks[k].finding(running) for k in sorted(sinks, key=lambda k: (k[1], k[2], k[0]))]
+    taken = {(file, line) for rule, file, line in sinks if rule.startswith("RB-XSS")}
+    return out + unproven_output(project, taken)

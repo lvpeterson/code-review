@@ -369,11 +369,11 @@ def test_class_bodies_and_top_level_code(tmp_path):
     assert of(unreached) == [("cmd", True, "boot.rb", 2)]
 
 
-def test_views_and_rake_files_get_one_note_each(tmp_path):
+def test_rake_files_get_one_note_and_templates_are_read(tmp_path):
     project, _, _ = rails(tmp_path, controller(""), {
         "app/views/posts/show.html.erb": "<%= 1 %>\n", "app/views/posts/index.html.erb": "x\n",
         "lib/tasks/a.rake": "task :a do\nend\n"})
-    assert len([g for g in gaps(project) if "view template" in g and "2 " in g]) == 1
+    assert not any("view template" in g for g in gaps(project))
     assert len([g for g in gaps(project) if "rake" in g and "1 " in g]) == 1
 
 

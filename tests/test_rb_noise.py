@@ -1,7 +1,7 @@
 """What real apps showed to be noise, each beside its dangerous neighbour, which must stay."""
 import pytest
 
-from test_rb_rules_taint import rails
+from test_rb_rules_taint import SHOW, rails
 
 CMD, SQL, XSS, REDIR, LINK, CODE, PATH = ("RB-INJ-002", "RB-INJ-001", "RB-XSS-001", "RB-REDIR-001", "RB-XSS-002",
                                           "RB-INJ-003", "RB-PATH-001")
@@ -34,6 +34,7 @@ def confidences(found):
 
 
 def quiet(tmp_path, body, **kw):
+    kw.setdefault("route", SHOW + "\n  resources :docs, :posts")     # the names a quiet link uses
     found = rails(tmp_path, body, files={**FILES, **kw.pop("files", {})}, **kw)
     assert [(f.check_id, f.description) for f in found] == [], body
 
