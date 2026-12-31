@@ -568,12 +568,29 @@ def _covers(names: set, deep: bool) -> bool:
     return "__proto__" in names and (not deep or bool({"constructor", "prototype"} & names))
 
 
+def _one_way(fn, key: str, line: int) -> set:
+    """The ids of the `if`s that run only under a condition that is not about the key and that the write on
+    `line` is not under."""
+    out: set = set()
+    for s in _walk(fn.body):
+        if s.get("k") != "if" or any(render(x) == key for x in _walk(s.get("cond"))):
+            continue
+        for branch, other in (("then", "else"), ("else", "then")):
+            body = s.get(branch) or []
+            if any(x.get("line") == line for x in _walk(body)) \
+                    or any(x.get("k") in ("return", "throw") for x in s.get(other) or []):
+                continue
+            out |= {id(n) for n in _walk(body) if n.get("k") == "if"}
+    return out
+
+
 def _key_check(model, rel: str, functions: list, key: str, line: int, deep: bool) -> str:
     """"refused": the names that reach a prototype cannot get to the write on `line`; "checked":
     something looks at the key, or at those names; "none"."""
     seen = False
     lines = read_lines(model, rel)
     for fn in functions:
+        aside = _one_way(fn, key, line)
         for s in _walk(fn.body):
             kind = s.get("k")
             if kind == "str" and s.get("v") == "__proto__" or kind == "regex" and "__proto__" in str(s.get("v")):
@@ -592,7 +609,7 @@ def _key_check(model, rel: str, functions: list, key: str, line: int, deep: bool
                 text = " ".join(lines[start - 1:start + 2]) if start else ""
                 stops = any(x.get("k") in ("return", "throw") for x in s.get("then") or []) \
                     or not s.get("then") and re.search(r"\b(continue|break)\b", text)
-                if stops and start <= line and _covers(refused, deep):
+                if stops and start <= line and _covers(refused, deep) and id(s) not in aside:
                     return "refused"
                 allowed = set().union(*(_refused(model, rel, x, key, False) for x in _leaves(cond, "&&")))
                 if _covers(allowed, deep) and any(x.get("line") == line for x in _walk(s.get("then") or [])):
@@ -1393,6 +1410,7 @@ def _options(model, rel: str, call: dict, start: int) -> tuple:
             for p in a.get("props") or []:
                 if p.get("spread") or p.get("key") is None:
                     unread = True
+                    props.pop("schema", None)  # what is spread after it may replace it
                 else:
                     props[p["key"]] = p.get("value")
         elif a.get("k") not in ("func", "null", "str"):

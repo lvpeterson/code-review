@@ -520,3 +520,28 @@ def test_releases_with_two_fixed_lines(tmp_path, js_mode, package, release, expe
     files = {"package.json": json.dumps({"dependencies": {package: release}})}
     found = _handler(tmp_path, call, f"const change = require('{package}');\n", files)
     _expect(found, "JS-PROTO-001", expected, js_mode)
+
+
+_AFTER = "const k = req.body.a;\n"
+_REFUSE = "if (k === '__proto__' || k === 'constructor') return res.end();\n"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("store[req.body.a][req.body.b]++;", "certain"),
+    ("store[req.body.a][req.body.b]--;", "certain"),
+    ("const u = store[req.body.a];\nu.count++;", "review"),
+    (_AFTER + "if (req.body.strict) {\n  " + _REFUSE + "}\nstore[k][req.body.b] = 1;", "review"),
+    (_AFTER + "if (req.body.strict) {\n  " + _REFUSE + "  store[k][req.body.b] = 1;\n}", None),
+    (_AFTER + "if (typeof k === 'string') {\n  " + _REFUSE + "}\nstore[k][req.body.b] = 1;", None),
+])
+def test_increments_and_a_refusal_on_one_way_only(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body), "JS-PROTO-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,files,expected", [
+    ("yaml.load(req.body.y, { schema: yaml.JSON_SCHEMA, ...req.body.opts });", _LODASH_OLD, "review"),
+    ("yaml.load(req.body.y, { schema: yaml.JSON_SCHEMA, ...req.body.opts });", _NEW, "review"),
+    ("yaml.load(req.body.y, { ...req.body.opts, schema: yaml.JSON_SCHEMA });", _LODASH_OLD, None),
+])
+def test_yaml_options_the_request_can_replace(tmp_path, js_mode, body, files, expected):
+    _expect(_handler(tmp_path, body, files=files), "JS-DESER-001", expected, js_mode)
