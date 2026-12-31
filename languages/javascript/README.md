@@ -598,12 +598,25 @@ Access to single records (`checks/jsengine/rules_records.py`, tables in
   comments or test files.
 - **JS-AUTHZ-006** exposure: a whole record with a secret field (password, hash, token, secret, salt, ...)
   is sent. The schema is read from Mongoose, Sequelize, TypeORM, Prisma (`*.prisma`) and Drizzle
-  definitions. Quiet: `select`/`omit`/`exclude`, `select: false`, a `toJSON` transform, `@Exclude` with
-  `ClassSerializerInterceptor`, or a serializer. A `User` or `Account` whose schema was not found is `REVIEW`.
+  definitions. Followed: a record made or saved here (`select: false` keeps nothing back from it), query
+  callbacks, `map` and `then` (judged by what they return), an index, a pair, `rows`, `returning()`, and
+  related records however deep. Quiet: `select`/`omit`/`exclude`, `select: false`, a `toJSON` transform or
+  method that takes the field out, `@Exclude` with `ClassSerializerInterceptor`, a later key or an
+  assignment that writes over it, `delete` or a rest copy of a plain object. On a Mongoose or Sequelize
+  document that is not lean, `delete` and a rest copy take nothing out. `REVIEW`: an unread transform, a
+  plugin, a helper that picks keys as it runs, a record handed to project code that is not read, and a
+  `User` or `Account` whose schema was not found. One finding for each place; other models sent by the
+  same route are named in it.
 
-Not covered: ids that were not traced to a request, ownership rules set up in the
-database that the code does not mention, `req.user` sent as it is, records
-sent by Next.js pages, raw SQL other than a fixed `WHERE`, and keys that are not named like an id.
+Not covered, and silent:
+
+- Next.js server actions, for 004 and 005. `getServerSideProps` is read; values that a page component
+  is otherwise given are not.
+- Tagged templates (`prisma.$executeRaw`, `sql`), and raw SQL other than a fixed `WHERE`.
+- Ids that were not traced to a request, and keys that are not named like an id (`slug`, `token`).
+- A record sent through a package's serializer, `req.user` sent as it is, and a record read from a
+  property of another object.
+- Ownership rules that live only in the database, with nothing in the code that names them.
 
 ## What still needs a human
 

@@ -338,7 +338,7 @@ def test_exposure(tmp_path, js_mode, body, expected):
 
 @pytest.mark.parametrize("schema,expected", [
     ("const s = new mongoose.Schema({ password: { type: String, select: false } });\n", None),
-    ("const s = new mongoose.Schema({ password: String });\ns.set('toJSON', { transform: f });\n", None),
+    ("const s = new mongoose.Schema({ password: String });\ns.set('toJSON', { transform: f });\n", "review"),
     ("const s = new mongoose.Schema({ password: String });\ns.methods.toJSON = function () { return {}; };\n", None),
     ("const s = new mongoose.Schema({ resetToken: String });\n", "certain"),
     ("const s = new mongoose.Schema({ tokenCount: Number, fileHashAt: Date });\n", None),
@@ -771,3 +771,121 @@ def test_a_validator_that_lets_unknown_fields_through(tmp_path, js_mode):
             "  await User.create(c.req.valid('json'));\n  return c.text('ok');\n});\n")
     found = [f for f in _scan(tmp_path, {"server.ts": code}, routes_hono.discover) if f.check_id == "JS-AUTHZ-005"]
     assert len(found) == 1, found
+
+
+# -- what is sent after it was picked, removed, saved or taken out --------------
+
+_HASH = "const { hash } = require('bcrypt');\n"
+_ID = "const u = await User.findById(req.user.id);\n"
+_LEAN = "const u = await User.findById(req.user.id).lean();\n"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("res.json((await User.find()).map((u) => ({ id: u.id, name: u.name })));", None),
+    ("const list = (await User.find()).map((u) => ({ id: u.id, name: u.name }));\nres.json(list);", None),
+    ("res.json(await User.findById(req.user.id).then((u) => ({ name: u.name })));", None),
+    ("res.json((await User.find().lean()).map(({ password, ...u }) => u));", None),
+    ("res.json((await User.find()).map((u) => u));", "certain"),
+    ("res.json({ ...(await User.findById(req.user.id).lean()), password: undefined });", None),
+    (_LEAN + "res.json({ ...u, password: null });", None),
+    (_LEAN + "u.password = '***';\nres.json(u);", None),
+    ("const users = await User.find().lean();\nusers.forEach((u) => delete u.password);\nres.json(users);", None),
+    (_LEAN + "res.json(exclude(u, ['password']));", "review"),
+    (_LEAN + "scrub(u);\nres.json(u);", "review"),
+    ("const u = new User({ name: req.body.name, password: hash(req.body.password) });\nawait u.save();\n"
+     "res.status(201).json(u);", "certain"),
+    (_ID + "u.name = 'x';\nconst saved = await u.save();\nres.json(saved);", "certain"),
+    ("User.find().then((users) => res.json(users));", "certain"),
+    ("User.find({}, (err, users) => { res.json(users); });", "certain"),
+    (_ID + "delete u.password;\nres.json(u);", "certain"),
+    (_ID + "const { password, ...safe } = u;\nres.json(safe);", "certain"),
+    (_ID + "res.json({ ...u._doc, token: 'x' });", "certain"),
+    (_ID + "res.json({ ...u.toObject(), password: undefined });", None),
+    ("const users = await User.find();\nres.json(users[0]);", "certain"),
+    ("const [n, users] = await Promise.all([User.countDocuments(), User.find()]);\nres.json({ n, users });",
+     "certain"),
+    ("const [n] = await Promise.all([User.countDocuments(), User.find()]);\nres.json({ n });", None),
+])
+def test_exposure_after_it_was_handled(tmp_path, js_mode, body, expected):
+    head = (_HASH + "const { scrub } = require('./scrub');\n"
+            "function exclude(o, keys) { for (const k of keys) delete o[k]; return o; }\n")
+    _expect(_express(tmp_path, head + _route(body, "get", path="/me")), "JS-AUTHZ-006", expected, js_mode)
+
+
+@pytest.mark.parametrize("setup,expected", [
+    ("const s = new mongoose.Schema({ password: String }, { toJSON: { virtuals: true } });\n", "certain"),
+    ("const s = new mongoose.Schema({ password: String }, "
+     "{ toJSON: { transform(d, r) { delete r.__v; return r; } } });\n", "certain"),
+    ("const s = new mongoose.Schema({ password: String }, "
+     "{ toJSON: { transform(d, r) { delete r.password; return r; } } });\n", None),
+    ("const s = new mongoose.Schema({ password: String });\ns.plugin(require('mongoose-unique-validator'));\n",
+     "review"),
+    ("const s = new mongoose.Schema({ password: String });\ns.set('toJSON', { virtuals: true });\n", "certain"),
+])
+def test_only_a_transform_that_removes_the_field_hides_it(tmp_path, js_mode, setup, expected):
+    code = setup + "const M = mongoose.model('Thing', s);\n" + _route("res.json(await M.find());", "get")
+    _expect(_express(tmp_path, code), "JS-AUTHZ-006", expected, js_mode)
+
+
+def test_select_false_keeps_nothing_back_from_a_record_just_made(tmp_path, js_mode):
+    code = ("const Acc = mongoose.model('Acc', new mongoose.Schema({ name: String, "
+            "password: { type: String, select: false } }));\n"
+            + _route("res.json(await Acc.create({ name: req.body.name, password: req.body.password }));", "post"))
+    _expect(_express(tmp_path, code), "JS-AUTHZ-006", "certain", js_mode)
+
+
+def test_a_second_model_of_the_name_hides_nothing_for_the_first(tmp_path, js_mode):
+    code = ("const legacy = mongoose.createConnection('x').model('User', "
+            "new mongoose.Schema({ password: { type: String, select: false } }));\n"
+            + _route("res.json(await User.findById(req.user.id));", "get", path="/me"))
+    _expect(_express(tmp_path, code), "JS-AUTHZ-006", "certain", js_mode)
+
+
+_SEQ = ("const { Sequelize } = require('sequelize');\nconst db = new Sequelize('x');\n"
+        "const Person = db.define('Person', { name: 1, passwordHash: 1 });\n"
+        "const Post = db.define('Post', { title: 1 });\nPost.belongsTo(Person);\n")
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("res.json(await Post.findAll({ include: [Person] }));", "certain"),
+    ("res.json(await Post.findAll({ include: [{ model: Person }] }));", "certain"),
+    ("res.json(await Post.findAll({ include: [{ model: Person, attributes: ['name'] }] }));", None),
+    ("const { rows, count } = await Person.findAndCountAll();\nres.json({ rows, count });", "certain"),
+])
+def test_exposure_of_related_and_counted_records(tmp_path, js_mode, body, expected):
+    _expect(_express(tmp_path, _SEQ + _route(body, "get")), "JS-AUTHZ-006", expected, js_mode)
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("prisma.post.findMany({ include: { comments: { include: { author: true } } } })", "certain"),
+    ("prisma.post.findMany({ select: { id: true, author: true } })", "certain"),
+    ("prisma.post.findMany({ select: { id: true, author: { select: { name: true } } } })", None),
+])
+def test_exposure_prisma_relations(tmp_path, js_mode, query, expected):
+    head = "const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n"
+    schema = ("model User {\n  id Int @id\n  password String\n  posts Post[]\n}\n"
+              "model Post {\n  id Int @id\n  author User\n  comments Comment[]\n}\n"
+              "model Comment {\n  id Int @id\n  author User\n}\n")
+    findings = _express(tmp_path, head + _route(f"res.json(await {query});", "get"), {"prisma/schema.prisma": schema})
+    _expect(findings, "JS-AUTHZ-006", expected, js_mode)
+
+
+def test_a_record_returned_by_an_insert(tmp_path, js_mode):
+    head = ("const { drizzle } = require('drizzle-orm/node-postgres');\n"
+            "const { pgTable, text } = require('drizzle-orm/pg-core');\nconst db = drizzle('x');\n"
+            "const users = pgTable('users', { id: text(), passwordHash: text() });\n")
+    body = "const [u] = await db.insert(users).values({ id: '1' }).returning();\nres.json(u);"
+    _expect(_express(tmp_path, head + _route(body, "get")), "JS-AUTHZ-006", "certain", js_mode)
+
+
+def test_a_knex_users_table_is_review(tmp_path, js_mode):
+    head = "const knex = require('knex')({ client: 'pg' });\n"
+    body = "res.json(await knex('users').select('*'));"
+    _expect(_express(tmp_path, head + _route(body, "get")), "JS-AUTHZ-006", "review", js_mode)
+
+
+def test_other_records_of_the_route_are_named(tmp_path, js_mode):
+    head = "const Key = mongoose.model('Key', new mongoose.Schema({ apiKey: String }));\n"
+    body = "res.json({ me: await User.findById(req.user.id), keys: await Key.find() });"
+    found = _expect(_express(tmp_path, head + _route(body, "get")), "JS-AUTHZ-006", "certain", js_mode)
+    assert "User" in found.description and "Key" in found.description
