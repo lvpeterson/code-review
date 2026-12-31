@@ -28,6 +28,7 @@ from checks.javaengine.ir import iter_types
 
 _MAX_DEPTH = 4
 _USER = ("user",)
+_DIRTY = ("dirty",)         # a comparison of this value proves nothing
 _NONE: frozenset = frozenset()
 
 _STORE_TYPES = {"EntityManager", "Session", "JdbcTemplate", "NamedParameterJdbcTemplate", "JdbcClient",
@@ -103,6 +104,11 @@ def _ann(annotations, *names: str):
     return sites.annotation(annotations, *names)
 
 
+def _field_label(key, prop: str):
+    """The label of the field `prop` of a request object; in a callee the key is a label itself."""
+    return f"{key}.{prop}" if isinstance(key, str) else ("f", key, prop)
+
+
 def _ids(tags) -> frozenset:
     return frozenset(t[1] for t in tags if t[0] in ("id", "obj"))
 
@@ -126,6 +132,8 @@ class _Out:
     thrown: set = field(default_factory=set)       # those whose failed check also stops the callers
     must: set | None = None                        # `thrown` at every return
     compared: frozenset | None = None              # the comparisons that every returned value carries
+    false_return: bool = False                     # some path returns the literal false
+    other_return: bool = False                     # some path returns what is not the current user
     notes: dict = field(default_factory=dict)      # text -> None, in order
     saves: list = field(default_factory=list)      # (req key, store is a MyBatis mapper, fields set before)
     passed: list = field(default_factory=list)     # (req key, store type, method, FileIR): store calls
@@ -369,6 +377,12 @@ def _leaves(stmts, *kinds: str) -> bool:
     return False
 
 
+def _arm(case: dict, kind: str) -> list:
+    """The statements of a switch case; `case X -> expr;` has the expression alone."""
+    body = case.get("body")
+    return [{"k": kind, "e": body}] if isinstance(body, dict) else body
+
+
 class _Walk:
     """One method, read in source order."""
 
@@ -416,7 +430,11 @@ class _Walk:
     def statement(self, s: dict) -> None:
         k = s.get("k")
         if k == "local":
-            self.env[s["name"]] = self.value(s.get("init"))
+            init = s.get("init") or {}
+            got = self.value(s.get("init"))
+            if not got and init and init.get("t") != "null":
+                got = frozenset({("other",)})      # holds something, if not on every path the current user
+            self.env[s["name"]] = got
         elif k == "expr":
             self.value(s.get("e"))
         elif k == "return":
@@ -433,9 +451,10 @@ class _Walk:
         elif k == "switch":
             self.value(s.get("e"))
             for case in s.get("cases") or []:
-                self.partly(case.get("body"))
+                self.partly(_arm(case, "expr"))
         elif k == "try":
             self.block(s.get("resources"))
+            before = set(self.out.checked), set(self.out.thrown)
             if catches := s.get("catches"):
                 # a catch may swallow the refusal: nothing checked inside holds after it
                 self.partly(s.get("body"), seal=False)
@@ -443,7 +462,12 @@ class _Walk:
                     self.partly(c.get("body"))
             else:
                 self.block(s.get("body"))
-            self.block(s.get("fin"))
+            if fin := s.get("fin"):       # it runs when a check in the body has thrown, too
+                after = self.out.checked, self.out.thrown
+                self.out.checked, self.out.thrown = set(before[0]), set(before[1])
+                self.block(fin)
+                self.out.checked |= after[0]
+                self.out.thrown |= after[1]
         elif k in ("while", "do"):
             self.value(s.get("c"))
             self.partly(s.get("body"))
@@ -461,6 +485,16 @@ class _Walk:
             self.returned(s.get("e"), leaves=False)
 
     def returned(self, e, leaves: bool = True) -> None:
+        if leaves and e and e.get("k") == "cond":       # `c ? a : b` returns from one arm or the other
+            got = checks(self.value(e.get("c")))
+            for arm, negated in (("a", False), ("b", True)):
+                before = set(self.out.checked), set(self.out.thrown)
+                self.out.checked |= {t[1] for t in got if t[2] == negated}
+                self.branch += 1
+                self.returned(e.get(arm))
+                self.branch -= 1
+                self.out.checked, self.out.thrown = before
+            return
         got = self.value(e)
         compared = checks(got)
         self.out.returns |= got - compared
@@ -469,7 +503,12 @@ class _Walk:
             if leaves and not refusal(e):
                 self.inside.append(set(self.out.checked))
             return
-        if not (e and e.get("k") == "lit" and e.get("v") is False):
+        if e and e.get("k") == "lit" and e.get("v") is False:
+            # a false answer that no comparison gave: false shows nothing about the object
+            self.out.false_return = True
+        else:
+            if e and not (e.get("k") == "lit" and e.get("t") == "null") and got != {_USER}:
+                self.out.other_return = True
             self.out.compared = compared if self.out.compared is None else self.out.compared & compared
         if leaves:
             # a comparison, unlike the object, can be given out
@@ -526,10 +565,13 @@ class _Walk:
             if self.branch:      # a flag set on one path only proves nothing
                 got = got - checks(got)
             if target.get("k") == "name":
-                self.env[target["id"]] = got if e.get("op") == "=" else got | self.env.get(target["id"], _NONE)
+                self.env[target["id"]] = self.assigned(e.get("op"), self.env.get(target["id"], _NONE), got)
             else:
                 self.value(target)
                 self.handed(got)
+                base = target.get("obj") or {}
+                if target.get("k") == "field" and base.get("k") == "name":
+                    self.env[base["id"]] = self.env.get(base["id"], _NONE) | {("set", target.get("name"))}
             return got
         if k == "bin":
             if e.get("op") in ("&&", "||"):
@@ -570,10 +612,29 @@ class _Walk:
         if k == "lambda":
             self.lambda_value(e, _NONE)
             return _NONE
-        if k == "switch":
-            self.statement(e)
-            return _NONE
+        if k == "switch":       # the value is what its arms yield
+            returns, self.out.returns = self.out.returns, _NONE
+            compared = self.out.compared
+            self.value(e.get("e"))
+            for case in e.get("cases") or []:
+                self.partly(_arm(case, "yield"))
+            got, self.out.returns, self.out.compared = self.out.returns, returns, compared
+            return got - checks(got)
         return _NONE
+
+    def assigned(self, op: str, old: frozenset, got: frozenset) -> frozenset:
+        """What a variable holds after `v op= got`."""
+        if op == "=" and not self.branch:
+            return got
+        both = old | got
+        out = both - checks(both)
+        if op == "=":       # set on one path only: either value
+            # two different objects in one name: a comparison of it says nothing about either
+            if old and _ids(old) != _ids(got):
+                out |= {_DIRTY}
+        elif op in ("|=", "&="):
+            out |= object_proofs.combine(op[0] * 2, old, got)
+        return out
 
     def arm(self, e) -> frozenset:
         before = set(self.out.checked), set(self.out.thrown)
@@ -586,6 +647,8 @@ class _Walk:
     def member(self, base: frozenset, name: str) -> frozenset:
         """A field or getter of a value."""
         out = set()
+        if ("set", name[0].lower() + name[1:]) in base:     # written here: not what the store holds
+            out.add(_DIRTY)
         for t in base:
             if t[0] == "req":
                 prop = name[0].lower() + name[1:]
@@ -594,15 +657,19 @@ class _Walk:
                     continue
                 out.add(("in", prop))
                 if _idish(prop):
-                    out.add(("id", f"{t[1]}.{prop}" if isinstance(t[1], str) else t[1]))
-            elif t[0] in ("id", "obj", "user", "in", "many"):
+                    out.add(("id", _field_label(t[1], prop)))
+            elif t[0] in ("id", "obj", "user", "in", "many", "dirty"):
                 out.add(t)
         return frozenset(out)
 
     def compare(self, a: frozenset, b: frozenset, negated: bool) -> frozenset:
         out = set()
         for mine, other in ((a, b), (b, a)):
-            if mine == {_USER} and _ids(other):          # the current user and nothing else
+            labels = _ids(other)
+            # a request id next to another one (a key object, a merged value) is no single object
+            if _DIRTY in other or (len(labels) > 1 and any(t[0] == "id" for t in other)):
+                continue
+            if mine == {_USER} and labels:          # the current user and nothing else
                 out |= {("check", label, negated) for label in _ids(other)}
         return frozenset(out)
 
@@ -676,8 +743,12 @@ class _Walk:
             lit = sites.literal(args[0])
             if isinstance(lit, str):
                 return frozenset({("in", lit)} | ({("id", lit)} if _idish(lit, name == "pathVariable") else set()))
+        if name == "getHeader" and len(args) == 1 and _simple(type_q).endswith("Request"):
+            lit = sites.literal(args[0])
+            return frozenset({("in", lit if isinstance(lit, str) else "header")})
         if obj is not None and not args and (name.startswith("get") and len(name) > 3
-                                             or name.startswith("is") and len(name) > 2):
+                                             or name.startswith("is") and len(name) > 2) \
+                and not (name in _USER_CALLS and not recv and self.has_body(e)):
             return self.member(recv, name[3:] if name.startswith("get") else name[2:])
         if name.startswith("set") and len(name) > 3 and len(args) == 1 and obj is not None:
             self.setter(e, obj, recv, name[3].lower() + name[4:], args[0], values[0])
@@ -706,6 +777,11 @@ class _Walk:
         self.unread(e, type_q, recv, values, targets)
         return flowing
 
+    def has_body(self, e: dict) -> bool:
+        """The call is one of the project's own methods, so it can be read."""
+        return any(m.body is not None and id(m) in self.p.bodies
+                   for _, m in self.p.index.resolve_call(self.body.f, self.body.t, self.body.m, e))
+
     def handed(self, tags) -> None:
         """Values given to code that was not read, or stored in a field."""
         for t in tags:
@@ -724,16 +800,14 @@ class _Walk:
         if _simple(type_q) == "SecurityContextHolder" or \
                 (name == "getAttribute" and _simple(type_q).endswith("Session")):
             return True
-        if name in _USER_CALLS and not e.get("args"):
-            if obj is None or _USER in recv:
-                return True
-            owner = _simple(type_q) or (obj.get("id") or "")
-            return owner.endswith(("Utils", "Util", "Holder", "Context", "Helper")) or owner == "SecurityUtils"
-        return False
+        # anything else is followed into its code, or is not known to be the user
+        return name in _USER_CALLS and not e.get("args") and _USER in recv
 
     def setter(self, e, obj, recv, prop: str, arg: dict, value: frozenset) -> None:
         if arg.get("k") == "lit" and arg.get("t") == "null":
             self.out.nulled.add(prop)
+        if obj.get("k") == "name" and not any(t[0] == "req" for t in recv):
+            self.env[obj["id"]] = self.env.get(obj["id"], _NONE) | {("set", prop)}
         for t in recv:
             if t[0] == "req":
                 self.env[(t[1], prop)] = value
@@ -775,6 +849,10 @@ class _Walk:
         if not keys or not (e.get("name") in _CONVERTERS
                             or (receiver is not None and receiver.kind == "interface"
                                 and (self.p.mapstruct(receiver) or _ann(receiver.annotations, "Mapper")))):
+            return
+        if receiver is not None and receiver.kind == "interface" and not self.p.mapstruct(receiver) \
+                and any(i.startswith("org.apache.ibatis") for i in self.p.index.file_of(receiver).imports) \
+                and e.get("name") not in _CONVERTERS:
             return
         found = [self.p.index.resolve_type(a["type"], self.body.f) for a in args
                  if a.get("k") == "class_lit"]
@@ -831,7 +909,7 @@ class _Walk:
                     if self.changing and not _DELETE.match(name):
                         owner = self.fields.get(t[1])
                         if owner is not None and any(_idish(n) for n in self.p.fields(owner)):
-                            labels |= {f"{t[1]}.id" if isinstance(t[1], str) else t[1]}
+                            labels |= {_field_label(t[1], "id")}
         kind = "delete" if _DELETE.match(name) else "write" if _WRITE.match(name) else \
             "read" if _READ.match(name) else ""
         if store == "jdbc":
@@ -908,11 +986,15 @@ class _Walk:
         kinds_of = [_ids(v) for v in values]
 
         def back(label) -> frozenset:
+            if isinstance(label, tuple) and label[0] == "f":    # a field of the callee's request object
+                _, inner, prop = label
+                keys = [t[1] for t in values[inner[1]] if t[0] == "req"] \
+                    if inner[0] == "p" and inner[1] < len(values) else []
+                return frozenset(_field_label(k, prop) for k in keys) if keys else back(inner)
             if isinstance(label, tuple):      # ("p", i): the callee's i-th argument
                 got = kinds_of[label[1]] if label[1] < len(kinds_of) else _NONE
                 if not got and label[1] < len(values):     # an id field of a request object
-                    got = frozenset(f"{t[1]}.id" if isinstance(t[1], str) else t[1]
-                                    for t in values[label[1]] if t[0] == "req")
+                    got = frozenset(_field_label(t[1], "id") for t in values[label[1]] if t[0] == "req")
                 return got
             return frozenset({label})
 
@@ -920,7 +1002,8 @@ class _Walk:
             return {x for label in found for x in back(label)}
 
         musts = [mapped(r.must or ()) for r in results]
-        compared = [{("check", x, t[2]) for t in r.compared or () for x in back(t[1])} for r in results]
+        compared = [{("check", x, t[2]) for t in r.compared or () if not (r.false_return and t[2])
+                     for x in back(t[1])} for r in results]
         here = frozenset(out.checked)
         for r in results:
             given = {t[1] for t in r.returns if t[0] == "obj"}
@@ -938,7 +1021,8 @@ class _Walk:
         def reqs(key) -> list:
             return [x[1] for x in (values[key[1]] if key[1] < len(values) else ()) if x[0] == "req"]
 
-        returned = set()
+        # a helper may compute its answer in ways that are not followed: what went in is still in it
+        returned = {x for v in values for x in v if x[0] == "in"}
         before = {key: frozenset(done) for key, done in self.done.items()}
         every: dict = {}                # req key -> the fields every implementation sets
         for r in results:
@@ -953,6 +1037,10 @@ class _Walk:
                         every[x[1]] = every[x[1]] & got if x[1] in every else got
         for r, (t, m) in zip(results, targets):
             for tag in r.returns:
+                if tag[0] == "in" or (tag == _USER and r.other_return):
+                    if tag[0] == "in":
+                        returned.add(tag)
+                    continue
                 if tag[0] in ("id", "obj"):
                     returned |= {(tag[0], x) for x in back(tag[1])}
                 elif tag[0] in ("user", "many"):
@@ -988,8 +1076,9 @@ class _Walk:
 
     def one(self, t, m, values: list) -> _Out:
         """The summary of one method for arguments of these kinds; labels are ("p", i)."""
-        sig = tuple(frozenset(x if x[0] == "many" else x[0] for x in v
-                              if x[0] in ("id", "obj", "user", "req", "in", "many")) for v in values)
+        sig = tuple(frozenset(x if x[0] in ("many", "in", "set") else x[0] for x in v
+                              if x[0] in ("id", "obj", "user", "req", "in", "many", "set", "dirty"))
+                    for v in values)
         keys = tuple(sorted((i, str(self.fields.get(x[1]) and self.fields[x[1]].qualified))
                             for i, v in enumerate(values) for x in v if x[0] == "req"))
         memo = (id(m), sig, keys, self.changing)
@@ -1003,7 +1092,7 @@ class _Walk:
             for x in value:
                 if x[0] in ("id", "obj", "req"):
                     tags.add((x[0], ("p", i)))
-                elif x[0] in ("user", "in", "many"):
+                elif x[0] in ("user", "in", "many", "set", "dirty"):
                     tags.add(x)
                 if x[0] == "req" and self.fields.get(x[1]) is not None:
                     fields[("p", i)] = self.fields[x[1]]
@@ -1021,12 +1110,27 @@ class _Walk:
 _SECURITY = ("PreAuthorize", "PostAuthorize", "Secured", "RolesAllowed")
 
 
+def _meta_security(p: _Project, t, name: str, depth: int = 0) -> bool:
+    decl = p.index.resolve_type(name, p.index.file_of(t))
+    if decl is None or decl.kind != "annotation" or depth > 3:
+        return False
+    return any(a.name.rsplit(".", 1)[-1] in _SECURITY or _meta_security(p, decl, a.name, depth + 1)
+               for a in decl.annotations)
+
+
 def _effective(p: _Project, t, controller, m) -> list:
     """(annotation name, strings) of the security annotations in force: a method's replaces the
     class's of the same name, and a method's @PermitAll the class's role annotations."""
     out = []
+    levels = [(t, m.annotations), (controller, controller.annotations), (t, t.annotations)]
+    # an annotation of the project that carries a security rule replaces what stands further out; its own
+    # rule is not read, so it grants nothing
+    for i, (x, annotations) in enumerate(levels):
+        if any(_meta_security(p, x, a.name) for a in annotations):
+            del levels[i + 1:]
+            break
     for name in _SECURITY:
-        for x, annotations in ((t, m.annotations), (controller, controller.annotations), (t, t.annotations)):
+        for x, annotations in levels:
             a = _ann(annotations, name)
             if a is None:
                 if annotations is m.annotations and name in ("Secured", "RolesAllowed") \
@@ -1268,7 +1372,8 @@ def _grouped(rule: str, items: list) -> list:
         if len(found) > 1:
             text = f"{len(found)} handlers of one class, with the same cause. " + " | ".join(
                 f"{x.route.file}:{x.route.line} {x.short}" for x in found) + f" | {first.tail}"
-        out.append(java_finding(rule, first.severity, first.title, text, first.route.file, first.route.line,
+        # shown low: most need a person to judge (the severity above only orders and groups them)
+        out.append(java_finding(rule, "low", first.title, text, first.route.file, first.route.line,
                                 route=first.route, confidence="REVIEW"))
         # every handler the finding stands for, so that an older finding on one of them is not repeated
         out[-1].places = [(x.route.file, x.route.line) for x in found]
@@ -1445,7 +1550,7 @@ def _mass(p: _Project, handlers: list, facts: _Facts) -> list:
     out = _grouped("JAVA-AUTHZ-009", items)
     for (path, line), (source, entity, both, route, how) in copies.items():
         out.append(java_finding(
-            "JAVA-AUTHZ-009", "medium", _MASS,
+            "JAVA-AUTHZ-009", "low", _MASS,
             f"{how} copies the request object {source.name} onto {entity.name}; {', '.join(both[:6])} would "
             f"be set from what the client sent ({route.handler_name}).", path, line, confidence="REVIEW"))
     return out
@@ -1458,7 +1563,7 @@ def _role_setters(handlers: list) -> list:
             for place, text in h.out.roles.items():
                 found.setdefault(place, (text, h.route))
     return [java_finding(
-        "JAVA-AUTHZ-006", "medium", "Role or admin flag taken from client input",
+        "JAVA-AUTHZ-006", "low", "Role or admin flag taken from client input",
         f"{text}, on the way from {_verbs(route)} {route.path} ({route.handler_name}), which is not limited "
         "to administrators. Check who may choose this value.", path, line, confidence="REVIEW")
         for (path, line), (text, route) in found.items()]
@@ -1650,7 +1755,7 @@ def _client_roles(p: _Project, routes: list) -> list:
             text += " The client chooses this value; check that it grants nothing."
         else:
             text += " Check whether this grants access or rights."
-        out.append(java_finding("JAVA-AUTHZ-006", "high" if certain else "medium",
+        out.append(java_finding("JAVA-AUTHZ-006", "low",
                                 "Role or admin decision read from client input", text, path, line,
                                 confidence="REVIEW"))
     return out
@@ -1719,9 +1824,18 @@ def _clean(p: _Project, body, m, t) -> set:
     values = [n for n in sites.walk(stmts) if n.get("k") == "return" and not refusal(n.get("e"))]
     if not stmts or values != [stmts[-1]]:
         return set()
-    name = next((e["id"] for e in _enveloped(stmts[-1].get("e")) if e.get("k") == "name"), None)
-    if name is None:
+    names = set()
+    for e in _enveloped(stmts[-1].get("e")):
+        k = e.get("k")
+        if k == "name" and not e["id"][:1].isupper():
+            names.add(e["id"])
+        elif not (k in ("lit", "cond", "class_lit", "name") or
+                  (k == "field" and (e.get("name") or "").isupper()) or
+                  (k in ("call", "new") and (e.get("name") or _simple(e.get("type"))) in _ENVELOPES)):
+            return set()        # something else goes out with it
+    if len(names) != 1:
         return set()
+    name = names.pop()
 
     def constant(e) -> bool:
         return (e.get("k") == "lit") or sites.strings(body, e, p.model) is not None
@@ -1828,9 +1942,7 @@ def _exposure(p: _Project, routes: list, handlers: list) -> list:
                 continue
             clean = _clean(p, body, m, t)
             fields = [n for n in p.exposed(t) if n not in clean and not _ann(owner.annotations, "JsonView")]
-            if not fields and clean:
-                continue
-            if not fields:
+            if not fields:       # blanked or not: what the object holds is still serialised with it
                 for name, (fld, holder) in p.fields(t).items():
                     inner = p.index.resolve_type(_inner(fld.type), p.index.file_of(holder))
                     if inner is not None and inner is not t and p.kind_of_type(inner) and p.exposed(inner) \
@@ -1838,6 +1950,8 @@ def _exposure(p: _Project, routes: list, handlers: list) -> list:
                         out.append(_exposure_finding(route, inner, p.exposed(inner), False,
                                                      f"returns {t.name}.{name}, a"))
                         break
+                if clean:       # one finding for the blanked object, whatever else names its class
+                    break
                 continue
             certain = sure and bool(entity) and _ann(m.annotations, "JsonView") is None \
                 and _ann(t.annotations, "JsonSerialize", "JsonFilter") is None \

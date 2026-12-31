@@ -346,7 +346,9 @@ counts the unfinished methods.
 ## Object and property rules (the tree-sitter engine)
 
 All four are always REVIEW: the code cannot show what a field means to the
-business (`Todo.status`, `Product.active`, `Doc.hash`).
+business (`Todo.status`, `Product.active`, `Doc.hash`). 004, 006 and 009 are
+shown as low: most of them need a person to judge. Where one takes the place of
+an older `IDOR-001` or `MASS-001` of a higher severity, it keeps that one.
 
 - **`JAVA-AUTHZ-004`** -- an object is loaded, changed or deleted by an id from
   the request and no proof of an ownership check was found.
@@ -369,7 +371,14 @@ Only these. Anything else is reported.
    gives nothing out), or the change inside `if (mine)`. It must hold on every
    path before the change or the return: not inside another condition, switch
    case, lambda or `try` with a `catch`, and not joined with something that can
-   skip it (`!force && !mine`). One lambda counts: `map`, `flatMap` or
+   skip it (`!force && !mine`). A `finally` block is judged as if the check had
+   not run. The current user is the servlet principal, `SecurityContextHolder`,
+   a principal parameter, or what a method of the project returns when every
+   return gives just that; a `getUserId()` that reads a header is not. A user id
+   sent by the client (also a field of the same request object) says nothing
+   about another field. A refusing `return` must be a refusal as a whole, so
+   `.orElse(notFound())` and `o == null ? notFound() : ok(o)` are no check.
+   One lambda counts: `map`, `flatMap` or
    `ifPresent` directly on the lookup, checking before it gives anything out. A helper counts when it throws on every path, or
    returns exactly that comparison. A comparison that only sets a value (a flag,
    a count, `anyMatch`) is no proof.
@@ -380,7 +389,8 @@ Only these. Anything else is reported.
    only with `and`), with method security on.
 4. A role annotation or URL rule that lets only full administrators in (`ADMIN`,
    `ROOT`, `SUPERUSER`, `SUPER_ADMIN`; not `TENANT_ADMIN`). A method annotation
-   replaces the class one.
+   replaces the class one, also a project annotation that carries a security
+   rule (whose own rule is then not read, so it grants nothing).
 
 So these common safe shapes are reported: an owner-or-admin test or a test of two
 possible owners (`a || b`), `Optional.filter(mine).orElseThrow()`, a permission or public data
@@ -394,7 +404,9 @@ with no owner at all, a check in a custom bean, voter or aspect.
   scan note). `@Transient` and `insertable=false, updatable=false` fields are
   not assignable.
 - 010: a field is left out when the one object returned surely has it set to a
-  constant before the return, or is made with `new` there and never set.
+  constant before the return, or is made with `new` there and never set, and
+  nothing but that object and constants goes out with it. Blanking one field
+  says nothing about an entity the object holds.
 
 ### What can be missed
 

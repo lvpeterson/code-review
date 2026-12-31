@@ -272,11 +272,11 @@ def test_neither_a_public_list_nor_a_permission_proves_anything(tmp_path):
     assert named(found, "JAVA-AUTHZ-004", "one") and named(found, "JAVA-AUTHZ-004", "drop")
 
 
-def test_a_public_read_of_an_owned_object_is_not_lower_than_behind_login(tmp_path):
+def test_a_public_read_of_an_owned_object_is_reported(tmp_path):
     found = scan(tmp_path, {**_ORDER, "C": """@RestController public class C { OrderRepo orders;
  @GetMapping("/a/{id}") public Order a(@PathVariable Long id) { return orders.findById(id).get(); } }"""},
                  "public class App {}")
-    assert [f.severity for f in named(found, "JAVA-AUTHZ-004", "a")] == ["medium"]
+    assert [f.severity for f in named(found, "JAVA-AUTHZ-004", "a")] == ["low"]
 
 
 # -- property rules: always REVIEW --------------------------------------------
@@ -422,7 +422,7 @@ def test_json_annotations_and_binder(tmp_path):
  @PostMapping("/f") public void star(@ModelAttribute Star s) { stars.save(s); } }"""}
     found = scan(tmp_path, files)
     (split,) = named(found, "JAVA-AUTHZ-009", "split")
-    assert split.severity == "high" and "role" in split.description
+    assert split.severity == "low" and "role" in split.description
     assert named(found, "JAVA-AUTHZ-009", "star")
     assert [n for n in ("open", "lom", "nul") if named(found, "JAVA-AUTHZ-010", n)] == ["open"]
 
@@ -431,4 +431,4 @@ def test_a_certain_looking_role_decision_is_review(tmp_path):
     found = scan(tmp_path, {"C": """@RestController public class C { java.util.List<String> all;
  @PostMapping("/a") public void a(@RequestParam boolean isAdmin) { if (isAdmin) { all.clear(); delete(); } }
  void delete() {} }"""})
-    assert [(f.severity, f.confidence) for f in found if f.check_id == "JAVA-AUTHZ-006"] == [("high", "REVIEW")]
+    assert [(f.severity, f.confidence) for f in found if f.check_id == "JAVA-AUTHZ-006"] == [("low", "REVIEW")]

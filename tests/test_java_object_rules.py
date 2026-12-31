@@ -69,16 +69,16 @@ def test_idor_through_service_and_implementation(tmp_path):
         "JAVA-AUTHZ-004")
     (f,) = found
     assert f.confidence == "REVIEW" and f.route is not None
-    assert f.severity == "medium"
+    assert f.severity == "low"
     assert "findById" in f.description
 
 
-def test_idor_severity_follows_the_kind_and_the_object(tmp_path):
+def test_idor_is_low_whatever_the_kind(tmp_path):
     found = of(scan(tmp_path, {**_SERVICE, "C": controller("""
  @GetMapping("/products/{id}") public Object one(@PathVariable Long id) { return products.findById(id); }
  @DeleteMapping("/products/{id}") public void drop(@PathVariable Long id) { products.deleteById(id); }""")}),
         "JAVA-AUTHZ-004")
-    assert sorted(f.severity for f in found) == ["low", "medium"]
+    assert [f.severity for f in found] == ["low", "low"]
 
 
 def test_idor_ownership_checks_are_not_reported(tmp_path):
@@ -194,7 +194,7 @@ def test_mass_assignment_certain_only_with_a_sensitive_saved_field(tmp_path):
     (f,) = of(scan(tmp_path, {**_USERS, "C": controller(
         '@PostMapping("/u") public void a(@RequestBody User user) { users.save(user); }', "UserRepo users;")}),
         "JAVA-AUTHZ-009")
-    assert f.confidence == "REVIEW" and f.severity == "high" and "role" in f.description
+    assert f.confidence == "REVIEW" and f.severity == "low" and "role" in f.description
 
 
 def test_mass_assignment_safe_shapes(tmp_path):
@@ -289,7 +289,7 @@ def test_an_allow_list_with_a_sensitive_field_protects_nothing(tmp_path):
  @InitBinder void init(org.springframework.web.bind.WebDataBinder b) { b.setAllowedFields("name", "role"); }
  @PostMapping("/b") public void b(@ModelAttribute User user) { users.save(user); }""", "UserRepo users;")}),
         "JAVA-AUTHZ-009")
-    assert f.severity == "high"
+    assert f.severity == "low"
 
 
 def test_a_role_used_only_to_filter_a_read_is_review(tmp_path):

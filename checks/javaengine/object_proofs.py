@@ -45,30 +45,72 @@ _REFUSAL_CALLS = {"forbidden", "unauthorized", "notFound", "accessDenied", "badR
 _REFUSAL_NAMES = {"FORBIDDEN", "UNAUTHORIZED", "NOT_FOUND", "BAD_REQUEST"}
 
 
+# what may stand with the refusing call in one builder chain
+_BUILDERS = {"build", "body", "entity", "header", "headers", "contentType", "type", "message", "msg", "code"}
+
+
+def _status(expr) -> bool:
+    """401, 403, 404 or the name of one of them."""
+    k = expr.get("k")
+    if k == "lit":
+        return expr.get("v") in (401, 403, 404, "error", "401", "403", "404")
+    return (k == "name" and expr.get("id") in _REFUSAL_NAMES) or \
+        (k == "field" and expr.get("name") in _REFUSAL_NAMES)
+
+
+def _constant(expr) -> bool:
+    """A value written in the source: nothing of any object can be in it."""
+    k = expr.get("k")
+    if k in ("lit", "class_lit"):
+        return True
+    if k in ("name", "field"):
+        return (expr.get("id") or expr.get("name") or "").isupper() or _status(expr)
+    if k == "bin":
+        return all(_constant(expr.get(side) or {}) for side in ("l", "r"))
+    if k == "call":
+        return expr.get("name") == "of" and all(_constant(a) for a in expr.get("args") or [])
+    if k == "new":
+        return not expr.get("anon") and all(_constant(a) for a in expr.get("args") or [])
+    return False
+
+
 def refusal(expr) -> bool:
-    """`return expr` gives nothing out."""
+    """`return expr` gives nothing out: the whole value is the refusal, not only a part of it."""
     if expr is None:
         return True
-    if expr.get("k") == "lit" and (expr.get("t") == "null" or expr.get("v") is False):
-        return True
-    stack = [expr]
-    while stack:
-        n = stack.pop()
-        if isinstance(n, list):
-            stack.extend(n)
-        elif isinstance(n, dict) and n.get("k") != "lambda":
-            k = n.get("k")
-            if k == "lit":
-                v = n.get("v")
-                if v in (401, 403, 404) or (isinstance(v, str) and (v.startswith(("redirect:", "error/"))
-                                                                    or v in ("error", "401", "403", "404"))):
-                    return True
-            elif (k == "name" and n.get("id") in _REFUSAL_NAMES) or \
-                    (k == "field" and n.get("name") in _REFUSAL_NAMES) or \
-                    (k == "call" and n.get("name") in _REFUSAL_CALLS):
-                return True
-            stack.extend(v for v in n.values() if isinstance(v, (dict, list)))
-    return False
+    k = expr.get("k")
+    if k == "lit":
+        v = expr.get("v")
+        return expr.get("t") == "null" or v is False or _status(expr) \
+            or (isinstance(v, str) and v.startswith(("redirect:", "error/")))
+    if k in ("name", "field"):
+        return _status(expr)
+    if k == "cond":
+        return refusal(expr.get("a")) and refusal(expr.get("b"))
+    if k == "bin":      # "redirect:/login?next=" + "home"
+        first = expr
+        while first.get("k") == "bin":
+            first = first.get("l") or {}
+        return str(first.get("v", "")).startswith("redirect:") and _constant(expr)
+    if k == "new":
+        args = expr.get("args") or []
+        return _constant(expr) and any(_status(a) for a in args)
+    marked = False
+    while expr is not None and expr.get("k") == "call":
+        name, args = expr.get("name"), expr.get("args") or []
+        if not all(_constant(a) for a in args):
+            return False
+        if name in _REFUSAL_CALLS or (name in ("status", "code", "body") and any(map(_status, args))):
+            marked = True
+        elif name not in _BUILDERS:
+            return False
+        expr = expr.get("obj")
+    if expr is None:
+        return marked
+    if expr.get("k") == "new":      # new ResponseEntity<>(..) and the like
+        return refusal(expr) or (marked and _constant(expr))
+    # the chain starts at a class, not at a variable that may hold data
+    return marked and expr.get("k") in ("name", "field") and (expr.get("id") or expr.get("name") or "")[:1].isupper()
 
 
 def _returns(stmts):

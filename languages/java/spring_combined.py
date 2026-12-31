@@ -21,6 +21,10 @@ SAME_FLAW = {"CMD-001": "JAVA-INJ-003", "PATH-001": "JAVA-PATH-001", "SSRF-001":
              "SQLI-001": "JAVA-INJ-001",
              "IDOR-001": "JAVA-AUTHZ-004", "MASS-001": "JAVA-AUTHZ-009"}
 
+# the object rules are shown low; where one replaces an older finding, the higher severity stays
+_KEEPS_SEVERITY = {"IDOR-001", "MASS-001"}
+_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3}
+
 _PARSER_CHECKS = (
     "IDOR (IDOR-001), request validation (VALID-001/002), mass assignment (MASS-001), sort field "
     "allowlisting (SORT-001), XML/XXE media types (XML-001), CORS (CONFIG), @JsonTypeInfo "
@@ -83,13 +87,27 @@ def _place(check_id: str, f: Finding) -> tuple[str, str, int]:
     return check_id, f.file.replace("\\", "/"), f.line
 
 
+def _raise_to(old: Finding, check_id: str, engine: list[Finding]) -> None:
+    """The finding that takes the place of `old` is never shown less severe than it was."""
+    place = _place(check_id, old)
+    for f in engine:
+        places = {_place(f.check_id, f)} | {(f.check_id, file.replace("\\", "/"), line)
+                                           for file, line in getattr(f, "places", ())}
+        if place in places and _RANK.get(old.severity, 0) > _RANK.get(f.severity, 0):
+            f.severity = old.severity
+
+
 def _carry(findings: list[Finding], matcher: _Matcher, engine: list[Finding]) -> list[Finding]:
     reported = {_place(f.check_id, f) for f in engine}
     reported |= {(f.check_id, file.replace("\\", "/"), line)    # one finding that names several handlers
                  for f in engine for file, line in getattr(f, "places", ())}
     out = []
     for f in findings:
-        if f.check_id in REPLACED or _place(SAME_FLAW.get(f.check_id, ""), f) in reported:
+        if f.check_id in REPLACED:
+            continue
+        if _place(SAME_FLAW.get(f.check_id, ""), f) in reported:
+            if f.check_id in _KEEPS_SEVERITY:
+                _raise_to(f, SAME_FLAW[f.check_id], engine)
             continue
         if f.route is not None:
             old = f.route
