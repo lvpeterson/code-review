@@ -223,6 +223,9 @@ def made(values: list, lost: bool = False) -> Value:
     for value in values:
         params |= value.params
         marks |= value.marks & {"mixed", "lost", "guessed"}
+    tainted = [v for v in values if v.state == TAINTED and not is_number(v)]
+    if tainted and all("called" in v.marks for v in tainted):
+        marks.add("called")
     soft = frozenset()
     if any(v.maybe or v.parts for v in values):
         tainted = [soft_uses(v) for v in values if v.state == TAINTED and not is_number(v)]
@@ -235,7 +238,7 @@ def changed(value: Value) -> Value:
     stays one."""
     if value.state == PLAIN:
         return replace(PLAIN_VALUE, marks=value.marks & {"quotes"}) if value.const != "" else value
-    kept = value.marks & {"mixed", "lost", "quotes", "record", "guessed"}
+    kept = value.marks & {"mixed", "lost", "quotes", "record", "guessed", "called"}
     return Value(value.state, value.source, params=value.params, marks=kept,
                  maybe=soft_uses(value) if value.maybe or value.parts else frozenset())
 
@@ -417,6 +420,13 @@ def _in_property(value: Value) -> Value:
     if value.keys is not None and "num" in value.keys.marks:
         return replace(value, keys=changed(value.keys))
     return value
+
+
+def _soft_called(value: Value) -> Value:
+    """The value, with a doubt on what came out of a function that is not known."""
+    if value.parts:
+        return replace(value, parts=tuple(map(_soft_called, value.parts)))
+    return _soft(value) if "called" in value.marks else value
 
 
 def _both(a: list, b: list) -> list:
@@ -778,6 +788,7 @@ class _Walker(Sinks):
         self.assigns: set = set()               # (superglobal, key or "*") that this function assigns
         self.refilled: dict = {}                # start byte of `$a[$k] = ...` that fills `$a` again -> what it gets
         self.objects: set = set()               # variables whose properties were written here
+        self.chosen: dict = {}                  # see `_was_checked`
         self.elements: set = set()              # keys of superglobal elements that were written here
         self.aliased: set = set()
         self.unstructured = False       # goto: nothing is known about the order
@@ -1646,7 +1657,8 @@ class _Walker(Sinks):
         if operator == ".":
             return concat([left, right])
         if operator == "??":
-            return join(left, right) if left.const != "" else right
+            out = join(left, right) if left.const != "" else right
+            return _soft(out) if self.chosen and self._was_checked(node) else out
         if operator in _COMPARE:
             return PLAIN_VALUE
         if operator == "|>":
@@ -2560,6 +2572,28 @@ class _Walker(Sinks):
 
     # ------------------------------------------------------------ the project's own checks
 
+    def _operands(self, node: Node) -> list:
+        """`$a` and `$b` of `$a ?? $b ?? null`; anything else by itself."""
+        out, todo = [], [node]
+        while todo:
+            current = _bare(todo.pop())
+            if current.type == "binary_expression" and _operator(current) == "??":
+                todo += [current.child_by_field_name("right"), current.child_by_field_name("left")]
+            else:
+                out.append(current)
+        while len(out) > 1 and out[-1].type == "null":
+            out.pop()
+        return out
+
+    def _was_checked(self, node: Node) -> bool:
+        """Whether a check that may end the request was given this very `$a ?? $b`, and nothing of it changed since."""
+        found = self.chosen.get(tuple(self.text(n) for n in self._operands(node)))
+        if found is None:
+            return False
+        place, last, entries = found
+        return (len(self.env.log) >= place and self.env.log[place - 1] is last
+                and all(self.env.data.get(name) is entry for name, entry in entries))
+
     def guarded(self, node: Node, func, nodes: list) -> None:
         """What was passed to a function that tests it and can end the request is not certain after the call."""
         stops, _, answers = self.guards_of(func)
@@ -2570,8 +2604,16 @@ class _Walker(Sinks):
             parent = parent.parent
         if answers and parent is not None and parent.type == "expression_statement":
             return          # it says no by answering, and the answer is thrown away
-        self.apply([(self._guard_key(a), a, "maybe") for i, a in enumerate(nodes)
-                    if i in stops and self._guard_key(a)], False)
+        chains = [self._operands(a) for i, a in enumerate(nodes) if i in stops]
+        # of `$a ?? $b` only `$a` is surely what was looked at; `$b` only together with it, as the same choice
+        self.apply([(self._guard_key(c[0]), c[0], "maybe") for c in chains if self._guard_key(c[0])], False)
+        for chain in chains:
+            keys = [self._guard_key(n) for n in chain]
+            if len(chain) < 2 or not all(keys) or not self.env.log:
+                continue
+            names = [k[len(_ELEMENT):].split("\0")[0] if k.startswith(_ELEMENT) else k for k in keys]
+            self.chosen[tuple(self.text(n) for n in chain)] = (
+                len(self.env.log), self.env.log[-1], [(name, self.env.data.get(name)) for name in names])
 
     def guards_of(self, func) -> tuple:
         """(the parameters that `func` tests before it may end the request, those it tests at all and answers about,
@@ -2625,6 +2667,7 @@ class _Walker(Sinks):
                     conditions.append(_named(first)[-1] if first is not None else None)
                     stops = True
                 elif target.kind == "project" and target.func is not None:
+                    stops |= self._never_returns(target.func) != 0      # it answers and ends the request
                     inner = self.guards_of(target.func)[0]
                     args = [_named(a)[-1] for a in _named(node.child_by_field_name("arguments"))
                             if a.type == "argument" and _named(a)]
@@ -2730,7 +2773,8 @@ class _Walker(Sinks):
                 self.bump(_PROPS)       # what runs is not known
             self.call_value(node, callee, values)
             self.changes_arguments(node, "", target, values, nodes)
-            return (yield self.into(node, target, values, nodes, made(values + [callee], True)))
+            out = made(values + [callee], True)     # "called": what runs is not known, so nor are the keys it gives
+            return (yield self.into(node, target, values, nodes, replace(out, marks=out.marks | {"called"})))
         name = _short(target.name) or written
         project_code = target.kind == "project"
         if written in _EXITS:
@@ -3157,8 +3201,8 @@ class _Walker(Sinks):
             out = changed(made(values))
             return replace(out, safe=frozenset({Use.URL_AFTER, Use.URL_AFTER_SINGLE}),
                            maybe=out.maybe | tables.FILTER_DOUBT)
-        if name in tables.KEEP_ESCAPED and values and "num" not in first.marks and all(
-                v.state == PLAIN for v in values[1:]):
+        numbers = "num" in first.marks or name in tables.SELECTORS and is_number(first)
+        if name in tables.KEEP_ESCAPED and values and not numbers and all(v.state == PLAIN for v in values[1:]):
             kept = safe_uses(first) & _HTML_FAMILY if first.state != PLAIN else frozenset()
             if Use.HTML in kept:
                 return Value(first.state, first.source, safe=kept, maybe=first.maybe, params=first.params,
@@ -3209,7 +3253,7 @@ class _Walker(Sinks):
             # with one array the result has its keys, which no callback cleans
             return replace(out, keys=keys_of(values[1])) if len(values) == 2 and values[1].state != PLAIN else out
         if name == "array_keys":
-            return array_of(keys_of(first))
+            return array_of(_soft_called(keys_of(first)))
         if name == "compact":
             out = lit("")
             for value in values:
@@ -3559,7 +3603,7 @@ class _Walker(Sinks):
                 return PLAIN_VALUE
         out = made(everything, target.kind != "builtin" or not cls)
         # a date or a number format that is made from request data gives back no such text
-        if "foreign" in holder.marks and not any(v.state == TAINTED for v in values):
+        if "foreign" in holder.marks and not any(v.state == TAINTED and not is_number(v) for v in values):
             out = _soft(out)
         if method in tables.RECORD_METHODS and holder.state != TAINTED:
             out = _fetched(out)     # its state stays: only paths ask about its fields

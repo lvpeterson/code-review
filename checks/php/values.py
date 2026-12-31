@@ -232,6 +232,9 @@ def collapse(value: Value) -> Value:
         marks |= leaf.marks & ({"mixed", "lost", "quotes", "guessed"} if open_ else {"mixed", "lost", "guessed"})
     if SQL_TEXT.search(const_text(value)):
         marks |= {"sql"}
+    inputs = [leaf for leaf in leaves if leaf.state == TAINTED and "num" not in leaf.marks]
+    if inputs and all("called" in leaf.marks for leaf in inputs):     # all of it came out of an unknown function
+        marks |= {"called"}
     built = not value.either or "built" in value.marks or any(c.parts and not c.either for c in value.parts)
     return Value(worst(rest), value.source, safe=safe, params=value.params, maybe=maybe,
                  marks=marks | {"folded"} | ({"built"} if built else set()), keys=value.keys, fields=value.fields,

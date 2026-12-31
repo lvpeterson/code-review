@@ -194,3 +194,78 @@ def test_no_line_holds_up_these_rules(line):
         if rule.id in ("PHP-001", "PHP-005", "PHP-009"):
             rule.rx().search(line)
     assert time.monotonic() - begun < 3
+
+
+# ------------------------------------------------------------------ more causes of wrong "certain" findings
+
+MONEY = ("class M { private static $n;\nprivate static function get() { if (self::$n === null) { "
+         "self::$n = new NumberFormatter(Locale::acceptFromHttp($_SERVER['HTTP_ACCEPT_LANGUAGE']), 2); } "
+         "return self::$n; }\n"
+         "static function f($a, $c) { return self::get()->formatCurrency((float) $a, $c); } }\n")
+FORMATTED = {
+    "a number of the request": (f"echo M::f({GET}['a'], 'EUR');\n", "R"),
+    "numbers of a list": (f"echo M::f(array_map('intval', explode(',', {GET}['a']))[0], 'EUR');\n", "R"),
+    "the client's currency": (f"echo M::f(1, {GET}['c']);\n", "C"),
+    "both of the request": (f"echo M::f({GET}['a'], {GET}['c']);\n", "C"),
+}
+
+
+@pytest.mark.parametrize("code, level", FORMATTED.values(), ids=FORMATTED)
+def test_a_formatted_number_is_not_certain(tmp_path, code, level):
+    assert levels(tmp_path, MONEY + code, "PHP-XSS-001") == level
+
+
+PICK = ("function stop($m) { echo $m; exit; }\n"
+        "function pick($v, array $l) { if (!is_string($v) || !isset($l[$v])) { stop('no'); } return $l[$v]; }\n"
+        "function note($v, array $l) { if (!isset($l[$v])) { echo 'no'; } return 1; }\n")
+TABLE = "mysqli_query($db, \"UPDATE {$t}_x SET a = 1\");\n"
+PICKED = {
+    "the value picked": (f"pick({GET}['c'], ['a' => 1]);\n$t = {GET}['c'];\n" + TABLE, "R"),
+    "one of two places": (f"pick({GET}['c'] ?? $_POST['c'] ?? null, ['a' => 1]);\n"
+                          f"$t = {GET}['c'] ?? $_POST['c'];\n" + TABLE, "R"),
+    "the other place alone": (f"pick({GET}['c'] ?? $_POST['c'], ['a' => 1]);\n$t = $_POST['c'];\n" + TABLE, "C"),
+    "another value": (f"pick({GET}['c'] ?? null, ['a' => 1]);\n$t = {GET}['d'];\n" + TABLE, "C"),
+    "another pair": (f"pick({GET}['c'] ?? $_POST['c'], ['a' => 1]);\n$t = {GET}['c'] ?? $_POST['d'];\n" + TABLE, "C"),
+    "changed afterwards": (f"pick({GET}['c'] ?? $_POST['c'], ['a' => 1]);\n$_POST['c'] = {GET}['d'];\n"
+                           f"$t = {GET}['c'] ?? $_POST['c'];\n" + TABLE, "C"),
+    "picked in one branch": (f"if ($x) {{ pick({GET}['c'] ?? $_POST['c'], ['a' => 1]); }}\n"
+                             f"$t = {GET}['c'] ?? $_POST['c'];\n" + TABLE, "C"),
+    "a function that goes on": (f"note({GET}['c'], ['a' => 1]);\n$t = {GET}['c'];\n" + TABLE, "C"),
+}
+
+
+@pytest.mark.parametrize("code, level", PICKED.values(), ids=PICKED)
+def test_a_check_that_ends_the_request_through_another_function(tmp_path, code, level):
+    assert levels(tmp_path, PICK + code, "SQLI-001") == level
+
+
+ADD = ("function add($db, $t, array $v) { $c = array_keys($v);\n"
+       "mysqli_query($db, \"INSERT INTO $t (\" . implode(', ', $c) . ') VALUES (1)'); }\n")
+MAKE = "$m = function (callable $f) use ($db) {{ $row = $f({GET}['r']);\n{}}};\n$m(fn($r) => ['a' => $r]);\n"
+KEYS = {
+    "a row of an unknown function": (MAKE.format("add($db, 't', $row);\n", GET=GET), "R"),
+    "with a key added": (MAKE.format("add($db, 't', $row + ['u' => 1]);\n", GET=GET), "R"),
+    "the request's keys": (f"add($db, 't', {GET});\n", "C"),
+    "the request's keys added": (MAKE.format(f"add($db, 't', $row + {GET});\n", GET=GET), "C"),
+    "a function of the request's keys": (f"add($db, 't', array_merge({GET}));\n", "C"),
+    "the value of an unknown function": (MAKE.format("mysqli_query($db, 'SELECT ' . $row);\n", GET=GET), "CR"),
+}
+
+
+@pytest.mark.parametrize("code, level", KEYS.values(), ids=KEYS)
+def test_the_keys_of_what_an_unknown_function_gave_are_not_certain(tmp_path, code, level):
+    assert levels(tmp_path, ADD + code, "SQLI-001") == level
+
+
+IDS = ("function g($c, array $s) {{ $i = {};\n" + SQL + "}}\ng($c, $_REQUEST);\n")
+LISTS = {
+    "numbers or none": ("array_values(array_filter(array_map(fn($s) => isset($s['id']) ? intval($s['id']) : 0, $s)))", ""),
+    "a part of them": ("array_slice(array_map(fn($s) => $s ? intval($s) : 0, $s), 0, 3)", ""),
+    "text or none": ("array_values(array_filter(array_map(fn($s) => $s ? $s['id'] : 0, $s)))", "C"),
+    "a number or text": ("array_values(array_map(fn($s) => $s ? intval($s) : $s, $s))", "C"),
+}
+
+
+@pytest.mark.parametrize("code, level", LISTS.values(), ids=LISTS)
+def test_a_list_of_numbers_or_constants_stays_numbers(tmp_path, code, level):
+    assert levels(tmp_path, IDS.format(code), "SQLI-001") == level
