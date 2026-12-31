@@ -119,7 +119,8 @@ def member(v: Val, name: str) -> Val:
     if v.fields is not None and name in v.fields:
         got = v.fields[name]
         return join(got, v.fields["*"]) if "*" in v.fields and name != "*" else got
-    extra = v.fields.get("*") if v.fields is not None else None
+    # a length is a number, whatever was stored in the list
+    extra = v.fields.get("*") if v.fields is not None and name != "length" else None
     if v.obj is not None:
         got = v.obj.member(name)
     else:
