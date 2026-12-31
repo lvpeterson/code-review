@@ -896,15 +896,26 @@ class Solver:
                 if value.fields is not None and value.closed:
                     fields.update(value.fields)
                 else:
-                    traces, unk = V.flatten(value)
-                    out = out.with_(traces={**out.traces, **traces}, unk=out.unk or unk, closed=False)
+                    # a copy: each value stays under its own name
+                    v = value if value.obj is None else V.join(value.obj.whole(), value.with_(obj=None))
+                    traces = dict(out.traces)
+                    for t in v.traces.values():
+                        V.add(traces, t)
+                    out = out.with_(traces=traces, unk=out.unk or v.unk, closed=False)
                     out.fields = fields
+                    for name, got in (v.fields or {}).items():
+                        if name in fields:
+                            fields[name] = V.join(fields[name], got)
+                        elif len(fields) < V.MAX_FIELDS:
+                            fields[name] = got
+                        else:
+                            extra.append(got)
             elif key is None or len(fields) >= V.MAX_FIELDS:
                 extra.append(value)
             else:
                 fields[key] = value
         if extra:
-            fields["*"] = V.join_all(extra)
+            fields["*"] = V.join(fields.get("*", V.CONST), V.join_all(extra))
         return out
 
     def binary(self, frame, state, e) -> V.Val:

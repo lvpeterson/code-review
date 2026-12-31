@@ -402,3 +402,128 @@ def test_untraced_values_in_test_code_are_one_finding(tmp_path, js_mode):
     assert sorted(f.file for f in found if "not traced" in f.title) == ["store.js", "test/one.test.js", "used.test.js"]
     assert "test/two.test.js:" in next(f for f in found if f.file == "test/one.test.js").description
     assert [f.file for f in found if "request data" in f.title] == ["test/app.test.js"]
+
+
+_HELPED = (_LIBS["pg"] + "\n" + _LIBS["mongoose"] + "\nconst { exec, spawn } = require('child_process');\n")
+
+
+def _judged(tmp_path, js_mode, setup, body, want):
+    """`want`: None, "REVIEW", or the rule of a finding that is certain with the helper."""
+    found = _scan(tmp_path, _HELPED + setup, body)
+    if want is None:
+        assert not found, [(f.check_id, f.line, f.confidence, f.description) for f in found]
+        return
+    assert found
+    sure = [f for f in found if f.confidence != "REVIEW"]
+    if want == "REVIEW":
+        assert not sure, [(f.check_id, f.line, f.description) for f in sure]
+    else:
+        assert want in [f.check_id for f in (sure if js_mode == "helper" else found)], found
+
+
+def _deep(inner, depth, method=False, lead=""):
+    """`run(a)` of `inner`, behind `depth` helpers; `method` puts a class method in between; `lead` is a
+    first parameter that each of them passes on."""
+    out, name = [inner], "run"
+    for i in range(1, depth):
+        out.append(f"function run{i}({lead}a) {{ return {name}({lead}a); }}")
+        name = f"run{i}"
+    if method:
+        out.append(f"class Svc {{ go({lead}a) {{ return {name}({lead}a); }} }}\nconst svc = new Svc();")
+        name = "svc.go"
+    return "\n".join(out), name
+
+
+_DEPTHS = [(1, False), (2, False), (3, False), (2, True)]
+
+# (the helper `run(a)`, its argument, what is expected)
+_HANDED = {
+    "where_string": ("function run(c) { return User.find({ $where: c }); }", "String(req.query.q)", "JS-INJ-002"),
+    "where_template": ("function run(c) { return User.find({ $where: c }); }", "`${req.query.q}`", "JS-INJ-002"),
+    "where_in_copy": ("function run(c) { return User.find({ ...{ a: 1 }, $where: c }); }", "String(req.query.q)",
+                      "JS-INJ-002"),
+    "where_of_copy": ("function run(q) { const f = { $where: q.c }; return User.find({ ...f, b: 1 }); }",
+                      "{ c: String(req.query.q) }", "JS-INJ-002"),
+    "where_next_to_copy": ("function run(a) { return User.find({ ...a.q, $where: a.w }); }",
+                           "{ q: {}, w: String(req.query.q) }", "JS-INJ-002"),
+    "where_sliced": ("function run(l) { return User.find([{ $where: l }].slice()[0]); }", "String(req.query.q)",
+                     "JS-INJ-002"),
+    "spread_string": ("function run(q) { return User.find({ ...q, deleted: false }); }",
+                      "{ email: String(req.body.email) }", None),
+    "spread_param": ("function run(q) { return User.find({ ...q, deleted: false }); }", "{ _id: req.params.id }", None),
+    "spread_request": ("function run(q) { return User.find({ ...q, deleted: false }); }", "{ email: req.body.email }",
+                       "JS-INJ-002"),
+    "spread_body": ("function run(q) { return User.find({ ...q, deleted: false }); }", "req.body", "JS-INJ-002"),
+    "assign": ("function run(q) { return User.find(Object.assign({}, q)); }", "{ email: String(req.body.email) }", None),
+    "assign_request": ("function run(q) { return User.find(Object.assign({}, q)); }", "{ email: req.body.email }",
+                       "JS-INJ-002"),
+    "slice": ("function run(q) { return User.find({ tag: { $in: q.slice(0, 5) } }); }", "[String(req.body.t)]", None),
+    "slice_request": ("function run(q) { return User.find({ tag: { $in: q.slice(0, 5) } }); }", "req.body.t",
+                      "JS-INJ-002"),
+    "concat": ("function run(q) { return User.find({ tag: { $in: [].concat(q) } }); }", "[String(req.body.t)]", None),
+    "concat_request": ("function run(q) { return User.find({ tag: { $in: [].concat(q) } }); }", "req.body.t",
+                       "JS-INJ-002"),
+    "clone": ("function run(q) { return User.find(structuredClone(q)); }", "{ e: String(req.body.e) }", None),
+    "lodash": ("const _ = require('lodash');\nfunction run(q) { return User.find(_.pick(q, 'e')); }",
+               "{ e: String(req.body.e) }", None),
+    "lodash_request": ("const _ = require('lodash');\nfunction run(q) { return User.find(_.merge({}, q)); }",
+                       "{ e: req.body.e }", "JS-INJ-002"),
+    "bound_spread": ("function run(q) { return db.query({ ...q, rowMode: 'array' }); }",
+                     "{ text: 'select $1', values: [req.query.a] }", None),
+    "built_spread": ("function run(q) { return db.query({ ...q, rowMode: 'array' }); }",
+                     "{ text: 'select ' + req.query.a, values: [] }", "JS-INJ-001"),
+    "text_of_copy": ("function run(a) { return db.query({ ...a.o, text: a.t }); }",
+                     "{ o: {}, t: 'select ' + req.query.a }", "JS-INJ-001"),
+    "render_spread": ("function run(out, d) { out.render('p', { ...d, title: 'x' }); }", "{ q: req.query.q }", None),
+    "render_defaults": ("function run(out, d = {}) { out.render('p', { title: 'x', ...d }); }", "{ q: req.query.q }",
+                        None),
+    "render_request": ("function run(out, d) { out.render('p', { ...d, title: 'x' }); }", "req.query",
+                       "JS-INJ-005"),
+    **{f"made_{name}_{key}": (f"function run(f) {{ return db.query('select ' + {made}); }}",
+                              "{ %s: 'x', author: req.body.a }" % key, "REVIEW")
+       for name, made in (("values", "Object.values(f).join()"), ("json", "JSON.stringify(f)"))
+       for key in ("text", "query", "sql")},
+}
+
+
+@pytest.mark.parametrize("depth,method", _DEPTHS)
+@pytest.mark.parametrize("name", _HANDED)
+def test_what_a_helper_hands_on(tmp_path, js_mode, name, depth, method):
+    inner, argument, want = _HANDED[name]
+    lead = "out, " if "out." in inner else ""
+    setup, call = _deep(inner, depth, method, lead)
+    _judged(tmp_path, js_mode, setup, f"await {call}({'res, ' if lead else ''}{argument});", want)
+
+
+@pytest.mark.parametrize("body,want", [
+    ("User.find({ ...{ email: String(req.body.email) }, deleted: false });", None),
+    ("User.find({ _id: req.params.id, deleted: false });", None),
+    ("User.find({ email: req.body.email });", "JS-INJ-002"),
+    ("User.find({ $where: String(req.query.q) });", "JS-INJ-002"),
+    ("db.query({ ...{ text: 'select $1', values: [req.query.a] }, rowMode: 'array' });", None),
+    ("res.render('p', { title: 'x', ...{ q: req.query.q } });", None),
+    ("for (const [k, v] of Object.entries({ c: [req.query.a, 'now'] })) exec(v.join(' '));", "JS-INJ-003"),
+    ("for (const [k, v] of Object.entries({ c: { cmd: req.query.a } })) exec(v.cmd);", "JS-INJ-003"),
+    ("for (const [k, v] of Object.entries({ c: req.query.a })) exec(k);", None),
+    ("Object.entries({ c: req.query.a }).forEach(([k, v]) => exec(v));", "JS-INJ-003"),
+])
+def test_the_same_without_a_helper(tmp_path, js_mode, body, want):
+    _judged(tmp_path, js_mode, "", body, want)
+
+
+@pytest.mark.parametrize("depth,method", _DEPTHS)
+def test_entries_of_an_object_made_in_a_helper(tmp_path, js_mode, depth, method):
+    setup, call = _deep("function run(a) { for (const [k, v] of Object.entries({ c: [a, 'now'] })) exec(v.join(' ')); }",
+                        depth, method)
+    _judged(tmp_path, js_mode, setup, f"{call}(req.query.a);", "JS-INJ-003")
+
+
+@pytest.mark.parametrize("folder", ["./generated/client", "../db/generated/client"])
+@pytest.mark.parametrize("call", [
+    "prisma.$queryRaw`select * from t order by ${Prisma.raw(req.body.a)}`;",
+    "prisma.$queryRaw(Prisma.raw('select ' + req.body.a));",
+    "prisma.$queryRawUnsafe('select ' + req.body.a);",
+])
+def test_a_generated_client_in_any_folder(tmp_path, js_mode, folder, call):
+    setup = f"const {{ PrismaClient, Prisma }} = require('{folder}');\nconst prisma = new PrismaClient();"
+    _judged(tmp_path, js_mode, setup, call, "JS-INJ-001")

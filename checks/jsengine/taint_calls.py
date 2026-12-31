@@ -37,6 +37,10 @@ _NUMERIC = {"Number", "parseInt", "parseFloat", "Boolean", "BigInt", "isNaN", "i
 _SAME = {"Object", "Array", "decodeURIComponent", "decodeURI", "atob", "btoa", "structuredClone", "Set", "Map",
          "URL", "URLSearchParams", "Error", "Buffer", "unescape", "FormData", "Headers"}
 _PRISMA_CLIENT = re.compile(r"generated/(.*/)?prisma|prisma/(.*/)?client", re.I)
+# a folder any generator may write to: Prisma's when its client is imported from it by name
+_GENERATED_CLIENT = re.compile(r"generated/(.*/)?client", re.I)
+# lodash functions that only copy: each value stays under its own name
+_COPIES = {"clone", "cloneDeep", "pick", "omit", "merge", "assign", "defaults", "defaultsDeep"}
 # methods whose name alone says that they take SQL text: reported on an object that is not traced, too
 _TELLING = {"$queryRawUnsafe", "$executeRawUnsafe", "whereRaw", "andWhereRaw", "orWhereRaw", "orderByRaw",
             "groupByRaw", "havingRaw", "orHavingRaw", "joinRaw", "fromRaw"}
@@ -160,7 +164,9 @@ class Calls:
 
     def imported(self, frame, imp, name) -> V.Val:
         if imp.resolved not in self.model.ir and (
-                name == "PrismaClient" or name in ("Prisma", "default", "*") and _PRISMA_CLIENT.search(imp.spec)):
+                name == "PrismaClient" or name in ("Prisma", "default", "*") and (
+                    _PRISMA_CLIENT.search(imp.spec) or _GENERATED_CLIENT.search(imp.spec)
+                    and any(n.get("imported") in ("PrismaClient", "Prisma") for n in imp.names))):
             # Prisma writes its client into a folder of the app, which is not kept with the code
             return V.Val(syms=frozenset([("@prisma/client", _path((name,)))]))
         if imp.resolved is None:
@@ -463,6 +469,9 @@ class Calls:
                 else:
                     values = [recv if i == -1 else args[i] for i in m.passes
                               if (i == -1 and recv is not None) or 0 <= i < len(args)]
+                if wanted[0].startswith("lodash") and wanted[1][-1] in _COPIES:
+                    copied = args if m.passes is None else values
+                    return V.join_all(copied).with_(syms=fnv.syms)
                 out = V.flat(V.join_all(V.flat(v) for v in values))
                 return out.with_(syms=fnv.syms)
         return None
@@ -497,6 +506,14 @@ class Calls:
             return V.reshape(everything, V.STRMAP)
         if head == "Object" and tail == "create":
             return V.CONST
+        if head == "structuredClone":
+            return first
+        if head == "Object" and tail == "entries" and first.closed and first.fields is not None:
+            values = list(first.fields.values()) + ([V.Val(first.traces)] if first.traces else [])
+            # the names of a literal are written in the code, unless some were computed
+            key = V.flat(first) if "*" in first.fields else V.CONST
+            pairs = {str(i): V.Val(fields={"0": key, "1": v}, closed=True) for i, v in enumerate(values)}
+            return V.Val(unk=first.unk, fields=pairs, closed=True)
         if head in _SAME:
             if head in ("Set", "Map", "Array", "Object") and first.closed:
                 return first
@@ -533,6 +550,15 @@ class Calls:
                 given = recv if prop == "then" and i == 0 else V.unknown("an error")
                 out += [self.apply(frame, state, f, [given], line, name, e) for f in a.funcs]
             return V.join_all(out)
+        if prop == "concat" and (recv.fields is not None or not args):  # of a list: its elements stay as they are
+            return _concatenated([recv, *args]) if args else recv
+        if prop == "slice" and recv.obj is None:
+            if not args:
+                return recv
+            if recv.fields is None:
+                return recv.with_(lit=V.NOT_LITERAL)
+            # the positions shift
+            return V.Val(recv.traces, recv.unk, fields={"*": V.join_all(recv.fields.values())})
         if prop in ("join", "concat"):
             joined = V.join_all([V.flat(recv)] + [V.flat(a) for a in args])
             return V.as_text(joined) if prop == "join" or recv.fields is None else joined
@@ -861,12 +887,14 @@ class Calls:
     def sink_value(self, sink, v: V.Val) -> V.Val:
         if sink.kind == "options":  # the object itself, not the values written into one
             if v.fields is not None:
-                return v.fields.get("*", V.CONST) if v.closed else V.Val(v.traces, v.unk)
+                unnamed = V.flat(v.fields.get("*", V.CONST))
+                return unnamed if v.closed else V.join(V.Val(v.traces, v.unk), unnamed)
             return V.Val(*V.everything_in(v))
         if sink.kind == "sql" and v.fields is not None:
             texts = [V.member(v, key) for key in ("text", "sql", "query") if key in v.fields]
             if texts:  # `{ text, values }`; what is not a literal may also be the text itself
-                return V.Val(*V.everything_in(V.join_all(texts + ([] if v.closed else [V.Val(v.traces, v.unk)]))))
+                rest = [] if v.closed else [V.Val(v.traces, v.unk)]
+                return V.Val(*V.everything_in(V.join_all([V.flat(t) for t in texts] + rest)))
         if sink.kind == "nosql":
             return _operators(v)
         return V.Val(*V.everything_in(v))
@@ -950,6 +978,22 @@ def _state():
     from checks.jsengine.taint import State
 
     return State()
+
+
+def _concatenated(values) -> V.Val:
+    """The list of the elements of `values`, lists or single values."""
+    traces, unk, items = {}, None, []
+    for v in values:
+        if v.obj is not None:
+            v = V.flat(v)
+        if v.fields is not None and not all(k == "*" or k.isdigit() for k in v.fields):
+            items.append(v)  # an object, which is one element
+            continue
+        for t in v.traces.values():
+            V.add(traces, t)
+        unk = unk or v.unk
+        items += (v.fields or {}).values()
+    return V.Val(traces, unk, fields={"*": V.join_all(items)} if items else {}, closed=not traces)
 
 
 def _packaged(v: V.Val) -> bool:

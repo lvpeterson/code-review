@@ -26,7 +26,7 @@ class Trace(NamedTuple):
     shape: str = ANY
     steps: tuple = ()
     doubts: frozenset = frozenset()
-    whole: bool = False  # a parameter, or a named property of one, handed on as it is: nothing was made of it
+    whole: bool = False  # a parameter, or a named property of one, handed on or copied: nothing was made of it
 
     @property
     def key(self):
@@ -363,6 +363,8 @@ def substitute(v: Val, fid: str, args: list, depth: int = 0, pick=lambda a, whol
         t = own[0]
         if not t.path and not t.clean and not t.doubts and t.shape == ANY:
             a = arg(t)
+            if not t.whole:  # the function made something of it, whatever the caller then does
+                a = map_traces(a, lambda m: m._replace(whole=False) if m.whole else m)
             for s in t.steps:
                 a = step(a, *s)
             return a
