@@ -438,3 +438,38 @@ def test_a_string_method_in_a_helper(tmp_path, js_mode):
 ])
 def test_assigning_into_a_picked_object(tmp_path, js_mode, body, expected):
     _expect(_handler(tmp_path, body, files=_NEW), "JS-PROTO-001", expected, js_mode)
+
+
+# -- recursion that writes nothing by the walked key is no merge -------------------------
+
+_EQUAL = ("function isEqual(a, b) {\n  for (const k of Object.keys(a)) {\n"
+          "    if (typeof a[k] === 'object') { if (!isEqual(a[k], b[k])) return false; }\n"
+          "    else if (a[k] !== b[k]) return false;\n  }\n  return true;\n}\n")
+_VALIDATE = ("function validate(data, schema) {\n  for (const k in data) {\n"
+             "    if (!schema[k]) throw new Error('unknown ' + k);\n"
+             "    if (typeof data[k] === 'object') validate(data[k], schema[k]);\n  }\n}\n")
+_DIFF = ("function diff(a, b, out) {\n  for (const k in a) {\n    if (typeof a[k] === 'object') diff(a[k], b[k], out);\n"
+         "    else if (a[k] !== b[k]) out.push(k);\n  }\n}\n")
+
+
+@pytest.mark.parametrize("head,body", [
+    (_EQUAL, "if (!isEqual(req.body, store)) res.end();"),
+    (_VALIDATE, "validate(req.body, store);"),
+    (_DIFF, "diff(req.body, store, []);"),
+])
+def test_a_recursive_reader_is_no_merge(tmp_path, js_mode, head, body):
+    _expect(_handler(tmp_path, body, head), "JS-PROTO-001", None, js_mode)
+
+
+@pytest.mark.parametrize("write,expected", [
+    ("Object.assign(target, { [key]: source[key] });", "certain"),
+    ("_.set(target, key, source[key]);", "certain"),
+    ("assignValue(target, key, source[key]);", "certain"),
+    ("const out = target || {};\n      out[key] = source[key];", "certain"),
+])
+def test_merges_that_write_in_other_ways(tmp_path, js_mode, write, expected):
+    head = ("function merge(target, source) {\n  for (const key in source) {\n"
+            "    if (typeof source[key] === 'object') merge(target[key], source[key]);\n"
+            "    else {\n      " + write + "\n    }\n  }\n}\n")
+    # a release of lodash that is free of it: only the merge itself is left
+    _expect(_handler(tmp_path, "merge(store, req.body);", head, _NEW), "JS-PROTO-001", expected, js_mode)
