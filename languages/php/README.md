@@ -108,7 +108,16 @@ care. The findings are those of the version before the fixes that came out of it
   name files the same way and are not reported.
 - **Replies of outbound calls** (cURL, `file_get_contents` of a constant URL,
   `Http`, Guzzle, Symfony HttpClient) are followed like request values and
-  reported as PHP-CONSUME-001, whatever they reach.
+  reported as PHP-CONSUME-001, whatever they reach. Such a finding is certain
+  only when the request surely picks the server that answers: request data in
+  the host part, or as the whole address, of that call. Every other reply is
+  REVIEW: a fixed, configured, stored or unknown address, a handle that another
+  function sets up, a proxy, certificate checks that are off. The causes have
+  findings of their own (SSRF-001, PHP-012), with two gaps: a proxy or
+  `CURLOPT_RESOLVE` that the request picks, and certificate checks switched off
+  with Guzzle's `'verify' => false` or Laravel's `withoutVerifying()`, have none.
+- **Formatted values** (`number_format` and the like) are less than certain only
+  where nothing but a formatted number or date can come back.
 - **`phar://`** paths (DESER-001, REVIEW) only when `composer.json` allows PHP
   below 8, or names no PHP version.
 - **Loose comparisons** (PHP-CMP-001) are read from the code: certain when one
