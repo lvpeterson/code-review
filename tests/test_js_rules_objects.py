@@ -303,3 +303,58 @@ _XML = ("const libxml = require('libxmljs2');\nconst { XMLParser } = require('fa
 ])
 def test_xml(tmp_path, js_mode, body, expected):
     _expect(_handler(tmp_path, body, _XML), "JS-XXE-001", expected, js_mode)
+
+
+# -- prototype pollution: paths walked by `reduce` and by recursion -------------------
+
+_PATH = "const keys = req.body.path.split('.');\nconst last = keys.pop();\n"
+
+
+@pytest.mark.parametrize("body,expected", [
+    (_PATH + "keys.reduce((o, k) => o[k], store)[last] = req.body.v;", "certain"),
+    (_PATH + "const t = keys.reduce((o, k) => o[k], store);\nt[last] = req.body.v;", "certain"),
+    (_PATH + "const t = keys.reduce((o, k) => (o[k] = o[k] || {}), store);\nt[last] = req.body.v;", "certain"),
+    (_PATH + "const t = keys.reduce((acc, p) => {\n  if (!acc[p]) acc[p] = {};\n  return acc[p];\n}, store);\n"
+     "t[last] = req.body.v;", "certain"),
+    ("req.body.path.split('.').reduce((o, k, i, all) => {\n  if (i === all.length - 1) o[k] = req.body.v;\n"
+     "  return o[k];\n}, store);", "certain"),
+    (_PATH + "const t = keys.reduce((o, k) => o[k], store);\nt.name = req.body.v;", "review"),
+    (_PATH + "if (keys.includes('__proto__')) return res.end();\n"
+     "keys.reduce((o, k) => o[k], store)[last] = req.body.v;", "review"),
+    # nothing is written: a read
+    (_PATH + "const t = keys.reduce((o, k) => o[k], store);\nres.json(t);", None),
+    (_PATH + "res.json(keys.reduce((o, k) => (o && o[k]), store));", None),
+    ("const t = ['a', 'b'].reduce((o, k) => o[k], store);\nt.x = req.body.v;", None),
+    # a reduce that sums is no walk
+    ("const sum = req.body.items.reduce((acc, i) => acc + i.price, 0);\nstore.total = sum;", None),
+    ("const by = req.body.items.reduce((acc, i) => {\n  acc[i.id] = i;\n  return acc;\n}, {});\nstore.by = by;",
+     None),
+])
+def test_paths_walked_by_reduce(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body), "JS-PROTO-001", expected, js_mode)
+
+
+_DEEP = ("function setDeep(o, keys, v) {\n  const [h, ...rest] = keys;\n  if (!rest.length) { o[h] = v; return; }\n"
+         "  o[h] = o[h] || {};\n  setDeep(o[h], rest, v);\n}\n")
+_SHIFT = ("function setDeep(o, keys, v) {\n  const h = keys.shift();\n  if (!keys.length) { o[h] = v; return; }\n"
+          "  if (!o[h]) o[h] = {};\n  setDeep(o[h], keys, v);\n}\n")
+_INDEX = ("function setDeep(o, keys, i, v) {\n  const k = keys[i];\n  if (i === keys.length - 1) { o[k] = v; return; }\n"
+          "  setDeep(o[k] = o[k] || {}, keys, i + 1, v);\n}\n")
+_GET = ("function getDeep(o, keys) {\n  const [h, ...rest] = keys;\n  if (!rest.length) return o[h];\n"
+        "  return getDeep(o[h], rest);\n}\n")
+_SPLIT = "setDeep(store, req.body.path.split('.'), req.body.v);"
+
+
+@pytest.mark.parametrize("head,body,expected", [
+    (_DEEP, _SPLIT, "certain"),
+    (_SHIFT, _SPLIT, "certain"),
+    (_INDEX, "setDeep(store, req.body.path.split('.'), 0, req.body.v);", "certain"),
+    (_DEEP, "setDeep(store, ['a', 'b'], req.body.v);", None),
+    (_DEEP, "setDeep(req.body, ['a'], 1);", None),
+    (_DEEP.replace("  if (!rest", "  if (h === '__proto__' || h === 'constructor') return;\n  if (!rest"),
+     _SPLIT, None),
+    (_DEEP.replace("  if (!rest", "  if (h === '__proto__') return;\n  if (!rest"), _SPLIT, "review"),
+    (_GET, "res.json(getDeep(store, req.body.path.split('.')));", None),
+])
+def test_paths_set_by_recursion(tmp_path, js_mode, head, body, expected):
+    _expect(_handler(tmp_path, body, head), "JS-PROTO-001", expected, js_mode)

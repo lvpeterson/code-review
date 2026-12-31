@@ -1,7 +1,7 @@
 """The tables of the rules about objects and parsers: prototype pollution, regular expressions, unsafe
 deserialization and XML entity expansion. Data only, written as `taint_tables` describes.
 
-The keys of nested writes, first-party recursive merges and regular expression literals are no library
+The keys of nested writes, first-party recursive merges and setters and regular expression literals are no library
 calls: `rules_objects` finds those in the code and gives them the sinks `KEY`, `MERGE_OWN` and `PATTERN`.
 
 A version range is (from, up to but not): the releases a published advisory covers. A limit is listed only
@@ -20,6 +20,7 @@ _PROTO, _RES, _DESER, _XXE = "JS-PROTO-001", "JS-RES-004", "JS-DESER-001", "JS-X
 KEY = Sink("any:[key]", (0,), PROTO_KEY, _PROTO)
 MERGE_OWN = Sink("any:merge", (0,), PROTO_MERGE, _PROTO)
 PATTERN = Sink("any:pattern", (0,), PATTERN_KIND, _RES)
+PATH_OWN = Sink("any:path", (0,), PROTO_PATH, _PROTO)
 
 # -- versions ----------------------------------------------------------------------
 

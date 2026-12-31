@@ -25,7 +25,8 @@ from checks.jsengine.rules_injection import _describe, _route_of
 from checks.jsengine.rules_places import render
 from checks.jsengine.taint_calls import Calls
 from checks.jsengine.taint_tables_objects import (DESER, ENTITIES, KEY, MERGE_OWN, OBJECT_MODELS,
-                                                  OBJECT_SANITIZERS, OBJECT_SINKS, PATTERN, PATTERN_KIND,
+                                                  OBJECT_SANITIZERS, OBJECT_SINKS, PATH_OWN, PATTERN,
+                                                  PATTERN_KIND,
                                                   PROTO_KEY, PROTO_MERGE, PROTO_PATH, REGEX, RUNS_CODE,
                                                   VULNERABLE, XXE, YAML_SAFE)
 from checks.jsengine.taint_types import Flow, Sink
@@ -619,6 +620,8 @@ class _Write(NamedTuple):
     deep: bool  # more than one step from that key to the property written
     last: Optional[str]  # the property written, when it is written out
     root: dict
+    also: tuple = ()  # ids of other functions that may look at the key
+    why: tuple = ()  # doubts about the write itself
 
 
 def _computed(e: dict) -> Optional[dict]:
@@ -678,6 +681,75 @@ def _reads_of(value) -> list:
     return out
 
 
+_STEPS = ("++", "--")
+
+
+def _assigned_to(s: dict) -> Optional[dict]:
+    """What a statement or expression changes: `x = v`, `x += v`, `x++`."""
+    if s.get("k") in ("assign", "assignx"):
+        return s.get("target") or {}
+    if s.get("k") == "unary" and s.get("op") in _STEPS:
+        return s.get("e") or {}
+    return None
+
+
+def _creates(value, obj: str) -> bool:
+    """Does `obj[key] = value` only make sure that there is something to walk into?"""
+    if not isinstance(value, dict):
+        return False
+    k = value.get("k")
+    if k in ("obj", "arr"):
+        return True
+    if k == "member":
+        return (value.get("obj") or {}).get("id") == obj and _computed(value) is not None
+    if k == "bin" and value.get("op") in ("||", "??"):
+        return _creates(value.get("l"), obj) and _creates(value.get("r"), obj)
+    if k == "cond":
+        return _creates(value.get("then"), obj) and _creates(value.get("else"), obj)
+    return False
+
+
+def _reduce_walk(functions: dict, call) -> Optional[tuple]:
+    """(the path, where it starts, the callback, whether the callback writes) when `call` is a `reduce`
+    that goes down an object by the names of the path."""
+    callee = call.get("callee") or {}
+    args = call.get("args") or []
+    if call.get("k") != "call" or callee.get("prop") not in ("reduce", "reduceRight") or len(args) < 2 \
+            or args[0].get("k") != "func":
+        return None
+    fn = functions.get(args[0].get("ref"))
+    if fn is None or len(fn.params) < 2 or not fn.params[0].name or not fn.params[1].name:
+        return None
+    held, key = fn.params[0].name, fn.params[1].name
+    nodes = list(_walk(fn.body))
+    if not any((r.get("obj") or {}).get("id") == held and _mentions(_computed(r), {key})
+               for s in nodes if s.get("k") == "return" for r in _reads_of(s.get("e"))):
+        return None
+    writes = False
+    for s in nodes:
+        target = _assigned_to(s)
+        if target and target.get("k") == "member" and (target.get("obj") or {}).get("id") == held \
+                and _mentions(_computed(target), {key}) and not _creates(s.get("value"), held):
+            writes = True
+    return callee.get("obj") or {}, args[1], fn, writes
+
+
+def _walked(functions: dict, fn) -> dict:
+    """{name: the `reduce` walk whose result it is} of one function."""
+    out = {}
+    for s in _walk(fn.body):
+        if s.get("k") == "var" and s.get("name"):
+            name, value = s["name"], s.get("init")
+        elif s.get("k") in ("assign", "assignx") and (s.get("target") or {}).get("k") == "name":
+            name, value = s["target"].get("id"), s.get("value")
+        else:
+            continue
+        found = _reduce_walk(functions, _unwrapped(value))
+        if found:
+            out[name] = found
+    return out
+
+
 def _aliased_writes(fn) -> dict:
     """{id of a read `x[key]`: _Write}: the object read is kept in a name that is then written into."""
     reads, writes = {}, {}
@@ -685,8 +757,7 @@ def _aliased_writes(fn) -> dict:
         k = s.get("k")
         if k == "var" and s.get("name"):
             reads.setdefault(s["name"], []).extend(_reads_of(s.get("init")))
-        elif k in ("assign", "assignx"):
-            target = s.get("target") or {}
+        elif (target := _assigned_to(s)) is not None:
             if target.get("k") == "name":
                 reads.setdefault(target.get("id"), []).extend(_reads_of(s.get("value")))
                 continue
@@ -785,6 +856,73 @@ def _merge_of(model, rel: str, fn, functions: list) -> Optional[_Merge]:
     return None
 
 
+class _Setter(NamedTuple):
+    target: int  # the parameter that is written into
+    keys: int  # the parameter that holds the path
+    doubts: tuple
+    inside: frozenset
+
+
+def _setter_of(model, rel: str, fn, functions: list) -> Optional[_Setter]:
+    """Is `fn` a recursive write along a path that one of its parameters holds?"""
+    if not fn.name or len(fn.params) < 2:
+        return None
+    inner = [f for f in functions if f.id != fn.id and fn.line <= f.line and (f.end_line or f.line) <= (fn.end_line or fn.line)]
+    nodes = [n for f in (fn, *inner) for n in _walk(f.body)]
+    calls = [n for n in nodes if n.get("k") == "call"
+             and fn.name in ((n.get("callee") or {}).get("id"), (n.get("callee") or {}).get("prop"))]
+    if not calls:
+        return None
+    for keys, path in enumerate(fn.params):
+        if not path.name:
+            continue
+        names: dict = {}  # a name taken from the path -> is it plainly one of its parts
+        for n in nodes:
+            if n.get("k") != "var" or not _mentions(n.get("init"), {path.name, *names}):
+                continue
+            init = n.get("init") or {}
+            items = (n.get("pattern") or {}).get("items") or []
+            if n.get("name"):
+                names[n["name"]] = init.get("k") == "member" and init.get("prop") is None \
+                    or (init.get("callee") or {}).get("prop") in ("shift", "pop", "at")
+            elif items and items[0].get("k") == "name":
+                names[items[0].get("id")] = True
+        sources = {path.name, *names}
+        for index, param in enumerate(fn.params):
+            if index == keys or not param.name:
+                continue
+            target = param.name
+
+            def by_path(member, held):
+                return member.get("k") == "member" and (member.get("obj") or {}).get("id") in held \
+                    and _mentions(_computed(member), sources)
+
+            into = {n["name"] for n in nodes if n.get("k") == "var" and n.get("name")
+                    and any(by_path(r, {target}) for r in _reads_of(n.get("init")))}
+            down = any(by_path(d, {target}) or d.get("k") == "name" and d.get("id") in into
+                       for c in calls for a in (c.get("args") or [])[index:index + 1] for d in _walk(a))
+            if not down:
+                continue
+            used = []
+            for n in nodes:
+                t = _assigned_to(n)
+                if t and by_path(t, {target} | into) and not _creates(n.get("value"), t["obj"].get("id")):
+                    used.append(_computed(t))
+            if not used:
+                continue
+            doubts = []
+            for key in {render(k) for k in used}:
+                check = _key_check(model, rel, [fn, *inner], key, fn.end_line or fn.line, True)
+                if check == "refused":
+                    return None
+                if check == "checked":
+                    doubts.append("the recursive setter looks at the key; what that refuses is not proven")
+                if not names.get(key) and not any(k.get("k") == "member" and render(k) == key for k in used):
+                    doubts.append("how the key is taken from the path is not proven")
+            return _Setter(index, keys, tuple(dict.fromkeys(doubts)), frozenset(f.id for f in (fn, *inner)))
+    return None
+
+
 def _is_rest(model, rel: str, fn, name: str) -> bool:
     text = " ".join(read_lines(model, rel)[fn.line - 1:fn.line + 1])
     return bool(re.search(r"\.\.\.\s*" + re.escape(name) + r"\b", text))
@@ -813,6 +951,11 @@ class _Calls(Calls):
         super().check_sinks(frame, state, e, fnv, recv, prop, args, name)
         holder = (e.get("callee") or {}).get("obj")
         written = e.get("args") or []
+        walk = _reduce_walk(self.solver.functions(frame.rel), e)
+        if walk and walk[3]:
+            path, start, callback, _ = walk
+            write = _Write(path, True, None, start, (callback.id,))
+            self.solver.key_sink(frame, state, write, e.get("line", 0))
         if prop in ("test", "exec") and args:
             pattern, value = _pattern_of(self.model, frame.rel, holder), args[0]
         elif prop in _APPLIED and written and recv is not None:
@@ -837,6 +980,14 @@ class _Calls(Calls):
             target = written[0] if merge.index and written else None
             self.solver.own[rel, line] = (merge, target)
             self.handle(frame, key, MERGE_OWN, rel, line, _objects(value), frozenset(merge.doubts), report=False)
+        setter = self.solver.setters.get(fid)
+        if setter is not None and frame.fn.id not in setter.inside and len(args) > max(setter.target, setter.keys):
+            rel = frame.rel
+            key = (rel, line, e.get("col"), PATH_OWN.rule, PATH_OWN.kind, PATH_OWN, 0)
+            written = e.get("args") or []
+            self.solver.own[rel, line] = (setter, written[setter.target] if setter.target < len(written) else None)
+            self.handle(frame, key, PATH_OWN, rel, line, V.flat(args[setter.keys]), frozenset(setter.doubts),
+                        report=False)
         return super().apply(frame, state, fid, args, line, name, e)
 
 
@@ -849,16 +1000,49 @@ class _Solver(taint.Solver):
         self.own: dict = {}  # (file, line) -> (_Merge, the target argument)
         self.aliased: dict = {}  # function id -> _aliased_writes
         self.merges = {}
+        self.setters = {}
+        self.walked: dict = {}  # function id -> _walked
+        self.by_file: dict = {}  # file -> {function id: function}
         for rel, f in model.ir.items():
             for fn in f.functions:
                 found = _merge_of(model, rel, fn, f.functions)
                 if found:
                     self.merges[fn.id] = found
+                elif found := _setter_of(model, rel, fn, f.functions):
+                    self.setters[fn.id] = found
+
+    def functions(self, rel: str) -> dict:
+        if rel not in self.by_file:
+            self.by_file[rel] = {fn.id: fn for fn in self.model.ir[rel].functions}
+        return self.by_file[rel]
+
+    def written(self, frame, state, target, line):
+        """A member is changed: which keys on the way to it pick the object that is changed."""
+        for write in _nested_keys(target):
+            self.key_sink(frame, state, write, line)
+        e, level = _unwrapped(target.get("obj")), 0
+        while e.get("k") == "member":
+            e, level = _unwrapped(e.get("obj")), level + 1
+        if e.get("k") == "name":
+            fid = frame.fn.id
+            if fid not in self.walked:
+                self.walked[fid] = _walked(self.functions(frame.rel), frame.fn)
+            walk = self.walked[fid].get(e.get("id"))
+        else:
+            walk = _reduce_walk(self.functions(frame.rel), e)
+        if walk:
+            path, start, callback, _ = walk
+            last = None if level else _last_prop(target)
+            self.key_sink(frame, state, _Write(path, True, last, start, (callback.id,)), line)
+
+    def expression(self, frame, state, e):
+        if e.get("k") == "unary" and e.get("op") in _STEPS and (e.get("e") or {}).get("k") == "member":
+            self.written(frame, state, e["e"], e.get("line", 0))
+        return super().expression(frame, state, e)
 
     def assign(self, frame, state, target, value_expr, op, line):
         if isinstance(target, dict) and target.get("k") == "member":
-            for write in _nested_keys(target):
-                self.key_sink(frame, state, write, line)
+            self.written(frame, state, target, line)
         return super().assign(frame, state, target, value_expr, op, line)
 
     def read_member(self, frame, state, e):
@@ -917,10 +1101,11 @@ def _judge_key(model, solver, flow) -> Optional[list]:
             continue
         if _excluded(_declared(model, flow.file, write.key)):
             continue
-        check = _key_check(model, flow.file, functions, key, flow.line, write.deep)
+        others = [fn for fn in model.ir[flow.file].functions if fn.id in write.also]
+        check = _key_check(model, flow.file, [*functions, *others], key, flow.line, write.deep)
         if check == "refused":
             continue
-        doubts = []
+        doubts = list(write.why)
         if check == "checked":
             doubts.append("the key is checked; whether that refuses `__proto__` and `constructor` is not proven")
         if _null_prototype(model, flow.file, write.root):
@@ -934,11 +1119,13 @@ def _judge_key(model, solver, flow) -> Optional[list]:
 
 
 def _judge_merge(model, solver, flow) -> Optional[tuple]:
-    if flow.sink == MERGE_OWN:
+    if flow.sink in (MERGE_OWN, PATH_OWN):
         merge, target = solver.own.get((flow.file, flow.line), (None, None))
         doubts = []
         if target is not None and _null_prototype(model, flow.file, target):
             doubts.append("the object merged into has no prototype")
+        if flow.sink == PATH_OWN:
+            return doubts, "a recursive setter in this code that follows every name of a path"
         return doubts, "a recursive merge in this code that copies every key"
     package, ranges = VULNERABLE[flow.sink.symbol]
     doubts = []
@@ -1118,6 +1305,8 @@ def _sink_text(flow) -> str:
         return "the key of a nested write"
     if flow.sink == MERGE_OWN:
         return "a recursive merge"
+    if flow.sink == PATH_OWN:
+        return "a recursive setter"
     return "a regular expression"
 
 
@@ -1143,7 +1332,7 @@ def findings_of(model, routes: list, solver) -> list:
         if flow.sink.symbol == "node:v8#deserialize":
             severity = "medium"
         described = flow
-        if flow.sink in (KEY, MERGE_OWN, PATTERN):
+        if flow.sink in (KEY, MERGE_OWN, PATH_OWN, PATTERN):
             steps = [s for s in flow.steps if not s[2].startswith("reaches `")]
             described = Flow(Sink("global:" + _sink_text(flow), rule=rule), file, line, flow.source, steps)
         text = _describe(described, certain, doubts, others)
