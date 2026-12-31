@@ -343,6 +343,48 @@ more time, at least 5 seconds, over all such methods): sinks that walk reaches
 are REVIEW, sinks behind calls not yet analysed are not reported, and the note
 counts the unfinished methods.
 
+## Resource, business flow and consumption rules
+
+Request values are followed inside one method and one call away from a route handler.
+
+| Id | Reports | REVIEW when |
+|---|---|---|
+| JAVA-RES-001 | A production body or upload size of -1 or over 1 GB in the config. Framework defaults are bounded and not reported. | The value is the default of a placeholder. |
+| JAVA-RES-002 | Login, token, password reset or one-time code endpoints and no rate limit, CAPTCHA or lockout anywhere. One per module. | Always. |
+| JAVA-DES-001 | Signup, checkout, payment, coupon or invite endpoints and no rate limit or CAPTCHA. One per module. A lockout does not count for these. Logins are reported once, by RES-002. | Always. |
+| JAVA-RES-003 | A PageRequest size from the request with no upper bound; a huge page-size setting or default; findAll() returned by an API route (at most 3 per module); GraphQL with no depth or complexity limit. | Always. |
+| JAVA-RES-004 | A request value used as a pattern, or a pattern such as (a+)+ applied to a request value. | The value is checked or wrapped first, comes through another method, or the pattern shape is not proven exponential. |
+| JAVA-RES-006 | A zip or gzip from the request unpacked with no count of bytes or entries. | Always. |
+| JAVA-CONSUME-001 | A RestTemplate, HttpClient, WebClient or RestClient response body that reaches SQL text, a command, a file path or an HTML response in the same method. | Always. |
+| JAVA-CONSUME-002 | Redirect.ALWAYS, LaxRedirectStrategy, or redirect following switched on explicitly. | The setting is a plain true, or the type is not proven. |
+
+What can be missed or suppressed:
+
+- Limits at a proxy, gateway outside the project or WAF cannot be seen. A name silences RES-002 and DES-001
+  (for the whole project) only when its words say rate limit, throttle, CAPTCHA, login attempts or
+  lockout, or it is a Bucket4j type, and it is in use: an annotation; a login or flow handler or one call away from it; a filter,
+  interceptor, aspect or authentication handler; web.xml; a gateway or bucket4j filter setting. Whether it
+  covers the endpoint is not checked. Other such names are listed in the finding. A limiter reached only
+  through two or more calls is listed, not trusted.
+- Login through web.xml form login or HTTP Basic alone is not counted as a login endpoint.
+- A login counter kept with Redis in a class or method whose name does not say login or auth, and a
+  lockout written in an ApplicationListener for failed logins, are not recognised: RES-002 is still reported.
+- A page size counts as capped only when an upper bound is seen (an if, a loop, Math.min, @Max, a project
+  method that does one of these) or a method that cannot be read is named clamp, cap, limit or restrict.
+  Any other wrapper is REVIEW.
+- A page size changed by another method, or a value passed through two or more methods, is not followed.
+- Paging helpers other than PageRequest (PageHelper and similar), and URL reads through library calls
+  such as ImageIO.read(url), are not checked.
+- RES-006 follows an upload copied or written to a file inside one method only. A file written by one
+  method and opened by another is not followed.
+- RES-004 does not report a value whose type is a number, id or enum. A restricted or unknown type is REVIEW.
+  split, replaceAll and matches on a receiver of unknown type (other than a lambda parameter) are not checked.
+- CONSUME-001 follows a StringBuilder that took the value, not other containers.
+- Any comparison of a count or size silences RES-006, without proof that it stops the read.
+- Exponential patterns built from overlapping alternatives, such as (a|aa)+, are not detected.
+- Body limits set in Java code are not checked, and neither are unresolved placeholders.
+- A response returned to the client as JSON, or passed to another method first, is not followed.
+
 ## Logging and error handling
 
 These rules run on every Java project. Most look inside one method only.
@@ -363,6 +405,7 @@ These rules run on every Java project. Most look inside one method only.
 Real gaps, not built this session, worth knowing about explicitly rather
 than assuming silence means "clean":
 
+- **Timeouts** -- network calls without a timeout are not checked.
 - **Custom authorization checks (the tree-sitter engine)** -- a route that
   rests on a custom `AuthorizationManager` (`access(...)`), an
   `AccessDecisionVoter`, a bean check (`@PreAuthorize("@bean.check(#id)")`)
