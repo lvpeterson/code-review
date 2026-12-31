@@ -26,6 +26,7 @@ class Trace(NamedTuple):
     shape: str = ANY
     steps: tuple = ()
     doubts: frozenset = frozenset()
+    whole: bool = False  # a parameter, or a named property of one, handed on as it is: nothing was made of it
 
     @property
     def key(self):
@@ -48,7 +49,11 @@ def better(a: Trace, b: Trace) -> Trace:
 
 def add(into: dict, t: Trace) -> None:
     old = into.get(t.key)
-    into[t.key] = t if old is None else better(old, t)
+    if old is None:
+        into[t.key] = t
+        return
+    best = better(old, t)
+    into[t.key] = best if old.whole == t.whole or not best.whole else best._replace(whole=False)
 
 
 class Val:
@@ -109,7 +114,7 @@ def _merged(traces: dict) -> dict:
         old = out.get(src)
         clean = t.clean if old is None else t.clean & old.clean
         first = t if old is None else better(old, t)
-        out[src] = first._replace(src=src, path=(), clean=clean, shape=ANY, doubts=first.doubts | {MERGED})
+        out[src] = first._replace(src=src, path=(), clean=clean, shape=ANY, whole=False, doubts=first.doubts | {MERGED})
     return {t.key: t for t in out.values()}
 
 
@@ -191,7 +196,7 @@ def member(v: Val, name: str) -> Val:
             elif t.src[0] == "s" and not t.doubts and name != "*" and t.src[1].count(".") < MAX_PATH:
                 text = f"{t.src[1]}.{name}"
                 t = t._replace(src=("s", text), source=t.source[:2] + (text,))
-            add(traces, t._replace(shape=TEXT if t.shape in (STRMAP, TEXT) else ANY))
+            add(traces, t._replace(shape=TEXT if t.shape in (STRMAP, TEXT) else ANY, whole=t.whole and name != "*"))
         syms = frozenset((spec, path + (name,)) for spec, path in v.syms if len(path) < MAX_PATH)
         got = Val(traces, None if name == "length" else v.unk, syms=syms)
     return join(got, extra) if extra is not None else got
@@ -202,16 +207,41 @@ def elements(v: Val) -> Val:
     if v.fields is not None:
         got = join_all(v.fields.values())
         if not v.closed:
-            got = join(got, Val(v.traces, v.unk))
+            got = join(got, Val(_one_of(v.traces), v.unk))
         return got
     if v.obj is not None:
         traces, unk = flatten(v)
         return Val(traces, unk)
-    return Val(dict(v.traces), v.unk)
+    return Val(_one_of(v.traces), v.unk, funcs=v.funcs, syms=v.syms, cls=v.cls)
 
 
-def flatten(v: Val, depth: int = 0) -> tuple[dict, str | None]:
+def _one_of(traces: dict) -> dict:
+    """The traces of one element: of a parameter, the caller knows which elements there are."""
+    out: dict = {}
+    for t in traces.values():
+        if t.src[0] == "p" and len(t.path) < MAX_PATH and t.shape not in (TEXT, STRMAP):
+            t = t._replace(path=t.path + ("*",))
+        elif t.whole:
+            t = t._replace(whole=False)
+        add(out, t)
+    return out
+
+
+def _used(traces: dict) -> dict:
+    """The traces of something made of the values; see `Trace.whole`."""
+    if not any(t.whole for t in traces.values()):
+        return traces
+    return {k: t._replace(whole=False) if t.whole else t for k, t in traces.items()}
+
+
+def flatten(v: Val) -> tuple[dict, str | None]:
     """(traces, why unknown) of everything in `v`, its properties included."""
+    traces, unk = everything_in(v)
+    return _used(traces), unk
+
+
+def everything_in(v: Val, depth: int = 0) -> tuple[dict, str | None]:
+    """As `flatten`, for a value that is only handed on."""
     if v.obj is not None:
         v = join(v.obj.whole(), v.with_(obj=None))
     if v.fields is None:
@@ -219,7 +249,7 @@ def flatten(v: Val, depth: int = 0) -> tuple[dict, str | None]:
     traces, unk = dict(v.traces), v.unk
     if depth < MAX_DEPTH:
         for f in v.fields.values():
-            more, why = flatten(f, depth + 1)
+            more, why = everything_in(f, depth + 1)
             unk = unk or why
             for t in more.values():
                 add(traces, t)
@@ -274,7 +304,7 @@ def clean(v: Val, kinds) -> Val:
 
 def reshape(v: Val, shape: str, only: str | None = None) -> Val:
     """`v` parsed or built into something of `shape`; `only` limits which traces change."""
-    return map_traces(v, lambda t: t._replace(shape=shape) if only is None or t.shape == only else t)
+    return map_traces(v, lambda t: t._replace(shape=shape, whole=False) if only is None or t.shape == only else t)
 
 
 def as_text(v: Val) -> Val:
@@ -309,12 +339,13 @@ def signature(v: Val, depth: int = 0):
     fields = None
     if v.fields is not None and depth < MAX_DEPTH:
         fields = tuple(sorted((k, signature(f, depth + 1)) for k, f in v.fields.items()))
-    return (frozenset((t.key, len(t.doubts)) for t in v.traces.values()), v.unk is None, fields,
+    return (frozenset((t.key, len(t.doubts), t.whole) for t in v.traces.values()), v.unk is None, fields,
             v.funcs, v.syms, v.cls, v.obj is not None)
 
 
-def substitute(v: Val, fid: str, args: list, depth: int = 0, pick=lambda a: a) -> Val:
-    """`v` of function `fid` seen by a caller that passes `args`; `pick` is what counts of each argument."""
+def substitute(v: Val, fid: str, args: list, depth: int = 0, pick=lambda a, whole: a) -> Val:
+    """`v` of function `fid` seen by a caller that passes `args`; `pick` is what counts of each argument,
+    given whether the function hands the argument on as it is."""
     own = [t for t in v.traces.values() if t.src[0] == "p" and t.src[1] == fid]
     fields = v.fields
     if fields is not None and depth < MAX_DEPTH:
@@ -325,8 +356,8 @@ def substitute(v: Val, fid: str, args: list, depth: int = 0, pick=lambda a: a) -
     def arg(t):
         a = args[t.src[2]] if t.src[2] < len(args) else CONST
         for name in t.path:
-            a = member(a, name)
-        return pick(a)
+            a = elements(a) if name == "*" else member(a, name)
+        return pick(a, t.whole and t.shape == ANY)
 
     if len(v.traces) == 1 and v.fields is None and v.unk is None:
         t = own[0]
@@ -338,12 +369,12 @@ def substitute(v: Val, fid: str, args: list, depth: int = 0, pick=lambda a: a) -
     traces = {k: t for k, t in v.traces.items() if not (t.src[0] == "p" and t.src[1] == fid)}
     out = v.with_(traces=traces, fields=fields)
     for t in own:
-        more, unk = flatten(arg(t))
+        more, unk = everything_in(arg(t))
         got = {}
         for m in more.values():
             add(got, m._replace(clean=m.clean | t.clean, doubts=m.doubts | t.doubts,
                                 shape=t.shape if t.shape != ANY else m.shape,
-                                steps=(m.steps + t.steps)[:MAX_STEPS]))
+                                steps=(m.steps + t.steps)[:MAX_STEPS], whole=m.whole and t.whole))
         for m in got.values():
             add(out.traces, m)
         out.unk = out.unk or unk
