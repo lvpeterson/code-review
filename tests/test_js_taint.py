@@ -317,6 +317,7 @@ def test_unmounted_router_is_review(tmp_path, js_mode):
 
 def test_budget_leaves_a_gap(tmp_path, js_mode, monkeypatch):
     monkeypatch.setattr(taint, "NODE_BUDGET", 5)
+    monkeypatch.setattr(taint, "NODES_EACH", 0)
     model = _model(tmp_path, {"app.js": _app("exec(req.query.c);")})
     taint.flows(model, routes_express.discover(model)[0], SINKS, sanitizers=(), models=())
     assert any("limit" in why for _, _, why in taint.gaps(model))
@@ -882,6 +883,7 @@ def test_merged_values_keep_what_reaches_a_sink(tmp_path, js_mode):
 
 def test_too_much_joining_leaves_a_gap(tmp_path, js_mode, monkeypatch):
     monkeypatch.setattr(taint, "JOIN_BUDGET", 50)
+    monkeypatch.setattr(taint, "JOINS_EACH", 0)
     model = _model(tmp_path, {"app.js": _constraints(20)})
     taint.flows(model, routes_express.discover(model)[0], SINKS, sanitizers=SANITIZERS, models=MODELS)
     assert taint.gaps(model)
@@ -934,3 +936,35 @@ def test_a_package_object_kept_in_a_map_is_not_called_with_the_key(tmp_path, js_
     assert rules("constant", use % "'1 + 1'") == set()
     assert rules("request", use % "req.body.code") == {8}
     assert rules("direct", "app.post('/a', (req, res) => { vm.runInContext(req.body.code, {}); });\n") == {6}
+
+
+def test_joining_what_is_already_there_changes_nothing():
+    from checks.jsengine import taint_values as V
+    t = V.Trace(("p", "f", 0), whole=True)
+    doubted = t._replace(doubts=frozenset(["d"]))
+    whole, part = V.traced(t), V.traced(t._replace(path=("x",)))
+    assert V.join(whole, V.traced(doubted)) is whole
+    assert V.join(V.traced(doubted), whole).traces[t.key].doubts == frozenset()
+    assert not V.join(whole, V.traced(t._replace(whole=False))).traces[t.key].whole
+    assert len(V.join(whole, part).traces) == 2
+    assert V.join(whole, V.unknown("why")).unk == "why"
+    closed = V.Val(fields={"a": whole}, closed=True)
+    assert V.join(closed, V.Val(fields={"a": whole}, closed=True)) is closed
+    assert "b" in V.join(closed, V.Val(fields={"a": whole, "b": part}, closed=True)).fields
+    assert not V.join(closed, V.Val(fields={"a": whole})).closed
+    assert V.join(V.CONST.with_(lit=True), V.CONST.with_(lit=False)).lit is V.NOT_LITERAL
+
+
+def test_functions_that_call_each_other_with_nested_options_settle(tmp_path, js_mode, monkeypatch):
+    monkeypatch.setattr(taint, "MAX_WALKS", 25)
+    names = [f"m{i}" for i in range(8)]
+    calls = "".join(f"    if (o.x{i}) this.{n}(d.k{i}, {{ all: o, more: o?.more?.[d.k{i}], on: (p) => o.on(p) }});\n"
+                    for i, n in enumerate(names))
+    methods = "".join(f"  {n}(d, o) {{\n    this.last{i} = o;\n{calls}    cp.exec(o.cmd);\n  }}\n" for i, n in enumerate(names))
+    code = ("const express = require('express');\nconst cp = require('child_process');\nconst app = express();\n"
+            f"class S {{\n{methods}}}\napp.post('/a', (req, res) => {{ new S().m0(req.body, {{ cmd: req.body.c }}); }});\n")
+    model = _model(tmp_path, {"a.js": code})
+    routes, _ = routes_express.discover(model)
+    from checks.jsengine.taint_tables import SINKS
+    assert any(f.source for f in taint.flows(model, routes, SINKS))
+    assert not taint.gaps(model)

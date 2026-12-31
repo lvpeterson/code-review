@@ -682,7 +682,8 @@ class Calls:
         for cell, value in list(summary.writes.items()):
             value = V.substitute(value, fid, given)
             solver.write_cell(cell, value)
-            solver.keep_write(frame, cell, value)
+            # it goes on to the callers of the callers: a large one is not worth every step of the way
+            solver.keep_write(frame, cell, V.coarser(value) if V.weight(value) > V.HANDED_WEIGHT else value)
         for (index, path), value in list(summary.param_writes.items()):
             holders = e.get("args") or []
             if index < len(holders) and holders[index].get("k") in ("name", "member"):

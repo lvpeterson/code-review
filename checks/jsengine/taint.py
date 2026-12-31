@@ -10,7 +10,6 @@ says why; a sink whose value is neither constant nor traced is reported without 
 """
 from __future__ import annotations
 
-from heapq import heappop, heappush
 
 from checks.jsengine import project
 from checks.jsengine import taint_doubts as D
@@ -24,8 +23,10 @@ from checks.jsengine.taint_guards import narrow, path_of
 from checks.jsengine.ir import _walk
 
 MAX_WALKS = 40  # walks of one function before the fixed point gives up on it
-NODE_BUDGET = 4_000_000  # expressions and statements evaluated for one project
+COARSE_WALKS = 10  # after so many its values are kept less precise, so that they settle
+NODE_BUDGET = 4_000_000  # expressions and statements evaluated for one project; more for a very large one
 JOIN_BUDGET = 40_000_000  # traces joined, whatever the number of nodes
+NODES_EACH, JOINS_EACH = 400, 4_000  # and this much for each function, where that is more
 MAX_EXPR_DEPTH = 120
 MAX_FLOWS_PER_SITE = 20
 _TURNS = {1: 6, 2: 2}  # walks of a loop body, by how deeply it is nested
@@ -46,7 +47,7 @@ class Summary:
 
     def signature(self):
         return (V.signature(self.ret),
-                frozenset((k, V.signature(r[3]), len(r[4])) for k, r in self.records.items()),
+                frozenset((k, V.signature(r[3]), bool(r[4])) for k, r in self.records.items()),
                 frozenset((k, V.signature(v)) for k, v in self.writes.items()),
                 frozenset((k, V.signature(v)) for k, v in self.param_writes.items()), self.throws)
 
@@ -118,7 +119,11 @@ class Solver:
         self.gaps: dict = {}
         self.collect = False
         self.nodes = 0
-        self.join_limit = V.Work.done + JOIN_BUDGET
+        self.walks: dict = {}  # function id -> how often the fixed point walked it
+        functions = len(self.program.functions)
+        self.node_limit = max(NODE_BUDGET, NODES_EACH * functions)
+        self.join_budget = max(JOIN_BUDGET, JOINS_EACH * functions)
+        self.join_limit = V.Work.done + self.join_budget
         self.queue: list = []  # positions in `order`
         self.queued: set = set()
         self.order = self.program.order()
@@ -133,7 +138,7 @@ class Solver:
     def queue_up(self, fid):
         if fid not in self.queued and fid in self.program.functions:
             self.queued.add(fid)
-            heappush(self.queue, self.position[fid])
+            self.queue.append(self.position[fid])
 
     def hand_on(self, key, syms):
         if not syms <= self.handed.get(key, frozenset()):
@@ -142,7 +147,7 @@ class Solver:
 
     def solve(self):
         order = self.order
-        walks: dict = {}
+        walks = self.walks
         try:
             # module bodies once first, for the names they set up
             for rel in sorted(self.model.ir):
@@ -151,13 +156,17 @@ class Solver:
             for fid in order:
                 self.queue_up(fid)
             while self.queue:
-                fid = order[heappop(self.queue)]
-                self.queued.discard(fid)
-                walks[fid] = walks.get(fid, 0) + 1
-                if walks[fid] > MAX_WALKS:
-                    self.gap(fid, "the values did not settle; flows through this function may be missing")
-                    continue
-                self.walk(fid)
+                # in rounds: what changes meanwhile is taken together, or functions that call each other
+                # are walked again for every single change
+                batch, self.queue = sorted(self.queue), []
+                for at in batch:
+                    fid = order[at]
+                    self.queued.discard(fid)
+                    walks[fid] = walks.get(fid, 0) + 1
+                    if walks[fid] > MAX_WALKS:
+                        self.gap(fid, "the values did not settle; flows through this function may be missing")
+                        continue
+                    self.walk(fid)
             self.collect = True
             for fid in order:
                 self.walk(fid)
@@ -167,8 +176,8 @@ class Solver:
                 self.gap(fid, "the work limit of the data-flow analysis was reached; this function was not followed")
             if not self.collect:  # what is known so far is still reported
                 self.collect = True
-                self.nodes = -NODE_BUDGET // 4
-                self.join_limit = V.Work.done + JOIN_BUDGET // 4
+                self.nodes = -self.node_limit // 4
+                self.join_limit = V.Work.done + self.join_budget // 4
                 try:
                     for fid in order:
                         self.walk(fid)
@@ -182,7 +191,7 @@ class Solver:
 
     def tick(self, n=1):
         self.nodes += n
-        if self.nodes > NODE_BUDGET or V.Work.done > self.join_limit:
+        if self.nodes > self.node_limit or V.Work.done > self.join_limit:
             raise _Budget()
 
     def read_cell(self, frame, key) -> V.Val:
@@ -234,6 +243,13 @@ class Solver:
                 for k, v in source.items():
                     target[k] = V.join(target[k], v) if k in target else v
             new.throws = new.throws or old.throws
+        if self.walks.get(fid, 0) > COARSE_WALKS:
+            new.ret = V.coarser(new.ret)
+            for k, r in new.records.items():
+                new.records[k] = r[:3] + (V.coarser(r[3]),) + r[4:]
+            for target in (new.writes, new.param_writes):
+                for k, v in target.items():
+                    target[k] = V.coarser(v)
         self.summaries[fid] = new
         if old is None or old.signature() != new.signature():
             for reader in self.readers.get(("fn", fid), ()):

@@ -14,6 +14,8 @@ MAX_FIELDS = 40
 MAX_DEPTH = 4
 MAX_WEIGHT = 150  # traces and properties in one value; a heavier one is made coarser
 
+HANDED_WEIGHT = 30  # the same for what a function stores elsewhere, on its way to the callers of its callers
+
 ANY, STRMAP, TEXT = "any", "strmap", "text"  # shape: anything | object of strings | a string
 NOT_LITERAL = object()
 
@@ -120,6 +122,8 @@ def _merged(traces: dict) -> dict:
 
 def coarser(v: Val) -> Val:
     """`v` with its properties kept one level deep and its traces merged: nothing in it is lost."""
+    if v.coarse:
+        return v
     def leaf(f):
         traces, unk = flatten(f)
         return f.with_(traces=_merged(traces), unk=unk or MERGED, fields=None, closed=False, lit=NOT_LITERAL)
@@ -138,6 +142,10 @@ def join(a: Val, b: Val, depth: int = 0) -> Val:
     if _empty(a):
         return b
     if _empty(b):
+        return a
+    if depth == 0 and a.coarse and not b.coarse:
+        b = coarser(b)
+    if _covers(a, b):
         return a
     traces = dict(a.traces)
     Work.done += 1 + len(traces) + len(b.traces)
@@ -164,6 +172,25 @@ def join(a: Val, b: Val, depth: int = 0) -> Val:
     if depth == 0 and (a.coarse or b.coarse or weight(out) > MAX_WEIGHT):
         return coarser(out)
     return out
+
+
+def _covers(a: Val, b: Val) -> bool:
+    """Does joining `b` into `a` add nothing? So it is for most joins of the fixed point. Another way to the
+    same trace adds nothing either, unless it is proven and the known one is not."""
+    if a is b:
+        return True
+    if (b.coarse and not a.coarse or b.unk and not a.unk or a.closed and not b.closed or b.obj and not a.obj
+            or a.lit is not NOT_LITERAL and a.lit != b.lit or (a.fields is None) != (b.fields is None)
+            or not (b.funcs <= a.funcs and b.syms <= a.syms and b.cls <= a.cls)):
+        return False
+    Work.done += 1 + len(b.traces)
+    for key, t in b.traces.items():
+        old = a.traces.get(key)
+        if old is None or old is not t and (old.whole and not t.whole or old.doubts and not t.doubts):
+            return False
+    if a.fields is None:
+        return True
+    return a.fields.keys() == b.fields.keys() and all(_covers(f, b.fields[k]) for k, f in a.fields.items())
 
 
 def _empty(v: Val) -> bool:
@@ -339,7 +366,7 @@ def signature(v: Val, depth: int = 0):
     fields = None
     if v.fields is not None and depth < MAX_DEPTH:
         fields = tuple(sorted((k, signature(f, depth + 1)) for k, f in v.fields.items()))
-    return (frozenset((t.key, len(t.doubts), t.whole) for t in v.traces.values()), v.unk is None, fields,
+    return (frozenset((t.key, bool(t.doubts), t.whole) for t in v.traces.values()), v.unk is None, fields,
             v.funcs, v.syms, v.cls, v.obj is not None)
 
 
