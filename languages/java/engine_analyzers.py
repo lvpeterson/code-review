@@ -17,7 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from checks.javaengine import (entry_points, frameworks, project, routes_jaxrs, routes_servlet,
-                               routes_spring, rules_auth, rules_coverage, rules_resources,
+                               routes_spring, rules_auth, rules_coverage, rules_errors, rules_resources,
                                rules_taint)
 from checks.javaengine.findings import java_finding
 from core.base import BaseFrameworkAnalyzer
@@ -34,6 +34,7 @@ _NOT_SPRING = ("Only routes, authentication and injection (SQL, command, path, S
 RULE_MODULES: tuple = (
     ("rules_resources", rules_resources.check,
      "the resource, business-flow and external-response findings are missing"),
+    ("rules_errors", rules_errors.check, "no logging or error handling finding was checked"),
 )
 
 
