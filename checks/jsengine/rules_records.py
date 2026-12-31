@@ -17,7 +17,7 @@ import re
 from typing import NamedTuple, Optional
 
 from checks.jsengine.bindings import resolve_function, resolve_value
-from checks.jsengine.common import read_lines
+from checks.jsengine.common import is_test_file, read_lines
 from checks.jsengine.exprs import pattern_names, text as render
 from checks.jsengine.findings import js_finding
 from checks.jsengine.handlers import resolve_handler
@@ -86,6 +86,10 @@ def _links(call) -> list:
     return out
 
 
+# a string is kept, so that the `//` of an address in it starts no comment
+_COMMENT = re.compile(r"""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*[\s\S]*?\*/""")
+
+
 # -- the code ---------------------------------------------------------------------
 
 class Code:
@@ -103,6 +107,7 @@ class Code:
         self._fields: dict = {}
         self._targets: dict = {}
         self._text = None
+        self._settings = None
 
     def rel(self, fn) -> str:
         return self.program.functions[fn.id][0]
@@ -116,6 +121,13 @@ class Code:
         if self._text is None:
             self._text = "\n".join(self.text(r) for r in sorted(self.model.ir))
         return self._text
+
+    def settings(self) -> str:
+        """The code of the app without its comments and its tests."""
+        if self._settings is None:
+            self._settings = "\n".join(_COMMENT.sub(lambda m: m.group(1) or "", self.text(r))
+                                       for r in sorted(self.model.ir) if not is_test_file(r))
+        return self._settings
 
     def source_of(self, fn) -> str:
         return "\n".join(read_lines(self.model, self.rel(fn))[fn.line - 1:fn.end_line or fn.line])
@@ -577,6 +589,12 @@ def _chain_of(code, fn, call) -> list:
     return best
 
 
+def _on_a_table(links) -> bool:
+    """`knex('users')..` or `..where(..).update(data)`: what `update` is given is the data."""
+    inner = (links[-1].get("callee") or {}) if links else {}
+    return len(links) > 1 and (inner.get("k") == "name" or any(_method(c) in CHAINS | {"orWhere"} for c in links))
+
+
 def _access(code: Code, fn, call: dict) -> Optional[Access]:
     """What the data-layer call does; None when it is none."""
     name, args = _method(call), call.get("args") or []
@@ -589,7 +607,7 @@ def _access(code: Code, fn, call: dict) -> Optional[Access]:
         return Access("write", [], [(a, fn) for a in args[1:]])
     if name in RAW:
         return _sql_access(code, fn, call)
-    if name in CHAINS:
+    if name in CHAINS or name in ("update", "insert") and _on_a_table(_chain_of(code, fn, call)):
         links = _chain_of(code, fn, call)
         names = {_method(c) for c in links}
         keys, data, alternative = [], [], bool(names & {"orWhere", "orWhereIn"})
@@ -603,7 +621,8 @@ def _access(code: Code, fn, call: dict) -> Optional[Access]:
                     keys, alternative = keys + more, alternative or other
             elif _method(c) in ("update", "set", "insert") and given:
                 data.append((given[0], fn))
-        op = "delete" if names & {"del", "delete"} else "write" if names & {"update", "set", "increment"} else "read"
+        op = "delete" if names & {"del", "delete"} else "write" if names & {"update", "set", "increment"} \
+            else "create" if "insert" in names else "read"
         return Access(op, keys, data, alternative)
     if name in SETS:
         if not args:
@@ -662,6 +681,9 @@ def _access(code: Code, fn, call: dict) -> Optional[Access]:
 
 def _is_record(code: Code, fn, e) -> bool:
     """Was `e` loaded or made by a data-layer call?"""
+    if isinstance(e, dict) and e.get("k") == "member":  # `req.user.update(..)`, `await req.user.save()`
+        return any(_method(c) in ("save", "update") and render((c.get("callee") or {}).get("obj") or {}) == render(e)
+                   for c in iter_calls(fn))
     if not isinstance(e, dict) or e.get("k") != "name":
         return False
     found = code.lookup(fn, e.get("id"))
@@ -990,11 +1012,21 @@ def _given(model, rel, fn, args) -> list:
     return out
 
 
+def _unread(code: Code, rel, item) -> bool:
+    """Is this middleware code of the project that could not be read? A package's is not."""
+    if item.get("k") not in ("name", "member", "call"):
+        return False
+    root = re.split(r"[.(]", render(item.get("callee") or item))[0]
+    return not any(n.get("local") == root and not i.spec.startswith((".", "/", "@/", "~"))
+                   for i in code.model.ir[rel].imports for n in i.names)
+
+
 class Entry:
     """A route with the code it runs."""
 
     def __init__(self, code: Code, route):
         self.route = route
+        self.unread = None  # a middleware on the route whose code could not be read
         model = code.model
         self.guard_texts = [*(route.auth_decorators or [])]
         fid = route.meta.get("handler_fid")
@@ -1014,6 +1046,8 @@ class Entry:
                             self.guard_texts += [x.get("v", "") for x in item.get("args") or [] if x.get("k") == "str"]
                         if found and found.fn.id != fid:
                             extra.append(found.fn)
+                        elif not found and item is not (call.get("args") or [])[-1] and _unread(code, rel, item):
+                            self.unread = self.unread or render(item.get("callee") or item)
                     if a.get("k") == "obj":
                         self.guard_texts += [x.get("id", "") for x in _walk(a) if x.get("k") == "name"]
                         extra += [f for f in _given(model, rel, fn, [a]) if f.id != fid]
@@ -1626,6 +1660,20 @@ def _worst(found: list) -> Optional[tuple]:
     return next((f for f in kept if f[0] == _WHOLE), kept[0] if kept else None)
 
 
+def _closed_body(code: Code, route) -> bool:
+    """Does the body schema of this route, at its top level, refuse other fields?"""
+    for fn, call in code.calls_by_line.get((route.file, route.line), ()):
+        for a in call.get("args") or []:
+            got = (fn, a)
+            for key in ("schema", "body", "additionalProperties"):
+                got = _prop(code, got[0], got[1], key)
+                if not got:
+                    break
+            if got and (got[1] or {}).get("v") is False:
+                return True
+    return False
+
+
 class Mass:
     def __init__(self, code: Code, where: Where, entry: Entry):
         self.code, self.where, self.entry = code, where, entry
@@ -1653,10 +1701,14 @@ class Mass:
             if path[0] in ("body", "query", "json", "parseBody", "formData"):
                 if len(path) == 1:
                     return self._validated(fn, e, path[0])
-                if len(path) == 2 and path[0] in ("body", "json") and k == "member" \
-                        and _value_of(code, fn, e)[1] is e and self._object_name(path[1]):
+                # `req.body.user`, `const { user } = req.body`, `const { data } = await req.json()`
+                if len(path) == 2 and path[0] in ("body", "json") and self._object_name(path[1]):
                     return _FILTERED, "an object inside the request body is written whole"
             return None
+        if k == "member" and e.get("prop") in ("data", "value"):
+            f, made = _value_of(code, fn, e.get("obj"))  # `schema.safeParse(req.body).data`
+            if (made or {}).get("k") == "call" and _method(made) in _PARSES:
+                return self.kind(f, made, depth + 1)
         if k == "obj":
             return _worst([self.kind(fn, p.get("value"), depth + 1) for p in e.get("props") or []
                            if p.get("spread") or str(p.get("key", "")).startswith("$")
@@ -1685,8 +1737,12 @@ class Mass:
         what, owner, got = found
         if what == "var":
             for value, keys in got:
-                if keys:  # a field taken out by name
-                    continue
+                if keys:  # a field taken out by name, except what a parse call answers with
+                    made = value or {}
+                    while made.get("k") == "await":
+                        made = made.get("e") or {}
+                    if not (keys[-1] in ("data", "value") and made.get("k") == "call" and _method(made) in _PARSES):
+                        continue
                 inner = self.kind(owner, value, depth + 1)
                 if inner:
                     if any(d.get("k") == "unary" and d.get("op") == "delete"
@@ -1709,6 +1765,8 @@ class Mass:
         code = self.code
         name, args = _method(e), e.get("args") or []
         holder = (e.get("callee") or {}).get("obj") or {}
+        if name == "valid" and render(holder).endswith(".req"):
+            return self._checked_by_route(e)
         targets = code.called(fn, e)
         if targets:
             return _worst([self.kind(t, d["e"], depth + 1) for t in targets for d in _walk(t.body)
@@ -1754,7 +1812,7 @@ class Mass:
                 break
         if not {"object", "strictObject", "looseObject"} & set(chain):
             return None
-        if {"passthrough", "loose", "catchall", "looseObject"} & set(chain):
+        if {"passthrough", "loose", "catchall", "looseObject", "unknown"} & set(chain):
             return False
         root = render((cur or {}).get("callee") or {}).split(".")[0]
         specs = [i.spec for i in code.model.ir[rel].imports for n in i.names if n.get("local") == root]
@@ -1766,6 +1824,54 @@ class Mass:
         if "yup" in specs:
             return "stripUnknown" in given
         return None
+
+    def powers(self, fn, e) -> list:
+        """The fields that give a right, taken from the request one by one."""
+        code, where = self.code, self.where
+        out = []
+        for key, value, f in _props(code, fn, e) or ():
+            if key and _PRIVILEGE.match(key) and (where.client_read(f, value) or "").startswith(
+                    ("req.body", "req.json", "req.query")):
+                out.append(key)
+        f, made = _value_of(code, fn, e)
+        if (made or {}).get("k") != "call":
+            return out
+        args = made.get("args") or []
+        if _method(made) in _PICKERS and args and _body_of(where, f, args[0]):
+            out += [k for a in args[1:] for k in _strings_of(code, f, a) if _PRIVILEGE.match(k)]
+        elif _method(made) in _PARSES and any(_body_of(where, f, a) for a in args):
+            cur, rel = (made.get("callee") or {}).get("obj"), code.rel(f)
+            for _ in range(12):
+                if not isinstance(cur, dict):
+                    break
+                if cur.get("k") == "call" and _method(cur) in ("object", "strictObject", "looseObject"):
+                    given = (cur.get("args") or [{}])[0]
+                    out += [p.get("key") for p in given.get("props") or [] if _PRIVILEGE.match(p.get("key") or "")]
+                    break
+                if cur.get("k") == "name":
+                    found = resolve_value(code.model, rel, cur, f, deep=True)
+                    if not found:
+                        break
+                    cur, rel, f = found
+                    continue
+                cur = (cur.get("callee") or {}).get("obj") if cur.get("k") == "call" else cur.get("obj")
+        return out
+
+    def _checked_by_route(self, call) -> Optional[tuple]:
+        """Hono `c.req.valid('json')`: what the validator on the route lets through."""
+        code, route = self.code, self.entry.route
+        if (call.get("args") or [{}])[0].get("v") not in ("json", "form", "query"):
+            return None
+        for fn, made in code.calls_by_line.get((route.file, route.line), ()):
+            for a in made.get("args") or []:
+                given = a.get("args") or []
+                if a.get("k") == "call" and _method(a).endswith("alidator") and len(given) > 1:
+                    strips = self._strips(fn, given[1], [])
+                    if strips is True:
+                        return None
+                    if strips is False:
+                        return _WHOLE, _OPEN
+        return _FILTERED, "it goes through a validator whose schema could not be read"
 
     def _validated(self, fn, e, part) -> Optional[tuple]:
         """The whole body, after what may have filtered it on the way in."""
@@ -1792,9 +1898,11 @@ class Mass:
             f, cur = given[0]
         schema = route.meta.get("schema")
         if schema and "body" in schema:
-            if re.search(r"additionalProperties\s*:\s*false", code.text(route.source_file)):
+            if _closed_body(code, route):
                 return None
             return _FILTERED, "the route has a body schema, which may remove fields"
+        if self.entry.unread:
+            return _FILTERED, f"`{self.entry.unread}` runs first and its code could not be read"
         guard = next((t for t in self.entry.guard_texts
                       if re.search(r"valid|schema|celebrate|sanitiz|pick|filter|allow", t or "", re.I)), None)
         if guard:
@@ -1816,7 +1924,7 @@ class Mass:
 
     def _pipe(self, fn, param) -> Optional[tuple]:
         code = self.code
-        text = code.text()
+        text = code.settings()
         rel = code.rel(fn)
         type_name = (param.type or "").partition("<")[0].strip()
         if not type_name and param.name:
@@ -1847,19 +1955,31 @@ def _mass(code, schemas, flow, fn, call, access, routes_of) -> list:
     elif call.get("k") == "new":
         receiver = call.get("callee")
     name, traced = schemas.of(fn, receiver)
-    if not name and _is_record(code, fn, receiver):
+    if not name and _is_record(code, fn, receiver) and receiver.get("k") == "name":
         found = code.lookup(fn, receiver.get("id"))
         for value, _ in found[2]:
             for d in _links(value):
                 if not name:
                     name, traced = schemas.of(found[1], (d.get("callee") or {}).get("obj"))
+    if "params" in flow.source[2]:  # the id that picks the record is not what is written
+        return out
+    fixed = _fixed_keys(code, access.data)
+    schema = schemas.get(name)
+    if not schema and receiver and receiver.get("k") == "member" and receiver.get("prop") == "user":
+        schema, name = schemas.get("user"), "User"
     for entry, where in routes_of(flow, fn):
         judge = Mass(code, where, entry)
         got = _worst([judge.kind(f, e) for e, f in access.data])
+        route = entry.route
         if not got:
+            picked = sorted({k for e, f in access.data for k in judge.powers(f, e)} - fixed)
+            if picked and not entry.role_guard() and not _role_checked(where):
+                label = name or render(receiver or {}) or "a record"
+                text = (f"{', '.join(picked)} of {label} is taken from the request body, and no role check was "
+                        f"found on the way, so the client may choose it. Route: {_name(route)}.")
+                out.append((False, "medium", flow.file, flow.line, route, text))
             continue
         kind, why = got
-        route = entry.route
         doubts = [d for d in flow.doubts if "chain of calls" not in d
                   and not (traced and ("is not traced" in d or "may be the same object" in d
                                        or "may be more than one function" in d))
@@ -1869,16 +1989,22 @@ def _mass(code, schemas, flow, fn, call, access, routes_of) -> list:
                   and not ("replaces `ctx.request.body`" in d
                            and not re.search(r"\brequest\.body\s*=(?!=)", code.text()))]
         certain = kind == _WHOLE and not doubts
-        schema = schemas.get(name)
         notes = [why[0].upper() + why[1:]] if why else []
         severity = "medium"
         if schema:
-            powers = sorted(f for f in schema.fields if _PRIVILEGE.match(f))
+            powers = sorted(f for f in schema.fields if _PRIVILEGE.match(f) and f not in fixed)
+            owners = [f for f in schema.fields if _OWNER_FIELD.search(f) and f not in fixed]
             if powers:
                 severity = "high"
                 notes.append(f"The model declares {', '.join(powers)}, which the client can then set")
+            elif schema.fields and not owners:
+                certain = False
+                notes.append("No field that gives a right or names an owner was found in the schema")
             if schema.library == "mongoose":
                 notes.append("Mongoose strict mode drops only fields the schema does not declare")
+        if receiver and receiver.get("k") == "member" and receiver.get("prop") == "user":
+            certain = False  # it is saved, so it is taken for a record; what made it was not read
+            notes.append(f"What `{render(receiver)}` is could not be read")
         if _state(route) == "unprotected":
             notes.append("The route has no login (JS-AUTHZ-001)")
         if not certain and doubts and kind == _WHOLE:
@@ -1891,6 +2017,87 @@ def _mass(code, schemas, flow, fn, call, access, routes_of) -> list:
         if notes:
             text += " " + ". ".join(notes) + "."
         out.append((certain, severity, flow.file, flow.line, route, text))
+    return out
+
+
+def _fixed_keys(code, data) -> set:
+    """The fields the code writes itself after the request: `{ ...req.body, role: 'user' }`."""
+    out = set()
+    for index, (e, f) in enumerate(data):
+        props = _props(code, f, e)
+        if props is None:
+            continue
+        given = _value_of(code, f, e)[1].get("props") or []
+        spreads = [i for i, p in enumerate(given) if p.get("spread")]
+        if spreads:
+            out |= {p.get("key") for p in given[spreads[-1] + 1:]}
+        elif index:  # `Object.assign(user, req.body, { role })`
+            out |= {k for k, _, _ in props}
+    return out
+
+
+def _role_checked(where: Where) -> bool:
+    """Does anything on the way test a role or a flag of the user?"""
+    return any(d.get("k") == "member" and _ROLE_FIELD.search(d.get("prop") or "") and where.is_user(fn, d.get("obj"))
+               for fn in where.fns for s in _walk(fn.body) if s.get("k") in ("if", "cond")
+               for d in _walk(s.get("cond") or s.get("test")))
+
+
+def _body_of(where: Where, fn, e) -> Optional[str]:
+    """"body" or "query" when `e` is the whole of it, or the list of its keys."""
+    if (e or {}).get("k") == "call" and _method(e) in ("keys", "entries") \
+            and render((e.get("callee") or {}).get("obj") or {}) == "Object" and e.get("args"):
+        e = e["args"][0]
+    path = where.request_path(fn, e)
+    if path and path[:1] in (("request",), ("req",)):
+        path = path[1:]
+    return path[0] if path and len(path) == 1 and path[0] in ("body", "query", "json") else None
+
+
+def _copies(code: Code, where: Where, fn) -> list:
+    """(function, the loop's statements, the loop's names, line) of each walk over the whole body."""
+    out = []
+    for s in _walk(fn.body):
+        if s.get("k") == "loop" and s.get("head") and _body_of(where, fn, s["head"][0]):
+            body = s.get("body") or []
+            first = body[0] if body and body[0].get("k") == "var" else {}
+            names = {first.get("name")} | {n.get("id") for n, _, _ in pattern_names(first.get("pattern"))}
+            out.append((fn, body[1:], names - {None}, s.get("line", 0)))
+        elif s.get("k") == "call" and _method(s) == "forEach" and s.get("args") \
+                and _body_of(where, fn, (s.get("callee") or {}).get("obj")):
+            given = code.function(s["args"][0].get("ref")) if s["args"][0].get("k") == "func" else None
+            if given and given.params:
+                names = {p.name for p in given.params}
+                names |= {n.get("id") for p in given.params for n, _, _ in pattern_names(p.pattern)}
+                out.append((given, given.body, names - {None}, s.get("line", 0)))
+    return out
+
+
+def _copied(code: Code, entry: Entry, where: Where) -> list:
+    """`for (const k in req.body) user[k] = req.body[k]`: the whole body, written field by field."""
+    out = []
+    route = entry.route
+    for outer in where.fns:
+        for fn, body, names, line in _copies(code, where, outer):
+            for s in _walk(body):
+                target = s.get("target") or {} if s.get("k") == "assign" else {}
+                key = (target.get("computed") or {}).get("id")
+                record = target.get("obj")
+                if key not in names or not (_is_record(code, fn, record) or _is_record(code, outer, record)
+                                            or where.is_user(fn, record)):
+                    continue
+                value = s.get("value") or {}
+                if not (value.get("id") in names or value.get("k") == "member"
+                        and (value.get("computed") or {}).get("id") == key):
+                    continue
+                # certain only when every key is copied, with nothing that leaves one out
+                sure = not where.code.model.degraded and any(x is s or x.get("e") is s for x in body) \
+                    and not any(x.get("k") in ("if", "cond", "jump") for x in _walk(body))
+                text = (f"The request body is copied field by field to {render(record)}, so the client decides which "
+                        f"fields are set. Route: {_name(route)}.")
+                if not sure:
+                    text += " Some keys may be left out by the code around it."
+                out.append((sure, "medium", code.rel(fn), s.get("line", line), route, text))
     return out
 
 
@@ -2232,5 +2439,8 @@ def check(model, routes: list) -> list:
                 continue
             owned += _ownership(code, schemas, flow, fn, call, access, routes_of, scoping)
             mass += _mass(code, schemas, flow, fn, call, access, routes_of)
+    for e in entries:
+        if e.handler:
+            mass += _copied(code, e, wheres[id(e)])
     return (_ownership_findings(model, owned) + _mass_findings(model, mass)
             + _exposure_findings(code, schemas, entries, wheres))

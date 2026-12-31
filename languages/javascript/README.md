@@ -586,10 +586,16 @@ Access to single records (`checks/jsengine/rules_records.py`, tables in
   may come from the request as well as from the user count for nothing. A converted id (`+id`,
   `Number(..)`, `ParseIntPipe`) is still the client's, `save` with an id is a write, and SQL that reaches
   the database through a wrapper is read at its caller.
-- **JS-AUTHZ-005** mass assignment: the request body or query, or a spread of it, is written to a record.
-  Quiet: named fields, `pick`, a `zod` object schema (not `passthrough`), `joi` with `stripUnknown`, a Nest
-  DTO behind a global `ValidationPipe` with `whitelist`, a Fastify body schema with
-  `additionalProperties: false`. A filter whose effect cannot be read is `REVIEW`.
+- **JS-AUTHZ-005** mass assignment: the request body or query, a spread of it, a part of it that holds an
+  object (`req.body.user`, `const { data } = await req.json()`), or a loop that copies it field by field
+  is written to a record. Certain only where every step is on code that was read. Keys written after the
+  spread are the code's own. A schema with no field that gives a right or names an owner is `REVIEW`, as
+  are an unread middleware or validator and a record that is only known by being saved (`req.user`). A
+  privileged field (`role`, `isAdmin`, ...) taken from the body by name, by `pick` or by a `zod` object is
+  `REVIEW` when no role check is on the way. Quiet: other named fields, `pick`, a `zod` object schema (not
+  `passthrough`), `joi` with `stripUnknown`, a Nest DTO behind a global `ValidationPipe` with `whitelist`,
+  a body schema with `additionalProperties: false` on that route. Settings are read from the code, not from
+  comments or test files.
 - **JS-AUTHZ-006** exposure: a whole record with a secret field (password, hash, token, secret, salt, ...)
   is sent. The schema is read from Mongoose, Sequelize, TypeORM, Prisma (`*.prisma`) and Drizzle
   definitions. Quiet: `select`/`omit`/`exclude`, `select: false`, a `toJSON` transform, `@Exclude` with

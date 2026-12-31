@@ -395,7 +395,7 @@ def test_exposure_drizzle(tmp_path, js_mode, query, expected):
 
 
 def test_models_or_model_is_one_model(tmp_path, js_mode):
-    code = ("const M = mongoose.models.Thing || mongoose.model('Thing', new mongoose.Schema({ a: String }));\n"
+    code = ("const M = mongoose.models.Thing || mongoose.model('Thing', new mongoose.Schema({ a: String, role: String }));\n"
             + _route("await M.create(req.body);", "post"))
     _expect(_express(tmp_path, code), "JS-AUTHZ-005", "certain", js_mode)
 
@@ -691,3 +691,83 @@ def test_a_unary_plus_id_is_still_the_clients(tmp_path, js_mode):
     head = "const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n"
     body = "await prisma.order.delete({ where: { id: +req.params.id } });"
     assert len(_owned(_express(tmp_path, head + _route(body)))) == 1
+
+
+# -- mass assignment that was silent or said too much --------------------------
+
+_MINE = "const u = await User.findById(req.user.id);\n"
+
+
+@pytest.mark.parametrize("body,expected", [
+    (_MINE + "for (const k in req.body) u[k] = req.body[k];\nawait u.save();", "certain"),
+    (_MINE + "Object.keys(req.body).forEach((k) => { u[k] = req.body[k]; });\nawait u.save();", "certain"),
+    (_MINE + "for (const k of Object.keys(req.body)) {\n  if (k !== 'role') u[k] = req.body[k];\n}\n"
+     "await u.save();", "review"),
+    (_MINE + "for (const k of ['name']) u[k] = req.body[k];\nawait u.save();", None),
+    ("Object.assign(req.user, req.body);\nawait req.user.save();", "review"),
+    ("await req.user.update(req.body);", "review"),
+    ("const { user } = req.body;\nawait User.create(user);", "review"),
+    ("const { name, role } = req.body;\nawait User.create({ name, role });", "review"),
+    ("await User.create(_.pick(req.body, ['name', 'role']));", "review"),
+    ("await User.create(z.object({ name: z.string(), role: z.string() }).parse(req.body));", "review"),
+    ("if (req.user.role !== 'admin') return res.sendStatus(403);\nconst { name, role } = req.body;\n"
+     "await User.create({ name, role });", None),
+    ("const { error, value } = Joi.object({ name: Joi.string() }).unknown().validate(req.body);\n"
+     "await User.create(value);", "certain"),
+    ("const r = z.object({ name: z.string() }).passthrough().safeParse(req.body);\nawait User.create(r.data);",
+     "certain"),
+    ("await Todo.create(req.body);", "review"),
+])
+def test_mass_by_other_ways(tmp_path, js_mode, body, expected):
+    head = ("const _ = require('lodash');\nconst { z } = require('zod');\nconst Joi = require('joi');\n"
+            "const Todo = mongoose.model('Todo', new mongoose.Schema({ title: String, done: Boolean }));\n")
+    _expect(_express(tmp_path, head + _route(body, "put", path="/me")), "JS-AUTHZ-005", expected, js_mode)
+
+
+def test_knex_update_takes_the_body_as_data(tmp_path, js_mode):
+    head = "const knex = require('knex')({ client: 'pg' });\n"
+    body = "await knex('users').where({ id: req.user.id }).update(req.body);"
+    found = _expect(_express(tmp_path, head + _route(body, "put", path="/me")), "JS-AUTHZ-005", "certain", js_mode)
+    assert "params" not in found.description
+
+
+def test_a_key_written_after_the_spread_is_not_the_clients(tmp_path, js_mode):
+    body = "await User.create({ ...req.body, role: 'user' });"
+    found = _expect(_express(tmp_path, _route(body, "post", path="/u")), "JS-AUTHZ-005", "review", js_mode)
+    assert found.severity == "medium" and "which the client can then set" not in found.description
+
+
+def test_a_closed_body_schema_counts_for_its_own_route_only(tmp_path, js_mode):
+    code = ("const fastify = require('fastify')();\nconst mongoose = require('mongoose');\n"
+            "const User = mongoose.model('User', new mongoose.Schema({ name: String, role: String }));\n"
+            "fastify.post('/a', { schema: { body: { type: 'object', additionalProperties: false, "
+            "properties: {} } } }, async (request) => { await User.create(request.body); return 1; });\n"
+            "fastify.post('/users', { schema: { body: { type: 'object', properties: {} } } }, async (request) => "
+            "{ await User.create(request.body); return 1; });\n")
+    found = [f for f in _scan(tmp_path, {"server.js": code}, routes_fastify.discover)
+             if f.check_id == "JS-AUTHZ-005"]
+    assert len(found) == 1 and found[0].confidence == "REVIEW" and "/users" in found[0].description, found
+
+
+def test_unread_middleware_before_the_write_is_review(tmp_path, js_mode):
+    head = "const body = require('./missing');\n"
+    code = head + _route("await User.create(req.body);", "post", guard="login, body(UserInput), ", path="/u")
+    _expect(_express(tmp_path, code), "JS-AUTHZ-005", "review", js_mode)
+
+
+def test_a_setting_in_a_comment_is_no_setting(tmp_path, js_mode):
+    controller = "  @Post()\n  create(@Body() dto: any) { return this.orders.create(dto); }\n"
+    service = "  create(dto) { return this.repo.save(dto); }\n"
+    extra = {"main.ts": "import { ValidationPipe } from '@nestjs/common';\nasync function main() {\n"
+                        "  app.useGlobalPipes(new ValidationPipe({ transform: true /* whitelist: true */ }));\n}\n"}
+    _expect(_nest(tmp_path, controller, service, extra), "JS-AUTHZ-005", "certain", js_mode)
+
+
+def test_a_validator_that_lets_unknown_fields_through(tmp_path, js_mode):
+    code = ("import { Hono } from 'hono';\nimport { zValidator } from '@hono/zod-validator';\n"
+            "import { z } from 'zod';\nimport mongoose from 'mongoose';\nconst app = new Hono();\n"
+            "const User = mongoose.model('User', new mongoose.Schema({ name: String, role: String }));\n"
+            "app.post('/u', zValidator('json', z.object({ name: z.string() }).passthrough()), async (c) => {\n"
+            "  await User.create(c.req.valid('json'));\n  return c.text('ok');\n});\n")
+    found = [f for f in _scan(tmp_path, {"server.ts": code}, routes_hono.discover) if f.check_id == "JS-AUTHZ-005"]
+    assert len(found) == 1, found
