@@ -177,7 +177,8 @@ no framework is detected at all.
   or its condition is a negative login test. A request may be passed on before it only under a
   positive login test. Middleware that denies only for some requests (some methods or paths, an
   optional token, an environment switch) is `unknown`.
-- **Project-wide findings** (JS-AUTHZ-002, JS-CFG-001, JS-NODE-001, dangerous sinks) are reported
+- **Project-wide findings** (JS-AUTHZ-002, JS-CFG-001, the injection and
+  address rules, JS-NODE-001) are reported
   once, by the first JavaScript analyzer that runs in the scan (also under a forced
   `--framework`). Route findings
   (JS-AUTHZ-001, IDOR-001) go to the analyzer owning the route.
@@ -466,7 +467,7 @@ slow (3,000 methods in one class, or 1,500 documentation mounts, take 10 to 15 s
   `high` when credentials are enabled; options that cannot be resolved are `REVIEW`.
 - **JS-INJ-001 to -005 and -007**: see "Injection rules".
 - **IDOR-001**: id-like path or body parameter, as for the other languages.
-- **PATH-001/SSRF-001/REDIRECT-001**: see "Dangerous sinks".
+- **JS-PATH-001, JS-SSRF-001, JS-REDIR-001, JS-INJ-006**: see "Places and addresses".
 
 A crash in one rule module does not stop the scan: it becomes a scan note
 (`<module> failed (<Type>); its findings are missing`).
@@ -499,35 +500,37 @@ request is also listed, as `REVIEW`. Without Node everything is `REVIEW`.
 Not covered: libraries that are not in the tables, Prisma filter objects, Redis, the name of a view given
 to `render`, and validation by schema libraries other than a direct `zod` number or string.
 
-## Dangerous sinks (PATH-001/SSRF-001/REDIRECT-001)
+## Places and addresses (data flow)
 
-One shared module, `languages/javascript/dangerous_sinks.py`, called once per scan
-by the project-wide owner analyzer -- these scans look at raw
-Node/browser-fetch APIs that show up identically no matter which framework
-registered the route that (maybe) calls them, so duplicating the scan
-per-analyzer (like the small CORS check does) wasn't worth it here; this is
-substantial enough to share. Same philosophy as every other dangerous-sink
-check in this tool (`checks/injection.py`): presence-only, flags a call
-with a non-literal argument, never a real taint trace.
+The same data-flow analysis, with its own tables (`checks/jsengine/taint_tables_places.py`) and findings
+(`checks/jsengine/rules_places.py`). There is one finding for each rule and sink line. All of it is server
+code.
 
-- **PATH-001**: `fs.readFile/readFileSync/writeFile/writeFileSync/unlink/
-  unlinkSync/createReadStream/createWriteStream` called with a non-literal
-  first argument -- the string-to-path construction moment, same idea as
-  Java's `new File(...)`. A `path.join(base, userInput)` argument is
-  itself a non-literal `call_expression`, so it's caught with no extra
-  tracing across statements needed.
-- **SSRF-001**: bare `fetch(url)`, plus `<obj>.get/post/put/patch/delete/
-  request(url)` restricted to `<obj>` being literally named `axios`/
-  `http`/`https` -- deliberately narrow, since `get`/`post`/etc are far too
-  generic a method name to flag on any object (Express's/Hono's own
-  `app.get(path, handler)` route registrations would otherwise match; a
-  regression test for exactly this exists).
-- **REDIRECT-001**: any `<obj>.redirect(nonLiteralArg)` call, matched by
-  method name alone regardless of the object -- catches Express's
-  `res.redirect()`, Hono's `c.redirect()`, and Next's
-  `NextResponse.redirect()` in one check with no framework branching.
-- **Not covered**: `axios(url)`/`axios({ url })` (only `axios.<method>()`
-  is checked), and WebSocket-based outbound connections.
+- **JS-PATH-001** path traversal: `fs`, `fs/promises`, `fs-extra`, `res.sendFile`/`download`, static roots,
+  archives that are opened or unpacked. `path.join`, `resolve` and `normalize` do not clean a name;
+  `path.basename` does. A sender given a fixed `root` is safe. A `startsWith` check counts only as complete
+  on a resolved path and with a separator; otherwise the finding is `REVIEW`. Zip slip (an archive entry
+  name that is part of a written path) is always `REVIEW`.
+- **JS-SSRF-001**: `fetch`, `axios`, `got`, `undici`, `node-fetch`, `superagent`, `needle`, Nest's
+  `HttpService`, `http(s)`, `net`, WebSocket, `page.goto` and a few more. Certain when the request can set
+  the address or its host. With a host written in the code, request data in the path or query is `REVIEW`,
+  and quiet when it goes through `encodeURIComponent`.
+- **JS-REDIR-001** open redirect: the `redirect` calls of the frameworks, `NextResponse.redirect`,
+  `next/navigation`, and `Location` headers. A target that starts with a fixed path (`/users/`) or a fixed
+  host is safe; a bare `/` before the value is not (`//host`). The `Referer`, the request's own path and
+  the `Host` header are `REVIEW`.
+- **JS-INJ-006** headers: a header name or object taken from the request, and `Set-Cookie` values. Other
+  values are `low` `REVIEW`: current Node refuses line breaks in them.
+
+A value that was not traced is listed only for the calls the earlier pattern checks listed (`fs` reads and
+writes, `fetch`, `axios`/`http`/`https` methods, `.redirect`), as `low` `REVIEW`, one for each line, in
+`.js` and `.ts` files. Constants, the environment, paths built from `__dirname`, and file reads in build
+scripts are left out.
+
+Not covered: the data flow does not see calls on a Koa or Hono context (`ctx.redirect`, `ctx.set`,
+`c.header`), so their redirects are listed as untraced and their headers are not listed; browser redirects
+(`location.href`); headers given to a `Response` constructor or to `res.headers.set`; an archive entry
+name handed to another function.
 
 ## What still needs a human
 

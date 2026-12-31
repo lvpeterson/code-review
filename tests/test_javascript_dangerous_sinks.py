@@ -1,5 +1,4 @@
-from checks.jsengine import project, rules_injection
-from languages.javascript.dangerous_sinks import detect_dangerous_sinks
+from checks.jsengine import project, rules_injection, rules_places
 
 
 def _write(tmp_path, name, content):
@@ -51,7 +50,14 @@ def test_spawn_with_shell_true_is_flagged(tmp_path, js_mode):
     ) == [4]
 
 
-def test_read_file_with_non_literal_path_is_flagged(tmp_path):
+# The path, outbound address and redirect detectors are now the rules of `rules_places`; each line they
+# reported is still reported, at the same line.
+
+def _places(tmp_path, rule):
+    return [f.line for f in rules_places.check(project.get_model(tmp_path), []) if f.check_id == rule]
+
+
+def test_read_file_with_non_literal_path_is_flagged(tmp_path, js_mode):
     _write(
         tmp_path,
         "server.js",
@@ -60,22 +66,20 @@ def test_read_file_with_non_literal_path_is_flagged(tmp_path):
         "  fs.readFile(userPath, 'utf8', () => {})\n"
         "}\n",
     )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert any(f.check_id == "PATH-001" for f in findings)
+    assert _places(tmp_path, "JS-PATH-001") == [4]
 
 
-def test_read_file_with_literal_path_is_not_flagged(tmp_path):
+def test_read_file_with_literal_path_is_not_flagged(tmp_path, js_mode):
     _write(
         tmp_path,
         "server.js",
         "const fs = require('fs')\n\n"
         "fs.readFile('config.json', 'utf8', () => {})\n",
     )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert not any(f.check_id == "PATH-001" for f in findings)
+    assert not _places(tmp_path, "JS-PATH-001")
 
 
-def test_path_join_argument_passed_to_read_file_is_flagged(tmp_path):
+def test_path_join_argument_passed_to_read_file_is_flagged(tmp_path, js_mode):
     _write(
         tmp_path,
         "server.js",
@@ -85,11 +89,10 @@ def test_path_join_argument_passed_to_read_file_is_flagged(tmp_path):
         "  fs.readFileSync(path.join(__dirname, userFile))\n"
         "}\n",
     )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert any(f.check_id == "PATH-001" for f in findings)
+    assert _places(tmp_path, "JS-PATH-001") == [5]
 
 
-def test_fetch_with_non_literal_url_is_flagged(tmp_path):
+def test_fetch_with_non_literal_url_is_flagged(tmp_path, js_mode):
     _write(
         tmp_path,
         "server.js",
@@ -97,11 +100,10 @@ def test_fetch_with_non_literal_url_is_flagged(tmp_path):
         "  return fetch(targetUrl)\n"
         "}\n",
     )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert any(f.check_id == "SSRF-001" for f in findings)
+    assert _places(tmp_path, "JS-SSRF-001") == [2]
 
 
-def test_express_res_redirect_with_non_literal_target_is_flagged(tmp_path):
+def test_express_res_redirect_with_non_literal_target_is_flagged(tmp_path, js_mode):
     _write(
         tmp_path,
         "server.js",
@@ -109,11 +111,10 @@ def test_express_res_redirect_with_non_literal_target_is_flagged(tmp_path):
         "  res.redirect(req.query.next)\n"
         "}\n",
     )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert any(f.check_id == "REDIRECT-001" for f in findings)
+    assert _places(tmp_path, "JS-REDIR-001") == [2]
 
 
-def test_hono_c_redirect_with_non_literal_target_is_flagged(tmp_path):
+def test_hono_c_redirect_with_non_literal_target_is_flagged(tmp_path, js_mode):
     _write(
         tmp_path,
         "server.js",
@@ -121,11 +122,10 @@ def test_hono_c_redirect_with_non_literal_target_is_flagged(tmp_path):
         "  return c.redirect(c.req.query('next'))\n"
         "}\n",
     )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert any(f.check_id == "REDIRECT-001" for f in findings)
+    assert _places(tmp_path, "JS-REDIR-001") == [2]
 
 
-def test_redirect_with_literal_target_is_not_flagged(tmp_path):
+def test_redirect_with_literal_target_is_not_flagged(tmp_path, js_mode):
     _write(
         tmp_path,
         "server.js",
@@ -133,11 +133,10 @@ def test_redirect_with_literal_target_is_not_flagged(tmp_path):
         "  res.redirect('/login')\n"
         "}\n",
     )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert not any(f.check_id == "REDIRECT-001" for f in findings)
+    assert not _places(tmp_path, "JS-REDIR-001")
 
 
-def test_route_registration_get_call_is_not_flagged_as_ssrf(tmp_path):
+def test_route_registration_get_call_is_not_flagged_as_ssrf(tmp_path, js_mode):
     _write(
         tmp_path,
         "server.js",
@@ -145,11 +144,10 @@ def test_route_registration_get_call_is_not_flagged_as_ssrf(tmp_path):
         "const app = express()\n\n"
         "app.get('/users/:userId', (req, res) => res.json({}))\n",
     )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert not any(f.check_id == "SSRF-001" for f in findings)
+    assert not _places(tmp_path, "JS-SSRF-001")
 
 
-def test_fetch_with_literal_url_is_not_flagged(tmp_path):
+def test_fetch_with_literal_url_is_not_flagged(tmp_path, js_mode):
     _write(
         tmp_path,
         "server.js",
@@ -157,11 +155,10 @@ def test_fetch_with_literal_url_is_not_flagged(tmp_path):
         "  return fetch('https://api.example.com/data')\n"
         "}\n",
     )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert not any(f.check_id == "SSRF-001" for f in findings)
+    assert not _places(tmp_path, "JS-SSRF-001")
 
 
-def test_axios_get_with_non_literal_url_is_flagged(tmp_path):
+def test_axios_get_with_non_literal_url_is_flagged(tmp_path, js_mode):
     _write(
         tmp_path,
         "server.js",
@@ -170,5 +167,4 @@ def test_axios_get_with_non_literal_url_is_flagged(tmp_path):
         "  return axios.get(targetUrl)\n"
         "}\n",
     )
-    findings = detect_dangerous_sinks(tmp_path)
-    assert any(f.check_id == "SSRF-001" for f in findings)
+    assert _places(tmp_path, "JS-SSRF-001") == [4]
