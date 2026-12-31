@@ -485,13 +485,13 @@ def _mass(code, schemas, flow, fn, call, access, routes_of) -> list:
             unsettled = sorted(k for k in _touched(where, fn, call, access.data) - fixed if _PRIVILEGE.match(k))
             if unsettled:
                 certain = False
-                notes.append(f"{', '.join(unsettled)} is also written on some paths or from the client's own value, "
-                             "so what reaches the record was not shown")
+                notes.append(f"The code also writes {', '.join(unsettled)}; whether a value of the client can still "
+                             "reach the record there was not shown")
             powers = sorted(f for f in schema.fields if _PRIVILEGE.match(f) and f not in fixed)
             owners = [f for f in schema.fields if _OWNER_FIELD.search(f) and f not in fixed]
             if powers:
                 severity = "high"
-                notes.append(f"The model declares {', '.join(powers)}, which the client can then set")
+                notes.append(f"The model declares {', '.join(powers)}: check whether the client can set it")
             elif schema.fields and not owners and not any(map(_PRIVILEGE.match, schema.fields)):
                 certain = False
                 notes.append("No field that gives a right or names an owner was found in the schema")
@@ -766,18 +766,18 @@ def _mass_findings(model, found: list) -> list:
     best: dict = {}
     for item in found:
         key = _route_key(item[4])
-        if key not in best or (item[0], item[1] == "high") > (best[key][0], best[key][1] == "high"):
+        if key not in best or (item[1] == "high", item[0]) > (best[key][1] == "high", best[key][0]):
             best[key] = item
     sites: dict = {}
     for item in best.values():
         sites.setdefault((item[2], item[3]), []).append(item)
     out = []
     for (file, line), items in sorted(sites.items()):
-        certain, severity, _, _, route, text = max(items, key=lambda x: (x[0], x[1] == "high"))
+        _, severity, _, _, route, text = max(items, key=lambda x: (x[1] == "high", x[0]))
         if len(items) > 1:
             text += f" {len(items) - 1} other routes write here too."
         out.append(js_finding(
             MASS_RULE, severity, "Mass assignment: the request object is written to a record", text, file, line,
             model=model, route=route, api_surface=bool(route.meta.get("api_surface")),
-            confidence=None if certain else "REVIEW"))
+            confidence="REVIEW"))  # never certain: what keeps a field out may stand where it is not seen
     return out

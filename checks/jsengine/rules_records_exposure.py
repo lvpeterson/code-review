@@ -1036,7 +1036,7 @@ def _exposure_findings(code: Code, schemas: Schemas, entries: list, wheres: dict
         out.append(js_finding(
             EXPOSURE_RULE, "medium", "A record with a secret field is sent whole", text, rel, line,
             model=code.model, route=route, api_surface=bool(route.meta.get("api_surface")),
-            confidence=None if sure else "REVIEW"))
+            confidence="REVIEW"))  # never certain: what takes a field out may stand where it is not seen
     return out
 
 

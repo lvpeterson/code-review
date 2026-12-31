@@ -598,8 +598,9 @@ Access to single records (`checks/jsengine/rules_records.py` and its `_common`, 
   its caller.
 - **JS-AUTHZ-005** mass assignment: the request body or query, a spread of it, a part of it that holds an
   object (`req.body.user`, `const { data } = await req.json()`), or a loop that copies it field by field
-  is written to a record. Certain only where the body reaches the write as it came, on code that was read.
-  `REVIEW`: a schema with no field that gives a right or names an owner; a privileged field (`role`,
+  is written to a record. Every finding is `REVIEW`: what keeps a field out may stand where it is not seen.
+  `high` where the model declares a privileged field that the code was not seen to set itself; check whether
+  the client can set it. Also reported: a schema with no field that gives a right or names an owner; a privileged field (`role`,
   `isAdmin`, ...) that the code sets itself on every path before the write (on the body, a copy or the
   record, also with `set` or `Object.assign`), which the text then does not list as the client's; a
   privileged field written only on some paths or from its own value (a default); a call that is given what is
@@ -616,16 +617,15 @@ Access to single records (`checks/jsengine/rules_records.py` and its `_common`, 
   is sent. The schema is read from Mongoose, Sequelize, TypeORM, Prisma (`*.prisma`) and Drizzle
   definitions. Followed: a record made or saved here (`select: false` keeps nothing back from it), query
   callbacks, `map` and `then` (judged by what they return), an index, a pair, `rows`, `returning()`,
-  `_doc`, `dataValues`, a name given one value after another, and related records however deep. Certain
-  only when a record of a model that was read goes from the query to the response with nothing in between
-  that could take the field out. Quiet: `select`/`omit`/`exclude` (imported lists too), `select: false`, a
+  `_doc`, `dataValues`, a name given one value after another, and related records however deep. Every
+  finding is `REVIEW`: what takes the field out may stand where it is not seen. Quiet: `select`/`omit`/`exclude` (imported lists too), `select: false`, a
   `toJSON` transform or method that takes the field out, `@Exclude` with `ClassSerializerInterceptor`, a
   Fastify response schema for the status that is sent that does not list the field, `delete` or a rest copy
   of a plain object (`_doc` and `dataValues` are plain), and writing `undefined`, `null`, a fixed text or a
   flag over the field (also with `set`). A `delete` or a write counts only when it is made on every path, on
   the object itself, before the send. A new hash or token written to the field is still sent. On a Mongoose or Sequelize
-  document that is not lean, `delete` and a rest copy of the document itself take nothing out. `REVIEW`:
-  an unread transform, a plugin, a list of fields that could not be read, a helper that picks keys as it
+  document that is not lean, `delete` and a rest copy of the document itself take nothing out. Also reported,
+  and named in the text: an unread transform, a plugin, a list of fields that could not be read, a helper that picks keys as it
   runs, a record handed to project code that is not read, a Nest interceptor other than
   `ClassSerializerInterceptor` or a decorator that was not read, code that rewrites `res.json` or
   `res.send`, a response schema that could not be read or that names the field somewhere else than where the
@@ -633,8 +633,16 @@ Access to single records (`checks/jsengine/rules_records.py` and its `_common`, 
   given the record, another name for the record that is changed, and a `User` or `Account` whose schema was not
   found. One finding for each place; other models sent by the same route are named in it.
 
+Shown as `low` although it may be more: a delete or write after `if (role === 'admin') { ..; return; }`,
+which everyone but an admin reaches, counts as behind a role check.
+
 Not covered, and silent:
 
+- A record that a stranger gets first and the owner after it, both from the same handler
+  (`if (o.owner !== req.user.id) return res.render('show', { o }); res.render('edit', { o });`).
+- An ownership check inside a `switch`, or behind `&&` as a statement (`strict && assertOwner(o, user)`).
+- A privileged field set to a fixed value on picked data and then again from the request
+  (`data.role = 'user'; if (req.body.role) data.role = req.body.role;`).
 - Next.js server actions, for 004 and 005. `getServerSideProps` is read; values that a page component
   is otherwise given are not.
 - Tagged templates (`prisma.$executeRaw`, `sql`), and raw SQL other than a fixed `WHERE`.

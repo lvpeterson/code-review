@@ -39,14 +39,13 @@ def _express(tmp_path, code, extra=None):
 
 
 def _expect(findings, rule, expected, js_mode):
-    """expected: None (quiet), "certain" or "review"."""
+    """expected: None (quiet) or "review": none of these rules calls a finding certain."""
     found = [f for f in findings if f.check_id == rule]
     if expected is None:
         assert not found, [f.description for f in found]
         return None
     assert found, [(f.check_id, f.description) for f in findings]
-    review = expected == "review" or js_mode == "degraded"
-    assert (found[0].confidence == "REVIEW") == review, found[0].description
+    assert expected == "review" and all(f.confidence == "REVIEW" for f in found), found[0].description
     return found[0]
 
 
@@ -220,7 +219,7 @@ def _nest(tmp_path, controller, service, extra=None):
 
 @pytest.mark.parametrize("controller,service,expected", [
     ("  @Delete(':id')\n  remove(@Param('id') id: string) { return this.orders.remove(id); }\n",
-     "  remove(id: string) { return this.repo.delete(id); }\n", "review_or_certain"),
+     "  remove(id: string) { return this.repo.delete(id); }\n", "review"),
     ("  @Delete(':id')\n  remove(@Param('id') id: string, @Req() req) { return this.orders.remove(id, req.user.id); }\n",
      "  remove(id: string, ownerId: string) { return this.repo.delete({ id, ownerId }); }\n", None),
     ("  @Delete(':id')\n  remove(@Param('id') id: string, @Req() req) { return this.orders.remove(id, req.user); }\n",
@@ -260,19 +259,19 @@ def test_next_app_route(tmp_path, js_mode):
 # -- mass assignment ----------------------------------------------------------
 
 @pytest.mark.parametrize("body,expected", [
-    ("await User.create(req.body);", "certain"),
-    ("await new User(req.body).save();", "certain"),
-    ("await User.create({ ...req.body, name: 'x' });", "certain"),
+    ("await User.create(req.body);", "review"),
+    ("await new User(req.body).save();", "review"),
+    ("await User.create({ ...req.body, name: 'x' });", "review"),
     ("await User.findByIdAndUpdate(req.user.id, req.body);", None),
-    ("await User.findOneAndUpdate({ _id: req.user.id }, { $set: req.body });", "certain"),
-    ("const u = await User.findById(req.user.id);\nObject.assign(u, req.body);\nawait u.save();", "certain"),
-    ("const u = await User.findById(req.user.id);\nu.set(req.body);\nawait u.save();", "certain"),
-    ("const data = req.body;\nawait User.create(data);", "certain"),
+    ("await User.findOneAndUpdate({ _id: req.user.id }, { $set: req.body });", "review"),
+    ("const u = await User.findById(req.user.id);\nObject.assign(u, req.body);\nawait u.save();", "review"),
+    ("const u = await User.findById(req.user.id);\nu.set(req.body);\nawait u.save();", "review"),
+    ("const data = req.body;\nawait User.create(data);", "review"),
     ("await User.create({ name: req.body.name, email: req.body.email });", None),
     ("const { name, email } = req.body;\nawait User.create({ name, email });", None),
     ("await User.create(_.pick(req.body, ['name']));", None),
     ("await User.create(z.object({ name: z.string() }).parse(req.body));", None),
-    ("await User.create(z.object({ name: z.string() }).passthrough().parse(req.body));", "certain"),
+    ("await User.create(z.object({ name: z.string() }).passthrough().parse(req.body));", "review"),
     ("const data = clean(req.body);\nawait User.create(data);", "review"),
     ("const { role, ...rest } = req.body;\nawait User.create(rest);", "review"),
     ("delete req.body.role;\nawait User.create(req.body);", "review"),
@@ -283,7 +282,7 @@ def test_mass(tmp_path, js_mode, body, expected):
     findings = _express(tmp_path, head + _route(body, "put", path="/me"))
     # `req.user.id` with the body as the data needs a flow from the body
     if body.startswith("await User.findByIdAndUpdate(req.user.id"):
-        expected = "certain"
+        expected = "review"
     _expect(findings, "JS-AUTHZ-005", expected, js_mode)
 
 
@@ -296,7 +295,7 @@ def test_first_party_picker(tmp_path, js_mode):
 def test_nest_dto(tmp_path, js_mode):
     controller = "  @Post()\n  create(@Body() dto: any) { return this.orders.create(dto); }\n"
     service = "  create(dto) { return this.repo.save(dto); }\n"
-    _expect(_nest(tmp_path, controller, service), "JS-AUTHZ-005", "certain", js_mode)
+    _expect(_nest(tmp_path, controller, service), "JS-AUTHZ-005", "review", js_mode)
 
 
 def test_nest_whitelist_pipe(tmp_path, js_mode):
@@ -317,10 +316,10 @@ def test_nest_whitelist_pipe(tmp_path, js_mode):
 # -- exposure -----------------------------------------------------------------
 
 @pytest.mark.parametrize("body,expected", [
-    ("res.json(await User.findById(req.user.id));", "certain"),
-    ("const u = await User.findById(req.user.id);\nres.status(200).json({ user: u });", "certain"),
-    ("const users = await User.find().lean();\nres.send(users);", "certain"),
-    ("const u = await User.create({ name: req.body.name });\nres.json(u);", "certain"),
+    ("res.json(await User.findById(req.user.id));", "review"),
+    ("const u = await User.findById(req.user.id);\nres.status(200).json({ user: u });", "review"),
+    ("const users = await User.find().lean();\nres.send(users);", "review"),
+    ("const u = await User.create({ name: req.body.name });\nres.json(u);", "review"),
     ("res.json(await User.findById(req.user.id).select('-password'));", None),
     ("res.json(await User.findById(req.user.id).select('name email'));", None),
     ("res.json(await User.findById(req.user.id, '-password'));", None),
@@ -340,7 +339,7 @@ def test_exposure(tmp_path, js_mode, body, expected):
     ("const s = new mongoose.Schema({ password: { type: String, select: false } });\n", None),
     ("const s = new mongoose.Schema({ password: String });\ns.set('toJSON', { transform: f });\n", "review"),
     ("const s = new mongoose.Schema({ password: String });\ns.methods.toJSON = function () { return {}; };\n", None),
-    ("const s = new mongoose.Schema({ resetToken: String });\n", "certain"),
+    ("const s = new mongoose.Schema({ resetToken: String });\n", "review"),
     ("const s = new mongoose.Schema({ tokenCount: Number, fileHashAt: Date });\n", None),
 ])
 def test_exposure_schema(tmp_path, js_mode, schema, expected):
@@ -351,14 +350,14 @@ def test_exposure_schema(tmp_path, js_mode, schema, expected):
 def test_exposure_populate_and_prisma_include(tmp_path, js_mode):
     code = ("const Post = mongoose.model('Post', new mongoose.Schema({ author: { type: 1, ref: 'User' } }));\n"
             + _route("res.json(await Post.find().populate('author'));", "get"))
-    _expect(_express(tmp_path, code), "JS-AUTHZ-006", "certain", js_mode)
+    _expect(_express(tmp_path, code), "JS-AUTHZ-006", "review", js_mode)
 
 
 @pytest.mark.parametrize("query,expected", [
-    ("prisma.user.findMany()", "certain"),
+    ("prisma.user.findMany()", "review"),
     ("prisma.user.findMany({ select: { id: true, name: true } })", None),
     ("prisma.user.findMany({ omit: { password: true } })", None),
-    ("prisma.post.findMany({ include: { author: true } })", "certain"),
+    ("prisma.post.findMany({ include: { author: true } })", "review"),
     ("prisma.post.findMany({ include: { author: { select: { name: true } } } })", None),
 ])
 def test_exposure_prisma(tmp_path, js_mode, query, expected):
@@ -380,8 +379,8 @@ def test_exposure_without_a_schema(tmp_path, js_mode):
 
 
 @pytest.mark.parametrize("query,expected", [
-    ("db.select().from(users)", "certain"),
-    ("db.query.users.findMany()", "certain"),
+    ("db.select().from(users)", "review"),
+    ("db.query.users.findMany()", "review"),
     ("db.select({ id: users.id }).from(users)", None),
     ("db.query.users.findMany({ columns: { id: true } })", None),
 ])
@@ -397,7 +396,7 @@ def test_exposure_drizzle(tmp_path, js_mode, query, expected):
 def test_models_or_model_is_one_model(tmp_path, js_mode):
     code = ("const M = mongoose.models.Thing || mongoose.model('Thing', new mongoose.Schema({ a: String, role: String }));\n"
             + _route("await M.create(req.body);", "post"))
-    _expect(_express(tmp_path, code), "JS-AUTHZ-005", "certain", js_mode)
+    _expect(_express(tmp_path, code), "JS-AUTHZ-005", "review", js_mode)
 
 
 def test_reading_a_parameter_is_no_param_callback(tmp_path, js_mode):
@@ -442,12 +441,12 @@ def test_a_response_field_does_not_hide_a_delete_by_id(tmp_path, js_mode):
 
 def test_a_response_field_does_not_hide_the_body(tmp_path, js_mode):
     findings = _koa(tmp_path, "await User.create(ctx.request.body);\nctx.body = 1;", "post")
-    _expect(findings, "JS-AUTHZ-005", "certain", js_mode)
+    _expect(findings, "JS-AUTHZ-005", "review", js_mode)
 
 
 def test_a_field_on_the_request_does_not_hide_the_body(tmp_path, js_mode):
     code = _route("req.started = Date.now();\nawait User.create(req.body);\nres.end();", "post")
-    _expect(_express(tmp_path, code), "JS-AUTHZ-005", "certain", js_mode)
+    _expect(_express(tmp_path, code), "JS-AUTHZ-005", "review", js_mode)
 
 
 # -- ownership is never certain ------------------------------------------------
@@ -699,8 +698,8 @@ _MINE = "const u = await User.findById(req.user.id);\n"
 
 
 @pytest.mark.parametrize("body,expected", [
-    (_MINE + "for (const k in req.body) u[k] = req.body[k];\nawait u.save();", "certain"),
-    (_MINE + "Object.keys(req.body).forEach((k) => { u[k] = req.body[k]; });\nawait u.save();", "certain"),
+    (_MINE + "for (const k in req.body) u[k] = req.body[k];\nawait u.save();", "review"),
+    (_MINE + "Object.keys(req.body).forEach((k) => { u[k] = req.body[k]; });\nawait u.save();", "review"),
     (_MINE + "for (const k of Object.keys(req.body)) {\n  if (k !== 'role') u[k] = req.body[k];\n}\n"
      "await u.save();", "review"),
     (_MINE + "for (const k of ['name']) u[k] = req.body[k];\nawait u.save();", None),
@@ -713,9 +712,9 @@ _MINE = "const u = await User.findById(req.user.id);\n"
     ("if (req.user.role !== 'admin') return res.sendStatus(403);\nconst { name, role } = req.body;\n"
      "await User.create({ name, role });", None),
     ("const { error, value } = Joi.object({ name: Joi.string() }).unknown().validate(req.body);\n"
-     "await User.create(value);", "certain"),
+     "await User.create(value);", "review"),
     ("const r = z.object({ name: z.string() }).passthrough().safeParse(req.body);\nawait User.create(r.data);",
-     "certain"),
+     "review"),
     ("await Todo.create(req.body);", "review"),
 ])
 def test_mass_by_other_ways(tmp_path, js_mode, body, expected):
@@ -727,14 +726,14 @@ def test_mass_by_other_ways(tmp_path, js_mode, body, expected):
 def test_knex_update_takes_the_body_as_data(tmp_path, js_mode):
     head = "const knex = require('knex')({ client: 'pg' });\n"
     body = "await knex('users').where({ id: req.user.id }).update(req.body);"
-    found = _expect(_express(tmp_path, head + _route(body, "put", path="/me")), "JS-AUTHZ-005", "certain", js_mode)
+    found = _expect(_express(tmp_path, head + _route(body, "put", path="/me")), "JS-AUTHZ-005", "review", js_mode)
     assert "params" not in found.description
 
 
 def test_a_key_written_after_the_spread_is_not_the_clients(tmp_path, js_mode):
     body = "await User.create({ ...req.body, role: 'user' });"
     found = _expect(_express(tmp_path, _route(body, "post", path="/u")), "JS-AUTHZ-005", "review", js_mode)
-    assert found.severity == "medium" and "which the client can then set" not in found.description
+    assert found.severity == "medium" and "check whether the client can set it" not in found.description
 
 
 def test_a_closed_body_schema_counts_for_its_own_route_only(tmp_path, js_mode):
@@ -760,7 +759,7 @@ def test_a_setting_in_a_comment_is_no_setting(tmp_path, js_mode):
     service = "  create(dto) { return this.repo.save(dto); }\n"
     extra = {"main.ts": "import { ValidationPipe } from '@nestjs/common';\nasync function main() {\n"
                         "  app.useGlobalPipes(new ValidationPipe({ transform: true /* whitelist: true */ }));\n}\n"}
-    _expect(_nest(tmp_path, controller, service, extra), "JS-AUTHZ-005", "certain", js_mode)
+    _expect(_nest(tmp_path, controller, service, extra), "JS-AUTHZ-005", "review", js_mode)
 
 
 def test_a_validator_that_lets_unknown_fields_through(tmp_path, js_mode):
@@ -785,7 +784,7 @@ _LEAN = "const u = await User.findById(req.user.id).lean();\n"
     ("const list = (await User.find()).map((u) => ({ id: u.id, name: u.name }));\nres.json(list);", None),
     ("res.json(await User.findById(req.user.id).then((u) => ({ name: u.name })));", None),
     ("res.json((await User.find().lean()).map(({ password, ...u }) => u));", None),
-    ("res.json((await User.find()).map((u) => u));", "certain"),
+    ("res.json((await User.find()).map((u) => u));", "review"),
     ("res.json({ ...(await User.findById(req.user.id).lean()), password: undefined });", None),
     (_LEAN + "res.json({ ...u, password: null });", None),
     (_LEAN + "u.password = '***';\nres.json(u);", None),
@@ -793,17 +792,17 @@ _LEAN = "const u = await User.findById(req.user.id).lean();\n"
     (_LEAN + "res.json(exclude(u, ['password']));", "review"),
     (_LEAN + "scrub(u);\nres.json(u);", "review"),
     ("const u = new User({ name: req.body.name, password: hash(req.body.password) });\nawait u.save();\n"
-     "res.status(201).json(u);", "certain"),
-    (_ID + "u.name = 'x';\nconst saved = await u.save();\nres.json(saved);", "certain"),
-    ("User.find().then((users) => res.json(users));", "certain"),
-    ("User.find({}, (err, users) => { res.json(users); });", "certain"),
-    (_ID + "delete u.password;\nres.json(u);", "certain"),
-    (_ID + "const { password, ...safe } = u;\nres.json(safe);", "certain"),
-    (_ID + "res.json({ ...u._doc, token: 'x' });", "certain"),
+     "res.status(201).json(u);", "review"),
+    (_ID + "u.name = 'x';\nconst saved = await u.save();\nres.json(saved);", "review"),
+    ("User.find().then((users) => res.json(users));", "review"),
+    ("User.find({}, (err, users) => { res.json(users); });", "review"),
+    (_ID + "delete u.password;\nres.json(u);", "review"),
+    (_ID + "const { password, ...safe } = u;\nres.json(safe);", "review"),
+    (_ID + "res.json({ ...u._doc, token: 'x' });", "review"),
     (_ID + "res.json({ ...u.toObject(), password: undefined });", None),
-    ("const users = await User.find();\nres.json(users[0]);", "certain"),
+    ("const users = await User.find();\nres.json(users[0]);", "review"),
     ("const [n, users] = await Promise.all([User.countDocuments(), User.find()]);\nres.json({ n, users });",
-     "certain"),
+     "review"),
     ("const [n] = await Promise.all([User.countDocuments(), User.find()]);\nres.json({ n });", None),
 ])
 def test_exposure_after_it_was_handled(tmp_path, js_mode, body, expected):
@@ -813,14 +812,14 @@ def test_exposure_after_it_was_handled(tmp_path, js_mode, body, expected):
 
 
 @pytest.mark.parametrize("setup,expected", [
-    ("const s = new mongoose.Schema({ password: String }, { toJSON: { virtuals: true } });\n", "certain"),
+    ("const s = new mongoose.Schema({ password: String }, { toJSON: { virtuals: true } });\n", "review"),
     ("const s = new mongoose.Schema({ password: String }, "
-     "{ toJSON: { transform(d, r) { delete r.__v; return r; } } });\n", "certain"),
+     "{ toJSON: { transform(d, r) { delete r.__v; return r; } } });\n", "review"),
     ("const s = new mongoose.Schema({ password: String }, "
      "{ toJSON: { transform(d, r) { delete r.password; return r; } } });\n", None),
     ("const s = new mongoose.Schema({ password: String });\ns.plugin(require('mongoose-unique-validator'));\n",
      "review"),
-    ("const s = new mongoose.Schema({ password: String });\ns.set('toJSON', { virtuals: true });\n", "certain"),
+    ("const s = new mongoose.Schema({ password: String });\ns.set('toJSON', { virtuals: true });\n", "review"),
 ])
 def test_only_a_transform_that_removes_the_field_hides_it(tmp_path, js_mode, setup, expected):
     code = setup + "const M = mongoose.model('Thing', s);\n" + _route("res.json(await M.find());", "get")
@@ -831,14 +830,14 @@ def test_select_false_keeps_nothing_back_from_a_record_just_made(tmp_path, js_mo
     code = ("const Acc = mongoose.model('Acc', new mongoose.Schema({ name: String, "
             "password: { type: String, select: false } }));\n"
             + _route("res.json(await Acc.create({ name: req.body.name, password: req.body.password }));", "post"))
-    _expect(_express(tmp_path, code), "JS-AUTHZ-006", "certain", js_mode)
+    _expect(_express(tmp_path, code), "JS-AUTHZ-006", "review", js_mode)
 
 
 def test_a_second_model_of_the_name_hides_nothing_for_the_first(tmp_path, js_mode):
     code = ("const legacy = mongoose.createConnection('x').model('User', "
             "new mongoose.Schema({ password: { type: String, select: false } }));\n"
             + _route("res.json(await User.findById(req.user.id));", "get", path="/me"))
-    _expect(_express(tmp_path, code), "JS-AUTHZ-006", "certain", js_mode)
+    _expect(_express(tmp_path, code), "JS-AUTHZ-006", "review", js_mode)
 
 
 _SEQ = ("const { Sequelize } = require('sequelize');\nconst db = new Sequelize('x');\n"
@@ -847,18 +846,18 @@ _SEQ = ("const { Sequelize } = require('sequelize');\nconst db = new Sequelize('
 
 
 @pytest.mark.parametrize("body,expected", [
-    ("res.json(await Post.findAll({ include: [Person] }));", "certain"),
-    ("res.json(await Post.findAll({ include: [{ model: Person }] }));", "certain"),
+    ("res.json(await Post.findAll({ include: [Person] }));", "review"),
+    ("res.json(await Post.findAll({ include: [{ model: Person }] }));", "review"),
     ("res.json(await Post.findAll({ include: [{ model: Person, attributes: ['name'] }] }));", None),
-    ("const { rows, count } = await Person.findAndCountAll();\nres.json({ rows, count });", "certain"),
+    ("const { rows, count } = await Person.findAndCountAll();\nres.json({ rows, count });", "review"),
 ])
 def test_exposure_of_related_and_counted_records(tmp_path, js_mode, body, expected):
     _expect(_express(tmp_path, _SEQ + _route(body, "get")), "JS-AUTHZ-006", expected, js_mode)
 
 
 @pytest.mark.parametrize("query,expected", [
-    ("prisma.post.findMany({ include: { comments: { include: { author: true } } } })", "certain"),
-    ("prisma.post.findMany({ select: { id: true, author: true } })", "certain"),
+    ("prisma.post.findMany({ include: { comments: { include: { author: true } } } })", "review"),
+    ("prisma.post.findMany({ select: { id: true, author: true } })", "review"),
     ("prisma.post.findMany({ select: { id: true, author: { select: { name: true } } } })", None),
 ])
 def test_exposure_prisma_relations(tmp_path, js_mode, query, expected):
@@ -875,7 +874,7 @@ def test_a_record_returned_by_an_insert(tmp_path, js_mode):
             "const { pgTable, text } = require('drizzle-orm/pg-core');\nconst db = drizzle('x');\n"
             "const users = pgTable('users', { id: text(), passwordHash: text() });\n")
     body = "const [u] = await db.insert(users).values({ id: '1' }).returning();\nres.json(u);"
-    _expect(_express(tmp_path, head + _route(body, "get")), "JS-AUTHZ-006", "certain", js_mode)
+    _expect(_express(tmp_path, head + _route(body, "get")), "JS-AUTHZ-006", "review", js_mode)
 
 
 def test_a_knex_users_table_is_review(tmp_path, js_mode):
@@ -887,7 +886,7 @@ def test_a_knex_users_table_is_review(tmp_path, js_mode):
 def test_other_records_of_the_route_are_named(tmp_path, js_mode):
     head = "const Key = mongoose.model('Key', new mongoose.Schema({ apiKey: String }));\n"
     body = "res.json({ me: await User.findById(req.user.id), keys: await Key.find() });"
-    found = _expect(_express(tmp_path, head + _route(body, "get")), "JS-AUTHZ-006", "certain", js_mode)
+    found = _expect(_express(tmp_path, head + _route(body, "get")), "JS-AUTHZ-006", "review", js_mode)
     assert "User" in found.description and "Key" in found.description
 
 
@@ -907,7 +906,7 @@ def test_a_repository_that_updates_is_no_record(tmp_path, js_mode):
              + "import { OrdersService } from './orders.service';\n@Controller('orders')\n"
              "export class OrdersController {\n  constructor(private readonly orders: OrdersService) {}\n"
              + controller + "}\n"}
-    _expect(_nest(tmp_path, controller, service, extra), "JS-AUTHZ-005", "certain", js_mode)
+    _expect(_nest(tmp_path, controller, service, extra), "JS-AUTHZ-005", "review", js_mode)
 
 
 def test_a_prisma_record_is_plain_beside_a_model_of_its_name(tmp_path, js_mode):
@@ -923,13 +922,13 @@ _SECRETS = ("const bcrypt = require('bcrypt');\nconst jwt = require('jsonwebtoke
 
 
 @pytest.mark.parametrize("body,expected", [
-    (_ID + "u.password = await bcrypt.hash(req.body.password, 10);\nawait u.save();\nres.json(u);", "certain"),
-    (_ID + "u.password = jwt.sign({ id: u.id }, 'k');\nawait u.save();\nres.json(u);", "certain"),
+    (_ID + "u.password = await bcrypt.hash(req.body.password, 10);\nawait u.save();\nres.json(u);", "review"),
+    (_ID + "u.password = jwt.sign({ id: u.id }, 'k');\nawait u.save();\nres.json(u);", "review"),
     ("const u = new User({ name: req.body.name });\nu.password = await bcrypt.hash(req.body.password, 10);\n"
-     "await u.save();\nres.json(u);", "certain"),
-    (_ID + "u.password = req.body.password;\nawait u.save();\nres.json(u);", "certain"),
+     "await u.save();\nres.json(u);", "review"),
+    (_ID + "u.password = req.body.password;\nawait u.save();\nres.json(u);", "review"),
     (_ID + "u.password = protect(u.password);\nres.json(u);", "review"),
-    (_LEAN + "res.json({ ...u, password: await bcrypt.hash('x', 10) });", "certain"),
+    (_LEAN + "res.json({ ...u, password: await bcrypt.hash('x', 10) });", "review"),
     # these take it out
     (_ID + "u.password = null;\nres.json(u);", None),
     (_ID + "u.password = '';\nres.json(u);", None),
@@ -1068,7 +1067,7 @@ def test_a_privileged_field_from_the_body(tmp_path, js_mode, body, expected):
 ])
 def test_a_field_the_code_sets_afterwards_is_not_the_clients(tmp_path, js_mode, body):
     found = _expect(_express(tmp_path, _route(body, "put", path="/me")), "JS-AUTHZ-005", "review", js_mode)
-    assert "client can then set" not in found.description and "No field that gives" not in found.description, \
+    assert "check whether the client can set it" not in found.description and "No field that gives" not in found.description, \
         found.description
     assert found.severity == "medium", found.description
 
@@ -1103,7 +1102,7 @@ def test_another_pipe_is_not_the_validation_pipe(tmp_path, js_mode, decorator, m
     assert "whitelist" not in found.description, found.description
 
 
-# -- certain only when nothing on the way can take the field out -----------------
+# -- quiet only when the field is surely taken out -------------------------------
 
 _FIELDS = {"fields.js": "exports.PUBLIC = ['name'];\nexports.SAFE = '-password';\n"}
 
@@ -1113,14 +1112,14 @@ _FIELDS = {"fields.js": "exports.PUBLIC = ['name'];\nexports.SAFE = '-password';
     (_ID + "res.json({ ...u._doc, password: undefined });", None),
     (_ID + "delete u._doc.password;\nres.json(u);", None),
     (_ID + "delete u.dataValues.password;\nres.json(u);", None),
-    (_ID + "res.json(u.dataValues);", "certain"),
+    (_ID + "res.json(u.dataValues);", "review"),
     ("let u = await User.findById(req.user.id);\nu = u.toObject();\ndelete u.password;\nres.json(u);", None),
-    ("let u = await User.findById(req.user.id);\nu = u.toObject();\nres.json(u);", "certain"),
+    ("let u = await User.findById(req.user.id);\nu = u.toObject();\nres.json(u);", "review"),
     ("let u = await User.findById(req.user.id);\nif (req.query.plain) u = u.toObject();\ndelete u.password;\n"
      "res.json(u);", "review"),
-    ("let u = await User.findById(req.user.id);\ndelete u.password;\nu = u.toObject();\nres.json(u);", "certain"),
+    ("let u = await User.findById(req.user.id);\ndelete u.password;\nu = u.toObject();\nres.json(u);", "review"),
     (_ID + "u.set('password', undefined);\nres.json(u);", None),
-    (_ID + "u.set('password', await hash('x'));\nres.json(u);", "certain"),
+    (_ID + "u.set('password', await hash('x'));\nres.json(u);", "review"),
     ("const { PUBLIC } = require('./fields');\nres.json(await User.find().select(PUBLIC));", None),
     ("const { PUBLIC } = require('./fields');\nres.json(await User.find({}, PUBLIC));", None),
     ("const { PUBLIC } = require('./fields');\nres.json(await User.find().select(PUBLIC.join(' ')));", None),
@@ -1128,9 +1127,9 @@ _FIELDS = {"fields.js": "exports.PUBLIC = ['name'];\nexports.SAFE = '-password';
     ("const { NONE } = require('./other');\nres.json(await User.find().select(NONE));", "review"),
     ("const { NONE } = require('./other');\nres.json(await User.find({}, NONE));", "review"),
     ("res.json(await User.find().select(columnsFor(req)));", "review"),
-    ("res.json(await User.find().select('password name'));", "certain"),
+    ("res.json(await User.find().select('password name'));", "review"),
 ])
-def test_exposure_is_certain_only_when_all_was_read(tmp_path, js_mode, body, expected):
+def test_exposure_is_quiet_only_when_the_field_is_taken_out(tmp_path, js_mode, body, expected):
     head = "const { hash } = require('bcrypt');\nconst { columnsFor } = require('columns');\n"
     _expect(_express(tmp_path, head + _route(body, "get", path="/me"), _FIELDS), "JS-AUTHZ-006", expected, js_mode)
 
@@ -1160,8 +1159,8 @@ _PEOPLE = ("import { Controller, Get, Param, UseInterceptors, HttpCode } from '@
 
 
 @pytest.mark.parametrize("decorator,main,expected", [
-    ("", "", "certain"),
-    ("  @HttpCode(200)\n", "", "certain"),
+    ("", "", "review"),
+    ("  @HttpCode(200)\n", "", "review"),
     ("  @UseInterceptors(new SerializeInterceptor(UserDto))\n", "", "review"),
     ("  @Serialize(UserDto)\n", "", "review"),
     ("", "async function main() { app.useGlobalInterceptors(new StripInterceptor()); }\n", "review"),
@@ -1184,10 +1183,10 @@ def test_a_nest_interceptor_may_serialise(tmp_path, js_mode, decorator, main, ex
 
 
 @pytest.mark.parametrize("response,expected", [
-    ("", "certain"),
+    ("", "review"),
     ("{ 200: { type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' } } } }", None),
     ("{ 200: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' } } } } }", None),
-    ("{ 200: { type: 'object', properties: { password: { type: 'string' } } } }", "certain"),
+    ("{ 200: { type: 'object', properties: { password: { type: 'string' } } } }", "review"),
     ("{ 200: { $ref: 'user#' } }", "review"),
     ("{ 200: Type.Object({ name: Type.String() }) }", "review"),
 ])
@@ -1250,21 +1249,21 @@ _FIND = "return User.findById(request.params.id);"
 
 
 @pytest.mark.parametrize("response,body,expected", [
-    ("{ 404: " + _SHAPE + " }", _FIND, "certain"),
-    ("{ 201: " + _SHAPE + " }", _FIND, "certain"),
+    ("{ 404: " + _SHAPE + " }", _FIND, "review"),
+    ("{ 201: " + _SHAPE + " }", _FIND, "review"),
     ("{ 201: " + _SHAPE + " }", "reply.code(201);\n  " + _FIND, None),
-    ("{ 200: " + _SHAPE + " }", "reply.code(201);\n  " + _FIND, "certain"),
+    ("{ 200: " + _SHAPE + " }", "reply.code(201);\n  " + _FIND, "review"),
     ("{ '2xx': " + _SHAPE + " }", "reply.code(201);\n  " + _FIND, None),
     ("{ default: " + _SHAPE + " }", _FIND, None),
     ("{ 400: " + _SHAPE + " }", "const u = await User.findById(request.params.id);\n"
-     "  if (!u) return reply.code(400).send({ error: 'no' });\n  return reply.send(u);", "certain"),
+     "  if (!u) return reply.code(400).send({ error: 'no' });\n  return reply.send(u);", "review"),
     ("{ 200: " + _SHAPE + " }", "const u = await User.findById(request.params.id);\n"
      "  if (!u) return reply.code(404).send({ error: 'no' });\n  return reply.send(u);", None),
     ("{ 200: " + _SHAPE + " }", "reply.code(request.params.id);\n  " + _FIND, "review"),
     # names are matched where the record stands
     ("{ 200: { type: 'object', properties: { refreshToken: { type: 'string' }, user: " + _SHAPE + " } } }",
      "const user = await User.findById(request.params.id);\n  return { refreshToken: 'x', user };", "review"),
-    ("{ 200: { type: 'object', properties: { password: { type: 'string' } } } }", _FIND, "certain"),
+    ("{ 200: { type: 'object', properties: { password: { type: 'string' } } } }", _FIND, "review"),
 ])
 def test_a_schema_counts_for_the_status_that_is_sent(tmp_path, js_mode, response, body, expected):
     code = (_FASTIFY + f"fastify.get('/users/:id', {{ schema: {{ response: {response} }} }}, "
@@ -1280,11 +1279,11 @@ _TOOLS = ("const bcrypt = require('bcrypt');\nconst jwt = require('jsonwebtoken'
 @pytest.mark.parametrize("body,expected", [
     # every value of a name is judged, and a later write puts the field back
     ("let hash = null;\nif (req.body.password) hash = await bcrypt.hash(req.body.password, 10);\n"
-     + _ID + "u.password = hash;\nawait u.save();\nres.json(u);", "certain"),
+     + _ID + "u.password = hash;\nawait u.save();\nres.json(u);", "review"),
     ("let token = null;\ntry { token = jwt.sign({ a: 1 }, 'k'); } catch (e) { return res.sendStatus(500); }\n"
-     + _ID + "u.password = token;\nres.json(u);", "certain"),
+     + _ID + "u.password = token;\nres.json(u);", "review"),
     (_ID + "u.password = '';\nif (req.body.password) u.password = await bcrypt.hash(req.body.password, 10);\n"
-     "res.json(u);", "certain"),
+     "res.json(u);", "review"),
     ("let none = null;\nif (req.query.x) none = '';\n" + _ID + "u.password = none;\nres.json(u);", None),
     (_ID + "u.password = await bcrypt.hash('x', 10);\nu.password = undefined;\nres.json(u);", None),
 ])
@@ -1428,20 +1427,31 @@ def test_a_default_does_not_set_the_field(tmp_path, js_mode, body, expected):
 def test_a_field_is_set_by_the_code_only_when_it_always_is(tmp_path, js_mode, body, fixed):
     found = [f for f in _express(tmp_path, _route(body, "put", path="/me")) if f.check_id == "JS-AUTHZ-005"]
     assert found, body
-    said = "client can then set" not in found[0].description
+    said = "check whether the client can set it" not in found[0].description
     assert said == fixed and ("sets role itself" in found[0].description) == fixed, found[0].description
     assert found[0].severity == ("medium" if fixed else "high"), found[0].description
 
 
 @pytest.mark.parametrize("body,expected", [
-    ("await User.create(req.body);", "certain"),
-    ("console.log(req.body);\nawait User.create(req.body);", "certain"),
+    ("await User.create(req.body);", "review"),
+    ("console.log(req.body);\nawait User.create(req.body);", "review"),
     ("_.unset(req.body, 'role');\nawait User.create(req.body);", "review"),
     ("const u = new User(req.body);\nu.set(defaultsFor(u));\nawait u.save();", "review"),
 ])
 def test_a_write_that_is_not_read_is_review(tmp_path, js_mode, body, expected):
     head = _MASS + "const { defaultsFor } = require('some-defaults');\n"
     _expect(_express(tmp_path, head + _route(body, "put", path="/me")), "JS-AUTHZ-005", expected, js_mode)
+
+
+@pytest.mark.parametrize("body", [
+    "const userId = req.user.id;\nawait User.create({ ...req.body, userId });",
+    "const role = 'user';\nawait User.create({ ...req.body, role });",
+    "await User.create({ ...req.body, role: req.user.role === 'admin' ? req.body.role : 'user' });",
+    "const u = await User.findById(req.user.id);\nObject.assign(u, req.body, { role: u.role });\nawait u.save();",
+])
+def test_a_field_the_code_also_writes_is_not_said_to_be_the_clients(tmp_path, js_mode, body):
+    found = _expect(_express(tmp_path, _route(body, "put", path="/me")), "JS-AUTHZ-005", "review", js_mode)
+    assert "can then set" not in found.description, found.description
 
 
 # -- the one note for routes behind a role check ----------------------------------
