@@ -354,6 +354,8 @@ name holding not, non, no or a production word counts as unknown. A finding is
 certain only when it holds for a plain `prod` whatever else is active; one that
 needs prd, live, another name (cloud, not-dev) or such a name to be off is
 REVIEW. The same goes for `@Profile` in code and `<beans profile>` in XML.
+A profile that the base settings switch on (`spring.profiles.include`) is still
+treated as unknown: what only its settings show is REVIEW, and a scan note says so.
 
 | Rule | Reports | REVIEW when | Can be missed |
 |---|---|---|---|

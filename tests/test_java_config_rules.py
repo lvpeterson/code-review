@@ -792,3 +792,90 @@ def test_exposure_that_only_a_missing_profile_would_end_is_review(tmp_path):
     config = STAR + "#---\nspring.config.activate.on-profile=!cloud\nmanagement.endpoints.web.exposure.include=health\n"
     out = run(tmp_path, {**app(WEB, ACTUATOR), RES: config})
     assert levels(out, "JAVA-CFG-003") == ["REVIEW"]
+
+
+# -- certain with and without another profile ------------------------------------
+
+def _block(profile: str, text: str) -> str:
+    return f"#---\nspring.config.activate.on-profile={profile}\n{text}"
+
+
+def _exposure(text: str) -> str:
+    return "management.endpoints.web.exposure.include=" + text + "\n"
+
+
+SHOW = "management.endpoint.env.show-values=always\n"
+NO_BEANS = "management.endpoint.beans.enabled=false\n"
+YAML = "src/main/resources/application.yml"
+
+
+def cfg3(tmp_path, config: str, path: str = RES):
+    out = run(tmp_path, {**app(WEB, ACTUATOR), path: config})
+    return [(f.confidence or "CERTAIN", f.title.partition(": ")[2], f.line)
+            for f in out if f.check_id == "JAVA-CFG-003"]
+
+
+@pytest.mark.parametrize("config", [
+    STAR + _block("!docker", SHOW),
+    STAR + _block("!cloud", STAR),
+    STAR + _block("!cloud", NO_BEANS),
+    STAR + _block("!docker", SHOW) + _block("!cloud", STAR),
+    STAR + _block("!docker", SHOW) + _block("cloud", STAR),
+    STAR + _block("!docker", NO_BEANS) + _block("!cloud", SHOW),
+])
+def test_exposed_with_and_without_the_other_profile_stays_certain(tmp_path, config):
+    assert "CERTAIN" in [c for c, _n, _l in cfg3(tmp_path, config)]
+
+
+def test_exposed_both_ways_in_yaml_stays_certain(tmp_path):
+    star = 'management:\n  endpoints:\n    web:\n      exposure:\n        include: "*"\n'
+    config = star + "---\nspring:\n  config:\n    activate:\n      on-profile: '!docker'\n" + star
+    assert [c for c, _n, _l in cfg3(tmp_path, config, YAML)] == ["CERTAIN"]
+
+
+@pytest.mark.parametrize("config,want", [
+    ("x=1\n" + _block("!docker", STAR), [("REVIEW", "*")]),
+    (STAR + _block("!docker", "management.server.port=9001\n"), [("REVIEW", "*")]),
+    (STAR + _block("!docker", "management.endpoints.web.exposure.exclude=*\n"), [("REVIEW", "*")]),
+    (STAR + _block("!docker", _exposure("health")), [("REVIEW", "*")]),
+    (_exposure("env") + _block("!docker", STAR), [("CERTAIN", "env"), ("REVIEW", "*")]),
+    (STAR + _block("!docker", _exposure("env")), [("CERTAIN", "env"), ("REVIEW", "*")]),
+    (_exposure("beans") + _block("!docker", _exposure("beans,env")), [("CERTAIN", "beans"), ("REVIEW", "beans, env")]),
+])
+def test_certain_on_one_side_only_is_review(tmp_path, config, want):
+    assert sorted((c, n) for c, n, _l in cfg3(tmp_path, config)) == sorted(want)
+
+
+def test_login_added_by_the_other_profile_is_review(tmp_path):
+    src = chain("http.authorizeHttpRequests(a -> a.anyRequest().authenticated()).httpBasic(b -> {});",
+                head='@Configuration\n@org.springframework.context.annotation.Profile("!docker")')
+    out = run(tmp_path, {**app(WEB, ACTUATOR, SECURITY), RES: STAR, SRC + "Sec.java": src})
+    assert "CERTAIN" not in levels(out, "JAVA-CFG-003")
+
+
+@pytest.mark.parametrize("config", [
+    STAR + _block("!docker", SHOW),
+    STAR + _block("!cloud", STAR),
+    _exposure("env") + _block("!docker", STAR),
+])
+def test_older_actuator_finding_gives_way_only_to_a_certain_one(tmp_path, config):
+    from checks.javaengine import project
+    from languages.java.spring_combined import SpringCombinedAnalyzer
+    write_tree(tmp_path, {**app(WEB, ACTUATOR), RES: config})
+    project.clear_cache()
+    found = SpringCombinedAnalyzer(tmp_path).analyze().findings
+    certain = {f.line for f in found if f.check_id == "JAVA-CFG-003" and f.confidence is None}
+    older = {f.line for f in found if f.check_id == "AUTH-004"}
+    assert 1 in certain | older
+
+
+@pytest.mark.parametrize("config,count", [
+    ("spring.profiles.include=monitoring\n" + _block("monitoring", STAR), 1),
+    ("spring.profiles.include=monitoring\n", 0),
+    (_block("monitoring", STAR), 0),
+])
+def test_note_when_the_base_settings_switch_on_a_profile(tmp_path, config, count):
+    write_tree(tmp_path, {**app(WEB, ACTUATOR), RES: config})
+    model = fresh_model(tmp_path)
+    rules_config.check(model, [])
+    assert len([n for n in model.notes if "spring.profiles.include" in n]) == count

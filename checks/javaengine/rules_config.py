@@ -62,11 +62,55 @@ def _key(f) -> tuple:
     return f.check_id, f.file, f.line
 
 
+_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def _flaw(model, f) -> tuple:
+    """What a finding is about, wherever its setting is written. CORS and TLS have several places per
+    module, so theirs stays with the line."""
+    if f.check_id in ("JAVA-CFG-001", "JAVA-CRY-002"):
+        return _key(f)
+    return f.check_id, model.module_of(f.file).dir, f.title.partition(": ")[0]
+
+
+def _holds(model, f, side: list) -> bool:
+    """`side` proves what `f` says: the same flaw, as severe, with every endpoint that `f` names."""
+    same = [g for g in side if g.confidence is None and _flaw(model, g) == _flaw(model, f)]
+    named = lambda g: {n for n in g.title.partition(": ")[2].split(", ") if n}  # noqa: E731
+    have = set().union(*map(named, same))
+    return any(_RANK[g.severity] >= _RANK[f.severity] for g in same) and ("*" in have or named(f) <= have)
+
+
+def _without_unknown(model, out: list, here: list, plain: list) -> None:
+    """A finding stays or becomes certain only when it is proven with and without the settings that need
+    a profile of unknown use to be off; `here` has them, `plain` does not."""
+    note = " This depends on which other profiles are active; check what production runs."
+    shown = {_key(f) for f in here}
+    for f in out:
+        if f.confidence is None and _key(f) in shown and not _holds(model, f, plain):
+            f.confidence = "REVIEW"
+            f.description += note
+    for g in plain:
+        at = next((i for i, f in enumerate(out) if _key(f) == _key(g)), None)
+        if g.confidence is None and _holds(model, g, here):
+            if any(_holds(model, g, [f]) for f in out):
+                continue                      # already reported as certain, here or on another line
+            if at is None:
+                out.append(g)
+            else:
+                out[at] = g
+        elif at is None:
+            g.confidence = "REVIEW"
+            g.description += note
+            out.append(g)
+
+
 def _other_profiles(model, routes, out: list) -> None:
     """Settings of a profile that may or may not be production: what only they show is added as REVIEW,
     and a finding that an active profile takes away is not certain."""
     names: set[str] = set()
     active: set[str] = set()
+    switched: set[str] = set()        # profiles the base settings always switch on
     negated = False                   # a setting that holds only while some profile is off
     for mod in model.modules:
         config = _config(model, mod)
@@ -75,30 +119,23 @@ def _other_profiles(model, routes, out: list) -> None:
             negated = negated or (applies and _profile_verdict(cv.profile) == "maybe")
         for key in ("spring.profiles.active", "spring.profiles.include"):
             active.update(p.lower() for p in _items(config, key)[0])
+        included = config.get_list("spring.profiles.include", plain=True) or []
+        switched.update(p.strip().lower() for cv in included for p in cv.value.split(","))
+    if switched & names:
+        model.notes.append("The base settings switch on another profile (spring.profiles.include); what only that "
+                           "profile's settings show is REVIEW.")
     # only the rules that read settings
     checks = (("CORS", _cors), ("TLS", _tls), ("actuator", _actuator), ("dev feature", _dev),
               ("API inventory", lambda m, _r: _api_docs(m)))
-    base = {_key(f) for f in out}
     if negated:
-        same = lambda f: (*_key(f), f.severity, f.description)  # noqa: E731
-        here = {same(f) for f in _run(model, routes, checks)}
+        here = _run(model, routes, checks)
         model.cache["config_profile"] = _PLAIN
         try:
             plain = _run(model, routes, checks)
         finally:
             del model.cache["config_profile"]
-        there = {same(f) for f in plain}
-        note = " This depends on which other profiles are active; check what production runs."
-        for f in out:
-            if f.confidence is None and same(f) in here and same(f) not in there:
-                f.confidence = "REVIEW"
-                f.description += note
-        for f in plain:
-            if _key(f) not in base:
-                base.add(_key(f))
-                f.confidence = "REVIEW"
-                f.description += note
-                out.append(f)
+        _without_unknown(model, out, here, plain)
+    base = {_key(f) for f in out}
     for name in sorted(names):
         model.cache["config_profile"] = name
         try:
