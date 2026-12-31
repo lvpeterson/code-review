@@ -17,7 +17,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from checks.javaengine import (entry_points, frameworks, project, routes_jaxrs, routes_servlet,
-                               routes_spring, rules_auth, rules_coverage, rules_parsers, rules_taint)
+                               routes_spring, rules_auth, rules_config, rules_coverage, rules_errors,
+                               rules_parsers, rules_resources, rules_taint)
 from checks.javaengine.findings import java_finding
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
@@ -32,6 +33,10 @@ _NOT_SPRING = ("The IDOR, mass assignment, sort field and CORS checks of the old
 RULE_MODULES: tuple = (
     ("rules_parsers", rules_parsers.check,
      "the XML parser, deserialization, template output, validation and CDN findings are missing"),
+    ("rules_resources", rules_resources.check,
+     "the resource, business-flow and external-response findings are missing"),
+    ("rules_errors", rules_errors.check, "no logging or error handling finding was checked"),
+    ("rules_config", rules_config.check, "configuration was not checked"),
 )
 
 

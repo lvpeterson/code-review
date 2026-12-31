@@ -26,7 +26,7 @@ from checks.php.parse import _preorder, node_text
 from checks.php.project import _BUILTIN_PREFIXES, _BUILTINS, _CALLS, _CLASSES, _INCLUDES, Budget, Func, Project
 from checks.php.tables import (BY_REF, BY_REF_REST, ENV_ARRAYS, NUMBER_TYPES, OBJECT_MARKS, SERVER_ARRAYS, SQL_FACADE,
                                SQL_METHODS, SQL_RAW_METHODS, SUPERGLOBALS, XSS_USES, Use)
-from checks.php.values import (PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse, escaped_uses, fold,
+from checks.php.values import (LOST, PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN, UNKNOWN_STATE, Value, collapse, escaped_uses, fold,
                                is_number, join, lit, safe_for)
 
 DEPTH = 5               # calls followed from a function; CODE_REVIEW_PHP_DEPTH changes it
@@ -190,15 +190,20 @@ class Engine:
         assigned: dict = {}
         for turn in range(_PASSES):
             before, before_assigned = table, assigned
-            table, assigned = self._collect(results, ("prop", "add")), self._collect(results, ("prop",))
-            changed = {key for now, old in ((table, before), (assigned, before_assigned))
-                       for key in now.keys() | old.keys() if now.get(key) != old.get(key)}
-            if turn and not changed:
-                break
-            self.table, self.assigned, self._values = table, assigned, {}
-            again = [f for f, found in results.items()
-                     if (any(key[:2] in changed for key in found.reads) if turn
-                         else any(self._property(*key) is not None for key in found.reads))]
+            while True:
+                table, assigned = self._collect(results, ("prop", "add")), self._collect(results, ("prop",))
+                changed = {key for now, old in ((table, before), (assigned, before_assigned))
+                           for key in now.keys() | old.keys() if now.get(key) != old.get(key)}
+                if turn and not changed:
+                    again = []
+                    break
+                self.table, self.assigned, self._values = table, assigned, {}
+                again = [f for f, found in results.items()
+                         if (any(key[:2] in changed for key in found.reads) if turn
+                             else any(self._property(*key) is not None for key in found.reads))]
+                # those that will not be walked again change the table, before the others read it
+                if not any([self._outdated(results[f]) for f in again if self._spent(f.file)]):
+                    break
             if not again:
                 break
             for groups in self.memo.values():       # what read a property was worked out without it
@@ -217,6 +222,20 @@ class Engine:
         if limit is not None and self.walked > limit:
             return True
         return self.budget is not None and self.budget.spent()
+
+    def _in_time(self, walker: _Walker) -> None:
+        """No function gets more time than is left of that for the whole walk."""
+        if self.budget is not None:
+            walker.end = min(walker.end, self.budget.end)
+
+    def _outdated(self, found) -> bool:
+        """For a function that should be walked again and is not: what it keeps in properties may be something else
+        by now. Whether that changed anything."""
+        changed = False
+        for key, value in found.writes.items():
+            if key[0] in ("prop", "add") and (new := join(value, LOST)) != value:
+                found.writes[key], changed = new, True
+        return changed
 
     def _collect(self, results: dict, kinds: tuple) -> dict:
         table: dict = {}
@@ -238,6 +257,7 @@ class Engine:
         walker = _Walker(self.project, self.project.files[func.file])
         walker.engine, walker.remaining, walker.seeded, walker.all_args = self, remaining, seeds, all_args
         walker.out_names = self._out_names(func)
+        self._in_time(walker)
         closures, unfinished, plain_type = set(), False, None
         try:
             yield walker.function(func, dict(captured))
@@ -403,7 +423,8 @@ class Engine:
             entry = yield self.compute(func, {n: replace(v, params=names({n})) for n, v in inputs.items()},
                                        {n: replace(v, params=names({n})) for n, v in shared_inputs.items()},
                                        rest, remaining)
-            caller.end += time.monotonic() - start
+            caller.end += time.monotonic() - start      # the callee's time is its own, within that of the scan
+            self._in_time(caller)
             groups.setdefault(key, []).append((remaining, entry))
         if not cut:
             caller.height = max(caller.height, entry.height + 1)

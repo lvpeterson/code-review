@@ -36,6 +36,17 @@ line, and counts the gaps at the top: a router or Fastify instance on which no r
 be read, a NestJS route added outside a controller, and a method picked at run time (`app[method](path, handler)`). Test files come last; one the app
 cannot load is only in the notes.
 
+## Routes from test code
+
+A route that only test code makes is marked "from test code", counted apart and listed after the app's own: one written in a
+test file, or an app's route on a test's own instance when the real app has it too. In doubt a route is the app's own. Test files
+named as such (`.test.`, `.spec.`, `__tests__`, `__mocks__`) are left out when nothing can load them.
+
+## A file that several tsconfigs include
+
+When they give an alias to different files, the import stands for each of them: a login check counts only when all of them are
+checks. Not seen: a file that one tsconfig includes and another only reaches through an import. The alias of the first one counts.
+
 ## Detection
 
 `detector.detect_frameworks` reads every `package.json`:

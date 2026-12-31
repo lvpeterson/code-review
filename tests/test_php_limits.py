@@ -344,3 +344,65 @@ def test_the_case_of_an_entry_file_does_not_matter(write, monkeypatch, entry):
 def test_a_namespace_after_declare_on_one_line_is_read(write):
     assert not order.bundled(php.build(write({"z.php": NAMED % "Shop",
                                               "lib/a.php": "<?php declare(strict_types=1); namespace Shop\\Mail;\n"})))
+
+
+# ------------------------------------------------------------------ the time of one function, within that of the scan
+
+SLOW = ("<?php\nfunction inner() { " + "$b = 1; " * 600 + "}\nfunction outer() { inner(); " + "$a = 1; " * 600
+        + "}\n")
+
+
+def test_one_function_never_gets_more_than_the_scan_has_left(write, monkeypatch):
+    project = php.build(write({"z.php": SLOW}))
+    monkeypatch.setattr(rules_taint, "SCAN_SECONDS", 100.0)
+    monkeypatch.setattr(flow, "FUNCTION_SECONDS", 100_000.0)
+    ends, visit, now = [], flow._Walker.visit, [time.monotonic()]
+    monkeypatch.setattr(flow._Walker, "visit", lambda self, node: ends.append(self.end) or visit(self, node))
+
+    def clock():
+        now[0] += 7.0
+        return now[0]
+    monkeypatch.setattr(time, "monotonic", clock)
+    notes = scan(project)[1]
+    assert max(ends) <= project.clocks[-1].end
+    assert project.clocked and any("not followed to the end" in n and "z.php" in n for n in notes)
+
+
+def test_a_function_within_the_time_of_the_scan_is_followed_to_its_end(write):
+    project = php.build(write({"z.php": SLOW}))
+    notes = scan(project)[1]
+    assert not project.clocked and not any("not followed to the end" in n for n in notes)
+
+
+# ------------------------------------------------------------------ a property that a method was not followed for again
+
+def kept(visibility="public", copied="raw"):
+    """A library class where one method keeps a value and another copies it on: that one is read before the first
+    is known, and has to be followed again. The request is read by the page: a file that reads it is no library."""
+    return {"AAA/a.php": ("<?php\nclass Req { %s $raw = 'ls'; private $other = 'ls'; %s $data = 'ls';\n"
+                          " function load($v) { $this->raw = $v; }\n"
+                          " function fill() { $this->data = $this->%s; } }\n") % (visibility, visibility,
+                                                                                copied),
+            "z.php": "<?php\nrequire 'AAA/a.php';\nclass Page extends Req { function show($c) { mysqli_query($c, $this->data); } }\n"
+                     f"$r = new Page();\n$r->load({GET}['x']);\n$r->show($db);\n"}
+
+
+def shown(findings):
+    return [(f.check_id, f.confidence) for f in findings]
+
+
+@pytest.mark.parametrize("visibility", ["public", "protected"])
+def test_a_value_that_was_not_worked_out_again_is_not_trusted(write, monkeypatch, visibility):
+    root = write(LIBRARY | kept(visibility))
+    assert shown(scan(php.build(root))[0]) == [("SQLI-001", None)]
+    monkeypatch.setattr(rules_taint, "LIBRARY_STEPS", 600)
+    findings, notes = scan(php.build(root))
+    assert "AAA/a.php" in not_followed(notes)
+    assert shown(findings) == [("SQLI-001", "REVIEW")]
+
+
+@pytest.mark.parametrize("steps", [600, 100_000])
+def test_a_property_that_copies_nothing_new_stays_quiet(write, monkeypatch, steps):
+    monkeypatch.setattr(rules_taint, "LIBRARY_STEPS", steps)
+    files = LIBRARY | kept("protected", "other")
+    assert shown(scan(php.build(write(files)))[0]) == []

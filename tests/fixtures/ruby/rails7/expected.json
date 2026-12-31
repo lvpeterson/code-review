@@ -1,6 +1,54 @@
 {
   "findings": [
     [
+      "RB-RES-001",
+      "app/controllers/admin/users_controller.rb",
+      5,
+      "REVIEW"
+    ],
+    [
+      "RB-CFG-003",
+      "config/application.rb",
+      1,
+      "REVIEW"
+    ],
+    [
+      "RB-CRY-004",
+      "config/application.rb",
+      1,
+      "REVIEW"
+    ],
+    [
+      "RB-LOG-001",
+      "config/application.rb",
+      1,
+      "REVIEW"
+    ],
+    [
+      "RB-AUTH-003",
+      "config/routes.rb",
+      2,
+      "REVIEW"
+    ],
+    [
+      "RB-DES-001",
+      "config/routes.rb",
+      2,
+      "REVIEW"
+    ],
+    [
+      "RB-RES-003",
+      "config/routes.rb",
+      15,
+      "REVIEW"
+    ],
+    [
+      "RB-SCA-002",
+      "Gemfile.lock",
+      7,
+      null
+    ],
+    [
       "RB-AUTHN-001",
       "app/api/base.rb",
       12,

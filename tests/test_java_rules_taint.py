@@ -168,7 +168,9 @@ def test_step_crash_is_contained(tmp_path, monkeypatch):
     monkeypatch.setattr(taint_solver, "solve", boom)
     res = scan_tree(tmp_path, {SRC + "C.java": controller('  @GetMapping("/a") void a(String q) {}')})
     spring = res["spring"]
-    assert [f.check_id for f in spring.findings] == ["JAVA-AUTHZ-001"]
+    ids = [f.check_id for f in spring.findings]
+    assert ids.count("JAVA-AUTHZ-001") == 1
+    assert not [i for i in ids if i.startswith(("JAVA-INJ-", "JAVA-PATH-", "JAVA-SSRF-"))]
     assert "rules_taint" in spring.degraded
     assert any("taint analysis failed" in n and "no injection finding was checked" in n for n in spring.notes)
 
