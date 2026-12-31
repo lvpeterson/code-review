@@ -436,7 +436,7 @@ table for all three kinds of route:
 | Route | AUTH-001 |
 |---|---|
 | unknown state | REVIEW |
-| unprotected, Laravel or Symfony, any verb, and a handler seen to change or delete an existing record | REVIEW, severity high (was: certain; changed 2026-12-30); a GET that only counts, such as `increment('views')`, medium |
+| unprotected, Laravel or Symfony, any verb, and a handler seen to change or delete an existing record | REVIEW, severity high (was: certain; changed 2026-12-30); in Laravel a GET that only counts, such as `increment('views')`, medium |
 | the same with `guest`, `signed`, or a signature, password check or password hashing in the handler (login, sign-up, webhooks) | REVIEW |
 | the same, but the handler only adds a record or sends mail (contact forms, sign-up) | REVIEW |
 | unprotected, any verb, handler seen to write something else | REVIEW |

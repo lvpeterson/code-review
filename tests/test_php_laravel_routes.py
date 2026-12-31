@@ -195,6 +195,11 @@ def test_high_when_an_existing_record_is_changed(tmp_path, body):
     assert (finding.confidence, finding.severity) == ("REVIEW", "high")
 
 
+def test_a_post_that_counts_is_high(tmp_path):
+    result = handled(tmp_path, "Post::where('id', $id)->increment('balance', 5);")
+    assert [f.severity for f in s.auth_findings(result, P)] == ["high"]
+
+
 def test_high_for_a_bound_model(tmp_path):
     result = handled(tmp_path, "$post->delete();", params="Post $post")
     assert s.auth_findings(result, P)[0].severity == "high"
