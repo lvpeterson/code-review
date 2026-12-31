@@ -527,3 +527,77 @@ def test_entries_of_an_object_made_in_a_helper(tmp_path, js_mode, depth, method)
 def test_a_generated_client_in_any_folder(tmp_path, js_mode, folder, call):
     setup = f"const {{ PrismaClient, Prisma }} = require('{folder}');\nconst prisma = new PrismaClient();"
     _judged(tmp_path, js_mode, setup, call, "JS-INJ-001")
+
+
+# -- a wrapper with spread arguments ------------------------------------------
+
+_WRAPPERS = {
+    "rest": "const run = (...args) => db.query(...args);",
+    "named_first": "const run = (text, ...rest) => db.query(text, ...rest);",
+    "apply": "function run(...args) { return db.query.apply(db, args); }",
+    "call": "function run(...args) { return db.query.call(db, ...args); }",
+    "closure": "function run(...args) { return new Promise((done) => done(db.query(...args))); }",
+}
+_BOUND = "'select * from t where id = $1', [req.params.id]"
+_BUILT = "'select * from t where id = ' + req.params.id"
+
+
+def _wrapped(kind, depth, shape):
+    out, name = [_WRAPPERS[kind]], "run"
+    if depth == 2:
+        out.append("const outer = (...all) => run(...all);" if shape == "rest" else
+                   "const outer = (first, ...more) => run(first, ...more);")
+        name = "outer"
+    return "\n".join(out), name
+
+
+@pytest.mark.parametrize("across", [False, True])
+@pytest.mark.parametrize("depth,shape", [(1, "rest"), (2, "rest"), (2, "named")])
+@pytest.mark.parametrize("kind", _WRAPPERS)
+def test_a_wrapper_with_spread_arguments(tmp_path, js_mode, kind, depth, shape, across):
+    helpers, call = _wrapped(kind, depth, shape)
+    for arguments, reported in ((_BOUND, False), (_BUILT, True), (_BUILT + ", [1]", True)):
+        if across:
+            code = _APP + f"const {{ {call} }} = require('./db');\napp.post('/a', async (req, res) => {{\n" \
+                   f"  await {call}({arguments});\n}});\n"
+            files = {"a.js": code, "db.js": f"{_LIBS['pg']}\n{helpers}\nmodule.exports = {{ {call} }};\n"}
+        else:
+            files = {"a.js": _APP + _LIBS["pg"] + f"\n{helpers}\napp.post('/a', async (req, res) => {{\n"
+                                                  f"  await {call}({arguments});\n}});\n"}
+        model = _model(tmp_path / str(len(arguments)), files)
+        found = rules_injection.check(model, routes_express.discover(model)[0])
+        assert bool(found) == reported, [(f.line, f.confidence, f.description) for f in found]
+        assert all("request data" in f.title for f in found), found
+
+
+@pytest.mark.parametrize("setup,body,want", [
+    # which argument is handed on cannot be told: a doubt, never nothing
+    ("function run(args) { return db.query(...args); }", f"run([{_BUILT}]);", "REVIEW"),
+    ("function run(args) { return db.query(...args); }", f"run([{_BOUND}]);", "REVIEW"),
+    ("function run(...args) { args.shift(); return db.query(...args); }", f"run(1, {_BUILT});", "REVIEW"),
+    ("function run(...args) { return db.query(...args.slice(1)); }", f"run(1, {_BUILT});", "REVIEW"),
+    ("function run(...args) { args = args.slice(1); return db.query(...args); }", f"run(1, {_BUILT});", "REVIEW"),
+    ("function run(...args) { args.unshift('select 1'); return db.query(...args); }", f"run({_BUILT});", "REVIEW"),
+    ("function send(text, values) { db.query(text, values); }\nfunction run(args) { send(...args); }",
+     f"run([{_BOUND}]);", "REVIEW"),
+    ("const send = (...args) => db.query(...args);", f"send(...[{_BUILT}]);", "REVIEW"),
+    ("function send(text, values) { db.query(text, values); }\nconst run = (...args) => send(...args);",
+     f"run({_BOUND});", None),
+    ("function send(text, values) { db.query(text, values); }\nconst run = (...args) => send(...args);",
+     f"run({_BUILT});", "JS-INJ-001"),
+    ("const run = (...args) => db.query(args[0], args[1]);", f"run({_BOUND});", None),
+    # the elements moved: any of them may be the one that is read
+    ("const run = (...args) => db.query(args.slice(1)[0]);", f"run(1, {_BUILT});", "REVIEW_OR_SURE"),
+    ("function run(...args) { args.shift(); return db.query(args[0]); }", f"run(1, {_BUILT});", "REVIEW_OR_SURE"),
+    ("const run = (...args) => { const [a, ...more] = args; db.query(more[0]); };", f"run(1, {_BUILT});",
+     "REVIEW_OR_SURE"),
+    ("const run = (...args) => db.query(args.reverse()[0]);", f"run({_BUILT}, 1);", "REVIEW_OR_SURE"),
+    ("const run = (...args) => db.query(args.filter(Boolean)[0]);", f"run(0, {_BUILT});", "REVIEW_OR_SURE"),
+    ("const run = (...args) => { for (const a of args) exec(a); };", "run('ls', req.body.a);", "JS-INJ-003"),
+    ("const run = (...args) => spawn(...args);", "run('sh', ['-c', req.body.a]);", "REVIEW"),
+])
+def test_spread_arguments(tmp_path, js_mode, setup, body, want):
+    if want == "REVIEW_OR_SURE":
+        assert _scan(tmp_path, _HELPED + setup, body)
+    else:
+        _judged(tmp_path, js_mode, setup, body, want)
