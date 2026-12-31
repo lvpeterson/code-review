@@ -32,7 +32,15 @@ _CURRENT = frozenset({"fromCurrentContextPath", "fromCurrentRequest", "fromCurre
 # The response headers where a value from the request does harm by itself.
 _HEADERS = frozenset({"set-cookie", "cookie", "content-type"})
 FORWARD = "Internal forward to a path from the request"
-_MOVES = frozenset({"host", "scheme", "userInfo", "uri", "uriComponents", "schemeSpecificPart"})
+# What a builder chain may do between its fixed start and the print, and the ways to print it.
+_ADDS = frozenset({"queryParam", "queryParams", "queryParamIfPresent", "replaceQuery", "replaceQueryParam",
+                   "replaceQueryParams", "query", "fragment", "pathSegment", "uriVariables", "build",
+                   "buildAndExpand", "expand", "encode", "toUri"})
+_PRINTS = frozenset({"toUriString", "toUri", "toString", "toASCIIString", "toURL"})
+# Calls on a printed URL that leave it whole.
+_WHOLE = _PRINTS | {"valueOf", "create", "trim", "concat", "format", "formatted", "requireNonNull", "of", "just"}
+# In `Taint.cleansed`: "redirect" came from such a chain, and is lost when the text is taken apart.
+_BUILT = "built"
 _CHECK = re.compile(r"(?i)contains|startswith|endswith|matches|equals|matcher|find|valid|allow|safe|check|match|white")
 _REDIRECT_STATUS = re.compile(r"FOUND|SEE_OTHER|MOVED|TEMPORARY_REDIRECT|PERMANENT_REDIRECT|seeOther|"
                               r"temporaryRedirect|^30[12378]$")
@@ -46,28 +54,63 @@ def safe_url(head: str | None) -> bool:
     return head is not None and _SAFE_URL.match(_strip(head)) is not None
 
 
+def _fixed_start(walk, e: dict) -> bool:
+    """A builder that starts at this application or at a constant path."""
+    name, args, obj = e.get("name"), e.get("args") or [], e.get("obj")
+    if name in _CURRENT:
+        return "ServletUriComponentsBuilder" in _words(obj)
+    if name != "fromPath" or "UriComponentsBuilder" not in _words(obj):
+        return False
+    start = walk.constant(args[0]) if len(args) == 1 else None
+    return start is not None and re.match(r"/?[A-Za-z0-9_]", start) is not None
+
+
 def fixed_builder(walk, e: dict) -> bool:
-    """A URI builder chain that starts at this application or at a constant path, and never moves."""
+    """One unbroken chain that prints a URL: from a fixed start, through calls that can only add to the
+    query, the fragment or the path. A list of what is safe: any other call, or a builder held in a
+    variable, settles nothing."""
+    if e.get("name") not in _PRINTS:
+        return False
+    while True:
+        e = e.get("obj")
+        if not isinstance(e, dict) or e.get("k") != "call":
+            return False
+        if _fixed_start(walk, e):
+            return True
+        name, args = e.get("name"), e.get("args") or []
+        if not (name in _ADDS or name == "path" and len(args) == 1 and walk.constant(args[0]) is not None):
+            return False
+
+
+def held_builder(walk, e: dict) -> bool:
+    """A call on a local that began as a fixed builder: what was done to it since is not followed."""
     seen: set[str] = set()
     while isinstance(e, dict):
-        if e.get("k") == "name":            # a builder held in a local: how it was made
+        if e.get("k") == "name":
             name = e.get("id") or ""
             if name in seen:
                 return False
             seen.add(name)
             e = walk.collections.get(name)
-            continue
-        if e.get("k") != "call" or e.get("name") in _MOVES:
+        elif e.get("k") != "call":
             return False
-        name, args, obj = e.get("name"), e.get("args") or [], e.get("obj")
-        if name in _CURRENT:
-            return "ServletUriComponentsBuilder" in _words(obj)
-        if name == "fromPath":
-            start = walk.constant(args[0]) if len(args) == 1 else None
-            return start is not None and re.match(r"/?[A-Za-z0-9_]", start) is not None \
-                and "UriComponentsBuilder" in _words(obj)
-        e = obj
+        elif _fixed_start(walk, e):
+            return bool(seen)
+        else:
+            e = e.get("obj")
     return False
+
+
+def built(walk, e: dict, value):
+    """`value` after a call, with what a fixed builder chain says about its host."""
+    if _BUILT in value.cleansed and e.get("name") not in _WHOLE \
+            and not walk.index.resolve_call(walk.f, walk.t, walk.m, e):
+        value = replace(value, cleansed=value.cleansed - {_BUILT, "redirect"})
+    if fixed_builder(walk, e):
+        return replace(value, cleansed=value.cleansed | {_BUILT, "redirect"})
+    if e.get("name") in _PRINTS and held_builder(walk, e):
+        walk.doubt(value)
+    return value
 
 
 def prefixed(value, prefix: str):

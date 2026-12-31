@@ -353,11 +353,18 @@ is REVIEW when, on the way, the value (or what it was made from) is used in any
 condition (even a null check), is handed to a method of the project or an unknown
 one, or goes through a call that may change or test it. Trimming, joining,
 decoding and building text or a URL do not count. Still missed: a check made by
-a filter, an aspect or an annotation, or on a copy kept in a field. The four
+a filter, an aspect or an annotation, or on a copy kept in a field. A check
+made inside a helper goes with the value the helper returns. The four
 older rules (SQL, command, path, SSRF) do not use this.
 
 `ALLOWED.contains(value)` on a constant collection settles redirects, view
 names, templates and JNDI names.
+
+A URI builder is safe for a redirect only as one unbroken chain: from
+`fromPath("/...")` or `ServletUriComponentsBuilder.fromCurrent...`, through
+calls that add query parameters, a fragment, path segments or a constant path,
+to `toUriString`, `toUri` or `toString`. Anything else, such as a builder kept
+in a variable or a call that takes the printed URL apart, is reported.
 
 Not checked: cookie values handed to `addCookie`, `ResponseEntity` headers other than `Location`, and a
 returned `ResponseEntity<?>` or `ResponseEntity<Object>` body (XSS).

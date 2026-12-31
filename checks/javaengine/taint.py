@@ -2123,10 +2123,8 @@ class _Walk:
         value = self.invoke(e, recv, args)
         if value is not None and e.get("k") != "new" and not value.cleansed >= ALL and self.rewrites(e):
             value = _rewritten(value)
-        if value is not None and e.get("k") == "call" and taint_web.fixed_builder(self, e):
-            value = replace(value, cleansed=value.cleansed | {"redirect"})
         if value is not None and e.get("k") == "call":
-            value = self.encoded(e, value)
+            value = self.encoded(e, taint_web.built(self, e, value))
         if (value is not None and e.get("k") == "call" and e.get("name") == "getResource"
                 and self.receiver_type(e) in _SHIPPED):
             value = replace(value, cleansed=value.cleansed | {"ssrf"})

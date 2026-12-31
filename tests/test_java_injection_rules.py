@@ -440,3 +440,41 @@ def test_doubt_inside_a_helper_of_another_class_and_a_plain_helper(tmp_path):
     assert rules(run(tmp_path, text, **{"Params.java": params})) == [
         (line_of(text, "Params.next(q)"), "JAVA-REDIR-001", "REVIEW"),
         (line_of(text, "Params.plain(q)"), "JAVA-REDIR-001", None)]
+
+
+BUILDERS = ("import org.springframework.web.util.UriComponentsBuilder;\n"
+            "import org.springframework.web.servlet.support.ServletUriComponentsBuilder;\n")
+
+
+@pytest.mark.parametrize("sink", [
+    'UriComponentsBuilder b = UriComponentsBuilder.fromPath("/cb"); b.host(v); r.sendRedirect(b.toUriString());',
+    'var b = UriComponentsBuilder.fromPath("/cb"); b.queryParam("u", v); r.sendRedirect(b.toUriString());',
+    'r.sendRedirect(UriComponentsBuilder.fromPath("/cb").replacePath(v).toUriString());',
+    'r.sendRedirect(UriComponentsBuilder.fromPath("/cb").path(v).toUriString());',
+    'r.sendRedirect(UriComponentsBuilder.fromPath("/cb").queryParam("u", v).build().getQueryParams().getFirst("u"));',
+    'r.sendRedirect(UriComponentsBuilder.fromPath("/cb").queryParam("u", v).toUriString().substring(6));',
+    'String s = UriComponentsBuilder.fromPath("/cb").queryParam("u", v).toUriString(); r.sendRedirect(s.substring(6));',
+    'r.sendRedirect(UriComponentsBuilder.fromPath("/cb").queryParam("u", v).build().toUri().getQuery());',
+])
+def test_only_an_unbroken_builder_chain_stays_on_this_host(tmp_path, sink):
+    found = run(tmp_path, web(f'''
+  @GetMapping("/a") void a(@RequestParam String v, HttpServletResponse r) throws Exception {{
+    {sink} }}
+''', annotation="@Controller", imports=BUILDERS))
+    assert [f.check_id for f in found] == ["JAVA-REDIR-001"]
+
+
+def test_builder_chains_that_only_add_stay_quiet(tmp_path):
+    expect(tmp_path, '''
+  @GetMapping("/a") void a(@RequestParam String v, HttpServletResponse r) throws Exception {
+    r.sendRedirect(UriComponentsBuilder.fromPath("/cb").pathSegment(v).queryParam("q", v).fragment(v)
+        .build().encode().toUriString()); }
+  @GetMapping("/b") void b(@RequestParam String v, HttpServletResponse r) throws Exception {
+    r.sendRedirect(ServletUriComponentsBuilder.fromCurrentRequest().replaceQueryParam("q", v).build().toString()); }
+  @GetMapping("/c") void c(@RequestParam String v, HttpServletResponse r) throws Exception {
+    String s = UriComponentsBuilder.fromPath("/cb").queryParam("q", v).build().toUri().toString();
+    r.sendRedirect(s); }
+  @GetMapping("/d") void d(@RequestParam String v, HttpServletResponse r) throws Exception {
+    r.sendRedirect(home(v)); }
+  private String home(String v) { return UriComponentsBuilder.fromPath("/h").queryParam("q", v).toUriString(); }
+''', [], annotation="@Controller", imports=BUILDERS)
