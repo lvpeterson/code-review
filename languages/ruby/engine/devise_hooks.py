@@ -1,6 +1,6 @@
 """Devise redirects to what a path hook of a controller returns: each returned value is a `redirect_to` target.
 
-The hook is evaluated once, with every returned value marked as a redirect; its parameters are records, so a column of
+The hook is evaluated with every returned value marked as a redirect; its parameters are records, so a column of
 one is stored data (REVIEW). It is certain
 only where Devise is known to call it: in a subclass of a Devise controller, and for sign in and sign out in what
 `ApplicationController` has. Devise's other controllers define the other hooks themselves, over the parent's."""
@@ -11,6 +11,7 @@ from dataclasses import replace
 
 from languages.ruby.engine.ir import Expr, Stmt, default_stmts
 from languages.ruby.engine.libraries import controller_class, gems
+from languages.ruby.engine.route_names import _project_names
 from languages.ruby.engine.solver_resolve import get_resolver
 from languages.ruby.engine.taint import Env, Frame, Hit, evaluate, mentioned
 from languages.ruby.engine.taint_values import Value
@@ -88,7 +89,8 @@ def _returns(stmts: list, hook: str) -> None:
 
 def _in_app(project, stmts: list) -> None:
     """What a route helper `x_path(..)` is given only fills a route of this application: it cannot name another target.
-    Empty those calls, unless the project has a method of that name."""
+    Empty those calls, unless the project gives that name a meaning of its own."""
+    own = _project_names(get_resolver(project))
     todo = list(stmts)
     while todo:
         x = todo.pop()
@@ -97,7 +99,7 @@ def _in_app(project, stmts: list) -> None:
             todo += [*x.then, *x.orelse, *x.ensure, *(s for r in x.rescues for s in r.body)]
             continue
         if x.kind == "call" and x.receiver is None and x.name.endswith("_path") and x.name not in _ASSET_PATHS \
-                and not get_resolver(project).by_name(x.name):
+                and x.name not in own:
             x.args, x.kwargs = [], {}
         todo += [y for y in (x.receiver, x.block_pass, *x.args, *x.parts, *x.kwargs.values()) if y is not None]
         todo += x.block.body if x.block is not None else []
@@ -164,15 +166,19 @@ def hook_hits(project) -> list[Hit]:
         body = deepcopy(m.body)
         _returns(body, m.name)
         _tail(body, m.name)
-        _in_app(project, body)
+        inside = deepcopy(body)
+        _in_app(project, inside)
         frame = Frame(project, cls, False, m.file, "rails", {}, solver.hook, solver.guard, m.partial)
         try:
             result = evaluate(default_stmts(m) + body, frame, _records(project, m))
+            kept = evaluate(default_stmts(m) + inside, frame, _records(project, m))
         except Exception as e:  # noqa: BLE001 -- one hook lost is a gap; the others go on
             project.gap(m.file, m.line, f"taint analysis failed ({type(e).__name__}): `{m.name}` was not checked")
             continue
-        solver.budget.spend(result.steps)
-        for h in result.hits:
+        solver.budget.spend(result.steps + kept.steps)
+        # what the visitor sends counts wherever it goes, a column only outside a route helper
+        for h in [*(h for h in result.hits if h.origin.kind != "stored"),
+                  *(h for h in kept.hits if h.origin.kind == "stored")]:
             if h.kind != "redirect" or h.label != m.name or h.origin.kind not in (*REQUEST_KINDS, "stored"):
                 continue
             if not certain:

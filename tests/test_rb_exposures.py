@@ -1,4 +1,6 @@
 """decent_exposure: an `expose` is followed like a helper method of the controller that declares it."""
+import time
+
 import pytest
 
 from test_rb_entries import controller, routes
@@ -350,3 +352,21 @@ def test_the_other_model_does_not_hide_a_column(tmp_path):
 ], ids=["first", "second", "another name"])
 def test_a_name_among_several_assigned_at_once_is_written(tmp_path, body, confidence):
     assert found(tmp_path, "  expose(:u) { params[:u] }", body) == [("RB-INJ-002", confidence)]
+
+
+def circle(names, values):
+    return "\n".join(f"  expose(:n{i}) {{ n{(i + 1) % names} + n{(i + 7) % names} + n{i * 3 % names} + params[:x{v}] }}"
+                     for i in range(names) for v in range(values))
+
+
+def test_exposes_that_use_each_other_in_a_circle_are_cut_with_a_gap(tmp_path):
+    started = time.process_time()
+    eng = run(tmp_path, circle(12, 4), "    system(n0)")
+    assert verdicts(taint_of(eng)) == [("RB-INJ-002", "REVIEW")]
+    assert time.process_time() - started < 4
+    assert any("no fixed point" in str(g) for g in eng.gaps)
+
+
+def test_a_small_circle_of_exposes_still_carries_request_data(tmp_path):
+    head = "  expose(:a) { b || params[:x] }\n  expose(:a) { 1 }\n  expose(:b) { a }"
+    assert found(tmp_path, head, "    system(b)") == [("RB-INJ-002", "REVIEW")]

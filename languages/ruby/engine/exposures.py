@@ -178,10 +178,15 @@ def _at(m: MethodIR) -> tuple:
     return m.file, m.line, m.end_line, m.owner, m.name, len(m.params)
 
 
+def gave(project, m: MethodIR) -> bool:
+    """An `expose` gave this definition."""
+    return _at(m) in _defs(project)
+
+
 def united(project, results: list, out):
     """`out`, the union of the `results` of one call. Of an exposed name every definition was read, so the call is not
     also an unknown one, and it gives records where all that carries something does."""
-    if not all(r.method is not None and r.certain and _at(r.method) in _defs(project) for r in results):
+    if not all(r.method is not None and r.certain and gave(project, r.method) for r in results):
         return out
     rets = [r.ret for r in results]
     records = [v for v in rets if v.tag in ("record", "relation")]

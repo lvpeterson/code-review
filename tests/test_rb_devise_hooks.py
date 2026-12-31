@@ -186,3 +186,14 @@ def test_a_route_helper_keeps_a_column_inside_the_app(tmp_path, files, body):
 ])
 def test_a_column_that_names_the_target_is_still_review(tmp_path, body):
     assert found(tmp_path, body, files=USER) == [("RB-REDIR-001", "REVIEW")]
+
+
+@pytest.mark.parametrize("extra", ["  define_method(:next_path) { |x| x }", "  delegate :next_path, to: :nav", ""],
+                         ids=["define_method", "delegate", "a gem's"])
+def test_a_path_method_that_is_no_route_does_not_hide_request_data(tmp_path, extra):
+    source = hook("    next_path(params[:to])", extra=extra)
+    assert verdicts(taint_of(app(tmp_path, source))) == [("RB-REDIR-001", "REVIEW")]
+
+
+def test_a_value_assigned_inside_a_route_helper_call_is_kept(tmp_path):
+    assert found(tmp_path, "    user_path(to = params[:to])\n    to") != []
