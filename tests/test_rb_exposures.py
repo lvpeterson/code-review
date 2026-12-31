@@ -15,8 +15,11 @@ FORMS = {
 }
 
 
+GEM = {"Gemfile": "gem 'decent_exposure'\n"}
+
+
 def run(tmp_path, head, body="", files=None, extra=""):
-    eng = engine(tmp_path, {"config/routes.rb": routes(SHOW), CTL: controller(body, head=head, extra=extra),
+    eng = engine(tmp_path, {**GEM, "config/routes.rb": routes(SHOW), CTL: controller(body, head=head, extra=extra),
                             **(files or {})})
     return eng
 
@@ -82,7 +85,7 @@ def test_a_callback_may_be_the_expose(tmp_path):
      "ApplicationController", "  include Takes"),
 ], ids=["parent", "concern"])
 def test_inherited_and_concern_exposes(tmp_path, files, sup, head):
-    eng = engine(tmp_path, {"config/routes.rb": routes(SHOW), VIEW: "<%= raw u %>",
+    eng = engine(tmp_path, {**GEM, "config/routes.rb": routes(SHOW), VIEW: "<%= raw u %>",
                             CTL: controller("    system(u)", head=head, sup=sup), **files})
     assert sorted(verdicts(taint_of(eng))) == [("RB-INJ-002", None), ("RB-XSS-001", None)]
 
@@ -145,3 +148,46 @@ def test_a_grape_entity_expose_is_no_method(tmp_path):
     eng = run(tmp_path, "", files={"app/entities/post_entity.rb": entity})
     assert gaps(eng) == []
     assert taint_of(eng) == []
+
+
+ASSIGNS = {
+    "action": ("", "    self.u = 'ok'\n"),
+    "or_assign": ("", "    self.u ||= 'ok'\n"),
+    "callback": ("  before_action :pin\n  def pin\n    self.u = 'ok'\n  end\n", ""),
+    "callback block": ("  before_action { self.u = 'ok' }\n", ""),
+    "send": ("", "    send(:u=, 'ok')\n"),
+}
+
+
+@pytest.mark.parametrize("assign", ASSIGNS)
+@pytest.mark.parametrize("use, rule", USES[:2], ids=[u[1] for u in USES[:2]])
+def test_a_name_that_is_also_assigned_is_review(tmp_path, assign, use, rule):
+    head, before = ASSIGNS[assign]
+    got = found(tmp_path, "  expose(:u) { params[:u] }\n" + head, before + use)
+    assert got == [(rule, "REVIEW")]
+
+
+def test_an_assigned_name_in_a_view_is_review(tmp_path):
+    got = found(tmp_path, "  expose(:u) { params[:u] }", "    self.u = 'ok'", files={VIEW: "<%= raw u %>"})
+    assert got == [("RB-XSS-001", "REVIEW")]
+
+
+@pytest.mark.parametrize("files", [{}, {VIEW: "<%= raw u %>"}], ids=["action", "view"])
+def test_what_is_assigned_is_read_back(tmp_path, files):
+    body = "    self.u = params[:u]\n" + ("" if files else "    system(u)")
+    got = found(tmp_path, "  expose(:u) { 'x' }", body, files=files)
+    assert got == [("RB-XSS-001" if files else "RB-INJ-002", "REVIEW")]
+
+
+def test_a_fixed_value_assigned_to_a_fixed_one_is_quiet(tmp_path):
+    assert found(tmp_path, "  expose(:u) { 'x' }", "    self.u = 'ok'\n    system(u)") == []
+
+
+@pytest.mark.parametrize("body", ["    self.other = 'ok'\n    system(u)", "    @u = 'ok'\n    system(u)"])
+def test_another_name_assigned_changes_nothing(tmp_path, body):
+    assert found(tmp_path, "  expose(:u) { params[:u] }", body) == [("RB-INJ-002", None)]
+
+
+def test_an_assignment_in_an_unrelated_class_changes_nothing(tmp_path):
+    model = {"app/models/post.rb": "class Post < ApplicationRecord\n  def a\n    self.u = 1\n  end\nend\n"}
+    assert found(tmp_path, "  expose(:u) { params[:u] }", "    system(u)", files=model) == [("RB-INJ-002", None)]

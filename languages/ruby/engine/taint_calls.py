@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
+from languages.ruby.engine import exposures
 from languages.ruby.engine.ir import Expr
 from languages.ruby.engine import lookups
 from languages.ruby.engine.rejects import framework_call, harmless, library
@@ -392,6 +393,7 @@ class Calls(Results):
         result = self.frame.call(self.frame, e, recv, args, kwargs, self.env)
         if result is None:
             return None
+        result = exposures.doubted(self.frame.project, result)
         self.checked |= result.checked
         for h in result.hits:
             self.add_hit(h.kind, h.label, h.file, h.line, h.origin, h.flow, h.review, h.why)

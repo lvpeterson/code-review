@@ -805,7 +805,7 @@ controller, a parent or a concern, are read as a helper method of the controller
 views call it. A bare `expose :post` is a stored record of the model (`expose :posts`: its records); where the project
 defines `post_params`, also what those build (REVIEW). With any other option, argument or block parameter, a call of it is
 never certain and a gap names it; so is a name that is not literal, or a bare one with no model. Ownership of the record a
-bare `expose` looks up is not judged, and a value set with `self.u =` is not followed.
+bare `expose` looks up is not judged. A name that is also set with `self.u =` is read back and never certain.
 
 **Devise path hooks.** With `devise` in the project, every value returned by `after_sign_in_path_for`,
 `after_sign_out_path_for`, `after_sign_up_path_for`, `after_inactive_sign_up_path_for`, `after_update_path_for`,
@@ -1032,8 +1032,7 @@ are common. No note in the report points to them, so search for them by hand:
   RB-IDOR-001 looks at ids only.
 - A sensitive column in `params.expect(..)`, or in a `permit` list held in a constant or method
   (`permit(membership: ROLES)`).
-- The record a bare `expose :post` looks up by id is not judged by RB-IDOR-001, and a value set with `self.post =` is not
-  followed (both named in one gap for the library).
+- The record a bare `expose :post` looks up by id is not judged by RB-IDOR-001 (named in the gap for the library).
 - Common with these libraries: a Mongoid `field` used in a method of its own model (`HTTParty.post(addr)`), a Mongoid
   relation inside a loop (`p.svc.url`), records in Draper's `decorate_collection`, and `h.link_to`, `h.raw` or
   `helpers.raw` in a decorator.

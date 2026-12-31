@@ -6,8 +6,8 @@ from languages.ruby.engine import deps
 EXPOSES = frozenset({"expose", "expose!", "expose_decorated"})
 _NOTES = {
     "decent_exposure": "decent_exposure: not every form of `expose` is followed (options that cannot be read, a name "
-                       "that is not literal, a value set with `self.name =`), and the record a bare `expose :name` "
-                       "looks up is not judged for ownership: check those by hand",
+                       "that is not literal), and the record a bare `expose :name` looks up is not judged for "
+                       "ownership: check those by hand",
     "Mongoid": "Mongoid: a `field` used inside its own model and a relation used in a loop are not followed to "
                "dangerous calls: check those by hand",
     "Draper": "Draper: records in `decorate_collection` and `h.link_to`, `h.raw` or `helpers.raw` in a decorator are "

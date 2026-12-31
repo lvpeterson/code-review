@@ -1,12 +1,16 @@
 """decent_exposure: what an `expose` declares, read as a method of the class or concern that declares it.
 
 A block or lambda is the method's body. A bare `expose :post` is a stored record of the model (or what its
-`post_params` build). Whatever cannot be read is a gap and is never certain."""
+`post_params` build). Whatever cannot be read is a gap and is never certain, and nor is a name the controller also
+assigns with `self.name =`."""
 from __future__ import annotations
+
+from dataclasses import replace
 
 from languages.ruby.engine.ir import Expr, MethodIR, Stmt
 from languages.ruby.engine.libraries import EXPOSES, controller_class
 from languages.ruby.engine.mass_flow import _is_model
+from languages.ruby.engine.taint_values import weaken
 
 # options that only say which record the default lookup takes
 _LOOKUP_OPTIONS = frozenset("model id find_by build_params attributes".split())
@@ -55,6 +59,65 @@ def _default(project, name: str, line: int, options: dict) -> list:
     return [Stmt("if", line, cond=sent, negated=True, then=[given]), stored]
 
 
+def _written(e) -> str:
+    """The name `self.name` as a target writes, or ""."""
+    return e.name if e is not None and e.kind == "call" and e.receiver is not None and e.receiver.kind == "self" \
+        and not e.args else ""
+
+
+def _assigned(project, cls: str) -> set:
+    """The names that `cls`, a parent, a concern or a subclass assigns through `self`."""
+    out: set = set()
+    mine = set(project.ancestors(cls))
+    todo: list = []
+    for c in sorted(mine | {c for c in project.classes if cls in project.ancestors(c)}):
+        info = project.classes.get(c)
+        for d in info.defs if info is not None else []:
+            todo += [*d.body, *d.concern_included]
+            todo += [s for m in [*d.methods, *d.concern_class_methods, *project._included_defs(d)] for s in m.body]
+    while todo:
+        x = todo.pop()
+        if isinstance(x, Stmt):
+            if x.kind in ("assign", "opassign"):
+                out.add(_written(x.target))
+            todo += [y for y in (x.target, x.expr, x.cond) if y is not None]
+            todo += [*x.then, *x.orelse, *x.ensure, *(s for r in x.rescues for s in r.body)]
+            continue
+        if x.kind == "other" and x.value in ("assignment", "operator_assignment") and x.args:
+            out.add(_written(x.args[0]))
+        elif x.kind == "call":
+            own = x.receiver is None or x.receiver.kind == "self"
+            if own and x.name in ("send", "public_send", "__send__") and x.args:
+                sent = _literal(x.args[0])
+                out.add(sent[:-1] if sent.endswith("=") else "")
+            elif own and x.receiver is not None and x.name.endswith("="):
+                out.add(x.name[:-1])
+        todo += [y for y in (x.receiver, x.block_pass, *x.args, *x.parts, *x.kwargs.values()) if y is not None]
+        todo += x.block.body if x.block is not None else []
+    return out - {""}
+
+
+def _writable(cls: str, name: str, body: list, file: str, line: int) -> tuple[list, MethodIR]:
+    """(the reader's body, the writer): what was assigned is read back before the block's value."""
+    held = Expr("ivar", line, value=f"@__exposed_{name}")
+    value = Expr("lvar", line, value="value")
+    writer = MethodIR(cls, name + "=", False, ["value"], [Stmt("assign", line, target=held, expr=value)], file, line,
+                      line, "public", False)
+    return [Stmt("if", line, cond=held, then=[Stmt("return", line, expr=held)]), *body], writer
+
+
+def _doubt(project) -> set:
+    return project.cache.setdefault("rb_exposed_doubt", set())
+
+
+def doubted(project, result):
+    """`result`, its value never certain where the method that ran is a doubtful `expose`."""
+    m = result.method
+    if m is None or (m.file, m.line, m.name) not in _doubt(project):
+        return result
+    return replace(result, ret=weaken(result.ret))
+
+
 def exposes(stmts: list) -> list:
     """The `expose` calls among class level statements."""
     return [s.expr for s in stmts if s.expr is not None and s.expr.kind == "call" and s.expr.name in EXPOSES
@@ -67,7 +130,9 @@ def define(project, members, cls: str, d) -> None:
     stmts = list(d.concern_included)
     if info is not None and info.kind == "class" and controller_class(project, cls, d.file):
         stmts += d.body
-    for e in exposes(stmts):
+    found = exposes(stmts)
+    written = _assigned(project, cls) if found else set()
+    for e in found:
         name = _literal(e.args[0]) if e.args else ""
         if not name:
             project.gap(d.file, e.line, "taint: `expose` with a name that is not literal: what it declares is not "
@@ -92,11 +157,16 @@ def define(project, members, cls: str, d) -> None:
                                         "followed")
         if name in members.inst:
             continue
+        if name in written:
+            body, writer = _writable(cls, name, body, d.file, e.line)
+            members.inst.setdefault(name + "=", [writer])
+            _doubt(project).add((d.file, e.line, name))
         members.inst[name] = [MethodIR(cls, name, False, [], body, d.file, e.line,
                                        block.end_line if block is not None else e.line, "public", d.partial)]
         members.exposed.add(name)
         if why:
             members.made.add(name)      # a call of it is never certain
+            _doubt(project).add((d.file, e.line, name))
 
 
 def method(project, cls: str | None, name: str):
