@@ -1040,14 +1040,35 @@ _PATTERN_TAKERS = {"match", "matchAll", "search"}
 _MADE = "made into a pattern by `RegExp`"
 
 
-def _query_patterns(v: V.Val, depth: int = 0) -> V.Val:
+# not a property name: what the `$regex` operators anywhere under a literal hold. The value model joins and
+# copies only a few levels of an object, so this is kept at the top of each literal around them.
+_HELD = "\0$regex"
+_QUERY_DEPTH = 16
+
+
+def _regex_parts(v: V.Val, depth: int = 0) -> list:
+    """The values of the `$regex` operators in `v`."""
+    if v.fields is None or depth >= _QUERY_DEPTH:
+        return []
+    out = []
+    for name, f in v.fields.items():
+        out += [f] if name in ("$regex", _HELD) else _regex_parts(f, depth + 1)
+    return out
+
+
+def _keep_patterns(v: V.Val) -> None:
+    """`v`, an object or array literal just made: keep the `$regex` parts under it within reach."""
+    parts = [p for name, f in (v.fields or {}).items() if name != "$regex"
+             for p in ([f] if name == _HELD else _regex_parts(f))]
+    held = V.join_all(V.flat(p) for p in parts)
+    if held.traces:
+        v.fields[_HELD] = held
+        v.heavy = None
+
+
+def _query_patterns(v: V.Val) -> V.Val:
     """What the `$regex` operators of a query filter hold; a `RegExp` made on the way is reported there."""
-    if v.fields is None or depth >= V.MAX_DEPTH:
-        return V.CONST
-    found = [_query_patterns(f, depth + 1) for k, f in v.fields.items() if k != "$regex"]
-    if "$regex" in v.fields:
-        found.append(_not_made(v.fields["$regex"]))
-    return V.join_all(found)
+    return V.join_all(_not_made(p) for p in _regex_parts(v))
 
 
 def _not_made(v: V.Val) -> V.Val:
@@ -1232,7 +1253,10 @@ class _Solver(taint.Solver):
     def expression(self, frame, state, e):
         if e.get("k") == "unary" and e.get("op") in _STEPS and (e.get("e") or {}).get("k") == "member":
             self.written(frame, state, e["e"], e.get("line", 0))
-        return super().expression(frame, state, e)
+        value = super().expression(frame, state, e)
+        if e.get("k") in ("obj", "arr"):
+            _keep_patterns(value)
+        return value
 
     def assign(self, frame, state, target, value_expr, op, line):
         if isinstance(target, dict) and target.get("k") == "member":

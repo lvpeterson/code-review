@@ -548,3 +548,34 @@ def test_increments_and_a_refusal_on_one_way_only(tmp_path, js_mode, body, expec
 ])
 def test_yaml_options_the_request_can_replace(tmp_path, js_mode, body, files, expected):
     _expect(_handler(tmp_path, body, files=files), "JS-DESER-001", expected, js_mode)
+
+
+# -- `$regex` nested deeply in a query -------------------------------------------------
+
+_NAME = "{ name: { $regex: req.query.q, $options: 'i' } }"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("User.aggregate([{ $match: { $or: [" + _NAME + "] } }]);", "certain"),
+    ("const match = { $or: [" + _NAME + "] };\nUser.aggregate([{ $match: match }, { $limit: 5 }]);", "certain"),
+    ("User.find({ $and: [{ owner: req.params.id }, { $or: [" + _NAME + "] }] });", "certain"),
+    ("User.aggregate([{ $facet: { rows: [{ $match: { $and: [{ $or: [{ a: { $elemMatch: { b: { $not: "
+     "{ $regex: req.query.q } } } } }] }] } }] } }]);", "certain"),
+    ("const q = req.query.q;\nconst or = [];\nor.push({ name: { $regex: q } });\nUser.find({ $and: [{ $or: or }] });",
+     "certain"),
+    ("const filter = { $and: [] };\nfilter.$and.push({ $or: [" + _NAME + "] });\nUser.find(filter);", "certain"),
+    ("const pipeline = [{ $match: { $or: [" + _NAME + "] } }];\nUser.aggregate(pipeline);", "certain"),
+    ("const stage = { $match: { $or: [" + _NAME + "] } };\nconst opts = [stage];\nUser.aggregate(opts);", "certain"),
+    ("User.find({ $and: [{ $or: ['a', 'b'].map(f => ({ [f]: { $regex: req.query.q } })) }] });", "certain"),
+    ("User.aggregate([{ $match: { $or: [{ name: { $regex: _.escapeRegExp(req.query.q) } }] } }]);", None),
+    ("User.aggregate([{ $match: { $or: [{ name: { $regex: '^a' } }, { owner: req.params.id }] } }]);", None),
+    ("User.find({ $and: [{ $or: [{ owner: req.params.id }, { title: String(req.query.q) }] }] });", None),
+])
+def test_regex_query_nested_deeply(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body, _MONGO), "JS-RES-004", expected, js_mode)
+
+
+def test_regex_query_built_by_a_helper(tmp_path, js_mode):
+    head = _MONGO + "const byName = q => ({ name: { $regex: q } });\n"
+    body = "User.find({ $and: [{ $or: [byName(req.query.q)] }] });"
+    _expect(_handler(tmp_path, body, head), "JS-RES-004", "certain", js_mode)
