@@ -1,0 +1,359 @@
+"""JS-AUTHZ-004, -005 and -006 from the source text. Both frontends; the degraded one gives REVIEW only."""
+import pytest
+
+from checks.jsengine import (auth, auth_nestjs, auth_nextjs, project, routes_express, routes_nestjs, routes_nextjs,
+                             rules_records)
+
+_HEAD = ("const express = require('express');\nconst passport = require('passport');\n"
+         "const mongoose = require('mongoose');\nconst app = express();\napp.use(express.json());\n"
+         "const userSchema = new mongoose.Schema({ name: String, email: String, password: String, role: String });\n"
+         "const User = mongoose.model('User', userSchema);\n"
+         "const Order = mongoose.model('Order', new mongoose.Schema({ owner: String, total: Number }));\n"
+         "const Product = mongoose.model('Product', new mongoose.Schema({ title: String }));\n"
+         "const login = passport.authenticate('jwt', { session: false });\n")
+
+
+def _scan(tmp_path, files, discover=routes_express.discover, resolve=auth.resolve):
+    for rel, text in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    model = project.get_model(tmp_path)
+    routes, context = discover(model)
+    for route in routes:
+        resolve(model, route, context)
+    return rules_records.check(model, routes)
+
+
+def _express(tmp_path, code, extra=None):
+    return _scan(tmp_path, {"server.js": _HEAD + code, **(extra or {})})
+
+
+def _expect(findings, rule, expected, js_mode):
+    """expected: None (quiet), "certain" or "review"."""
+    found = [f for f in findings if f.check_id == rule]
+    if expected is None:
+        assert not found, [f.description for f in found]
+        return None
+    assert found, [(f.check_id, f.description) for f in findings]
+    review = expected == "review" or js_mode == "degraded"
+    assert (found[0].confidence == "REVIEW") == review, found[0].description
+    return found[0]
+
+
+def _route(body, verb="delete", guard="login, ", path="/orders/:id"):
+    return f"app.{verb}('{path}', {guard}async (req, res) => {{\n{body}\n}});\n"
+
+
+# -- ownership ----------------------------------------------------------------
+
+@pytest.mark.parametrize("body,expected", [
+    ("await Order.findByIdAndDelete(req.params.id);\nres.sendStatus(204);", "certain"),
+    ("await Order.deleteOne({ _id: req.params.id });\nres.end();", "certain"),
+    ("const { id } = req.params;\nawait Order.findByIdAndUpdate(id, { total: 1 });\nres.end();", "certain"),
+    ("const o = await Order.findById(req.params.id);\nawait o.deleteOne();\nres.end();", "certain"),
+    # tied to the user
+    ("await Order.deleteOne({ _id: req.params.id, owner: req.user.id });\nres.end();", None),
+    ("const where = { _id: req.params.id };\nwhere.owner = req.user.id;\nawait Order.deleteOne(where);", None),
+    ("const owner = req.user._id;\nawait Order.findOneAndDelete({ _id: req.params.id, owner });", None),
+    ("const o = await Order.findById(req.params.id);\nif (o.owner.toString() !== req.user.id) return res.sendStatus(403);\n"
+     "await o.deleteOne();", None),
+    ("const o = await Order.findById(req.params.id);\nif (!o.owner.equals(req.user._id)) throw new Error('no');\n"
+     "await Order.findByIdAndDelete(req.params.id);", None),
+    ("if (req.params.id !== req.user.id) return res.sendStatus(403);\nawait User.findByIdAndDelete(req.params.id);",
+     None),
+    ("await User.findByIdAndDelete(req.user.id);", None),
+    # looks tied but is not
+    ("await Order.deleteOne({ _id: req.params.id, owner: req.body.owner });", "review"),
+    ("await Order.deleteOne({ $or: [{ _id: req.params.id }, { owner: req.user.id }] });", "review"),
+    ("const o = await Order.findByIdAndDelete(req.params.id);\nif (o.owner !== req.user.id) return res.sendStatus(403);",
+     "review"),
+    ("console.log(req.user.id);\nawait Order.findByIdAndDelete(req.params.id);", "review"),
+    ("if (!req.user) return res.sendStatus(401);\nawait Order.findByIdAndDelete(req.params.id);", "review"),
+    ("if (req.user.role !== 'admin') return res.sendStatus(403);\nawait Order.findByIdAndDelete(req.params.id);",
+     "review"),
+    ("const o = await Order.findById(req.params.id);\nif (!can(req.user, o)) return res.sendStatus(403);\n"
+     "await o.deleteOne();", "review"),
+    # not an id from the request
+    ("await Order.deleteMany({ total: 0 });", None),
+    ("await User.findOne({ email: req.body.email });", None),
+])
+def test_ownership(tmp_path, js_mode, body, expected):
+    _expect(_express(tmp_path, _route(body)), "JS-AUTHZ-004", expected, js_mode)
+
+
+def test_route_without_a_login_is_review_and_names_001(tmp_path, js_mode):
+    found = _expect(_express(tmp_path, _route("await Order.findByIdAndDelete(req.params.id);", guard="")),
+                    "JS-AUTHZ-004", "review", js_mode)
+    assert "JS-AUTHZ-001" in found.description and found.severity == "medium"
+
+
+def test_read_is_low_review(tmp_path, js_mode):
+    found = _expect(_express(tmp_path, _route("res.json(await Order.findById(req.params.id));", verb="get")),
+                    "JS-AUTHZ-004", "review", js_mode)
+    assert found.severity == "low"
+
+
+def test_ownership_checked_in_a_middleware(tmp_path, js_mode):
+    code = ("async function mine(req, res, next) {\n  const o = await Order.findById(req.params.id);\n"
+            "  if (o.owner !== req.user.id) return res.sendStatus(403);\n  next();\n}\n"
+            + _route("await Order.findByIdAndDelete(req.params.id);", guard="login, mine, "))
+    _expect(_express(tmp_path, code), "JS-AUTHZ-004", None, js_mode)
+
+
+def test_ownership_checked_in_a_helper(tmp_path, js_mode):
+    code = ("async function assertMine(id, user) {\n  const o = await Order.findById(id);\n"
+            "  if (o.owner !== user.id) throw new Error('no');\n}\n"
+            + _route("await assertMine(req.params.id, req.user);\nawait Order.findByIdAndDelete(req.params.id);"))
+    _expect(_express(tmp_path, code), "JS-AUTHZ-004", None, js_mode)
+
+
+@pytest.mark.parametrize("guard", ["login, requireAdmin, ", "login, checkRole('admin'), "])
+def test_role_guard_is_one_grouped_review(tmp_path, js_mode, guard):
+    head = "const { requireAdmin, checkRole } = require('some-guards');\n"
+    code = head + "".join(_route(f"await Order.findByIdAndDelete(req.params.id); // {n}", guard=guard,
+                                 path=f"/a{n}/:id") for n in range(5))
+    found = [f for f in _express(tmp_path, code) if f.check_id == "JS-AUTHZ-004"]
+    assert len(found) == 1 and found[0].confidence == "REVIEW" and found[0].severity == "low"
+    assert "5 routes" in found[0].description and "role check" in found[0].description
+
+
+def test_a_crud_app_with_correct_checks_is_not_flooded(tmp_path, js_mode):
+    code = ""
+    for n in range(20):
+        code += (_route("res.json(await Order.find({ owner: req.user.id }));", "get", path=f"/r{n}")
+                 + _route("res.json(await Order.findOne({ _id: req.params.id, owner: req.user.id }));", "get",
+                          path=f"/r{n}/:id")
+                 + _route("res.json(await Order.create({ total: req.body.total, owner: req.user.id }));", "post",
+                          path=f"/r{n}")
+                 + _route("await Order.updateOne({ _id: req.params.id, owner: req.user.id }, "
+                          "{ total: req.body.total });\nres.end();", "put", path=f"/r{n}/:id")
+                 + _route("res.json(await Product.findById(req.params.id));", "get", guard="",
+                          path=f"/p{n}/:id"))
+    found = _express(tmp_path, code)
+    assert len(found) == 1, [f.description for f in found]
+    assert found[0].severity == "low" and "20 routes" in found[0].description
+
+
+@pytest.mark.parametrize("head,body,expected", [
+    ("const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n",
+     "await prisma.order.delete({ where: { id: Number(req.params.id) } });", "certain"),
+    ("const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n",
+     "await prisma.order.delete({ where: { id: parseInt(req.params.id), userId: req.user.id } });", None),
+    ("const { Sequelize } = require('sequelize');\nconst db = new Sequelize('x');\n"
+     "const Item = db.define('Item', { userId: 1 });\n",
+     "await Item.destroy({ where: { id: req.params.id } });", "certain"),
+    ("const { Sequelize } = require('sequelize');\nconst db = new Sequelize('x');\n"
+     "const Item = db.define('Item', { userId: 1 });\n",
+     "await Item.destroy({ where: { id: req.params.id, userId: req.user.id } });", None),
+    ("const { Pool } = require('pg');\nconst pool = new Pool();\n",
+     "await pool.query('DELETE FROM orders WHERE id = $1', [req.params.id]);", "certain"),
+    ("const { Pool } = require('pg');\nconst pool = new Pool();\n",
+     "await pool.query('DELETE FROM orders WHERE id = $1 AND user_id = $2', [req.params.id, req.user.id]);", None),
+    ("const knex = require('knex')({ client: 'pg' });\n",
+     "await knex('orders').where({ id: req.params.id }).del();", "review"),
+    ("const knex = require('knex')({ client: 'pg' });\n",
+     "await knex('orders').where('id', req.params.id).andWhere('user_id', req.user.id).del();", None),
+    ("const { drizzle } = require('drizzle-orm/node-postgres');\nconst { eq, and } = require('drizzle-orm');\n"
+     "const db = drizzle(url);\nconst { orders } = require('./schema');\n",
+     "await db.delete(orders).where(eq(orders.id, req.params.id));", "review"),
+    ("const { drizzle } = require('drizzle-orm/node-postgres');\nconst { eq, and } = require('drizzle-orm');\n"
+     "const db = drizzle(url);\nconst { orders } = require('./schema');\n",
+     "await db.delete(orders).where(and(eq(orders.id, req.params.id), eq(orders.userId, req.user.id)));", None),
+    ("const { MongoClient, ObjectId } = require('mongodb');\nconst c = new MongoClient(url);\n"
+     "const coll = c.db('a').collection('orders');\n",
+     "await coll.deleteOne({ _id: new ObjectId(req.params.id) });", "certain"),
+])
+def test_data_layers(tmp_path, js_mode, head, body, expected):
+    findings = _express(tmp_path, head + _route(body))
+    found = [f for f in findings if f.check_id == "JS-AUTHZ-004"]
+    if expected is None:
+        assert not found, [f.description for f in found]
+    else:
+        assert found, findings
+        if expected == "review" or js_mode == "degraded":
+            assert found[0].confidence == "REVIEW", found[0].description
+        else:
+            assert found[0].confidence is None, found[0].description
+
+
+_NEST_HEAD = ("import { Controller, Delete, Get, Post, Body, Param, UseGuards, Req } from '@nestjs/common';\n"
+              "import { AuthGuard } from '@nestjs/passport';\n")
+
+
+def _nest(tmp_path, controller, service, extra=None):
+    files = {
+        "orders.controller.ts": _NEST_HEAD + "import { OrdersService } from './orders.service';\n"
+        "@UseGuards(AuthGuard('jwt'))\n@Controller('orders')\nexport class OrdersController {\n"
+        "  constructor(private readonly orders: OrdersService) {}\n" + controller + "}\n",
+        "orders.service.ts": "import { Injectable } from '@nestjs/common';\n"
+        "import { InjectRepository } from '@nestjs/typeorm';\nimport { Repository } from 'typeorm';\n"
+        "import { Order } from './order.entity';\n@Injectable()\nexport class OrdersService {\n"
+        "  constructor(@InjectRepository(Order) private repo: Repository<Order>) {}\n" + service + "}\n",
+        "order.entity.ts": "import { Entity, Column } from 'typeorm';\n@Entity()\nexport class Order {\n"
+        "  @Column() total: number;\n  @Column() ownerId: string;\n}\n",
+        "package.json": '{"dependencies": {"@nestjs/core": "10.0.0", "@nestjs/common": "10.0.0", '
+        '"typeorm": "0.3.0"}}',
+        **(extra or {}),
+    }
+    return _scan(tmp_path, files, routes_nestjs.discover, auth_nestjs.resolve)
+
+
+@pytest.mark.parametrize("controller,service,expected", [
+    ("  @Delete(':id')\n  remove(@Param('id') id: string) { return this.orders.remove(id); }\n",
+     "  remove(id: string) { return this.repo.delete(id); }\n", "review_or_certain"),
+    ("  @Delete(':id')\n  remove(@Param('id') id: string, @Req() req) { return this.orders.remove(id, req.user.id); }\n",
+     "  remove(id: string, ownerId: string) { return this.repo.delete({ id, ownerId }); }\n", None),
+    ("  @Delete(':id')\n  remove(@Param('id') id: string, @Req() req) { return this.orders.remove(id, req.user); }\n",
+     "  async remove(id: string, user) {\n    const order = await this.repo.findOneBy({ id });\n"
+     "    if (order.ownerId !== user.id) throw new Error('no');\n    return this.repo.remove(order);\n  }\n", None),
+])
+def test_nest_service(tmp_path, js_mode, controller, service, expected):
+    found = [f for f in _nest(tmp_path, controller, service) if f.check_id == "JS-AUTHZ-004"]
+    if expected is None:
+        assert not found, [f.description for f in found]
+    else:
+        assert found
+
+
+def test_next_app_route(tmp_path, js_mode):
+    code = ("import { PrismaClient } from '@prisma/client';\nimport { getServerSession } from 'next-auth';\n"
+            "const prisma = new PrismaClient();\n"
+            "export async function DELETE(request, { params }) {\n"
+            "  const session = await getServerSession();\n"
+            "  if (!session) return new Response(null, { status: 401 });\n"
+            "  await prisma.post.delete({ where: { id: params.id } });\n"
+            "  return new Response(null);\n}\n"
+            "export async function PUT(request, { params }) {\n"
+            "  const session = await getServerSession();\n"
+            "  if (!session) return new Response(null, { status: 401 });\n"
+            "  const body = await request.json();\n"
+            "  await prisma.post.update({ where: { id: params.id, authorId: session.user.id }, "
+            "data: { title: body.title } });\n  return new Response(null);\n}\n")
+    found = _scan(tmp_path, {"app/api/posts/[id]/route.js": code,
+                             "package.json": '{"dependencies": {"next": "14.0.0"}}'},
+                  routes_nextjs.discover, auth_nextjs.resolve)
+    owned = [f for f in found if f.check_id == "JS-AUTHZ-004"]
+    assert len(owned) == 1 and "DELETE" in owned[0].description, [f.description for f in found]
+    assert not [f for f in found if f.check_id == "JS-AUTHZ-005"]
+
+
+# -- mass assignment ----------------------------------------------------------
+
+@pytest.mark.parametrize("body,expected", [
+    ("await User.create(req.body);", "certain"),
+    ("await new User(req.body).save();", "certain"),
+    ("await User.create({ ...req.body, name: 'x' });", "certain"),
+    ("await User.findByIdAndUpdate(req.user.id, req.body);", None),
+    ("await User.findOneAndUpdate({ _id: req.user.id }, { $set: req.body });", "certain"),
+    ("const u = await User.findById(req.user.id);\nObject.assign(u, req.body);\nawait u.save();", "certain"),
+    ("const u = await User.findById(req.user.id);\nu.set(req.body);\nawait u.save();", "certain"),
+    ("const data = req.body;\nawait User.create(data);", "certain"),
+    ("await User.create({ name: req.body.name, email: req.body.email });", None),
+    ("const { name, email } = req.body;\nawait User.create({ name, email });", None),
+    ("await User.create(_.pick(req.body, ['name']));", None),
+    ("await User.create(z.object({ name: z.string() }).parse(req.body));", None),
+    ("await User.create(z.object({ name: z.string() }).passthrough().parse(req.body));", "certain"),
+    ("const data = clean(req.body);\nawait User.create(data);", "review"),
+    ("const { role, ...rest } = req.body;\nawait User.create(rest);", "review"),
+    ("delete req.body.role;\nawait User.create(req.body);", "review"),
+    ("const schema = require('./s');\nawait User.create(schema.parse(req.body));", "review"),
+])
+def test_mass(tmp_path, js_mode, body, expected):
+    head = "const _ = require('lodash');\nconst { z } = require('zod');\nconst { clean } = require('cleaner');\n"
+    findings = _express(tmp_path, head + _route(body, "put", path="/me"))
+    # `req.user.id` with the body as the data needs a flow from the body
+    if body.startswith("await User.findByIdAndUpdate(req.user.id"):
+        expected = "certain"
+    _expect(findings, "JS-AUTHZ-005", expected, js_mode)
+
+
+def test_first_party_picker(tmp_path, js_mode):
+    head = "function pickName(b) { return { name: b.name }; }\n"
+    _expect(_express(tmp_path, head + _route("await User.create(pickName(req.body));", "post")),
+            "JS-AUTHZ-005", None, js_mode)
+
+
+def test_nest_dto(tmp_path, js_mode):
+    controller = "  @Post()\n  create(@Body() dto: any) { return this.orders.create(dto); }\n"
+    service = "  create(dto) { return this.repo.save(dto); }\n"
+    _expect(_nest(tmp_path, controller, service), "JS-AUTHZ-005", "certain", js_mode)
+
+
+def test_nest_whitelist_pipe(tmp_path, js_mode):
+    controller = "  @Post()\n  create(@Body() dto: CreateOrder) { return this.orders.create(dto); }\n"
+    controller = controller
+    extra = {"main.ts": "import { ValidationPipe } from '@nestjs/common';\n"
+                        "async function main() { app.useGlobalPipes(new ValidationPipe({ whitelist: true })); }\n",
+             "create.dto.ts": "import { IsInt } from 'class-validator';\n"
+                              "export class CreateOrder {\n  @IsInt() total: number;\n}\n"}
+    files_head = "import { CreateOrder } from './create.dto';\n"
+    service = "  create(dto) { return this.repo.save(dto); }\n"
+    extra["orders.controller.ts"] = (_NEST_HEAD + files_head + "import { OrdersService } from './orders.service';\n"
+                                     "@Controller('orders')\nexport class OrdersController {\n"
+                                     "  constructor(private readonly orders: OrdersService) {}\n" + controller + "}\n")
+    _expect(_nest(tmp_path, controller, service, extra), "JS-AUTHZ-005", None, js_mode)
+
+
+# -- exposure -----------------------------------------------------------------
+
+@pytest.mark.parametrize("body,expected", [
+    ("res.json(await User.findById(req.user.id));", "certain"),
+    ("const u = await User.findById(req.user.id);\nres.status(200).json({ user: u });", "certain"),
+    ("const users = await User.find().lean();\nres.send(users);", "certain"),
+    ("const u = await User.create({ name: req.body.name });\nres.json(u);", "certain"),
+    ("res.json(await User.findById(req.user.id).select('-password'));", None),
+    ("res.json(await User.findById(req.user.id).select('name email'));", None),
+    ("res.json(await User.findById(req.user.id, '-password'));", None),
+    ("const u = await User.findById(req.user.id);\nres.json({ name: u.name });", None),
+    ("const u = await User.findById(req.user.id).lean();\nconst { password, ...safe } = u;\nres.json(safe);", None),
+    ("const u = await User.findById(req.user.id);\nu.password = undefined;\nres.json(u);", None),
+    ("const u = await User.findById(req.user.id);\nres.json(toDto(u));", None),
+    ("res.json(await Order.findById(req.params.id));", None),
+    ("res.json(await User.countDocuments());", None),
+])
+def test_exposure(tmp_path, js_mode, body, expected):
+    head = "function toDto(u) { return { name: u.name }; }\n"
+    _expect(_express(tmp_path, head + _route(body, "get", path="/me")), "JS-AUTHZ-006", expected, js_mode)
+
+
+@pytest.mark.parametrize("schema,expected", [
+    ("const s = new mongoose.Schema({ password: { type: String, select: false } });\n", None),
+    ("const s = new mongoose.Schema({ password: String });\ns.set('toJSON', { transform: f });\n", None),
+    ("const s = new mongoose.Schema({ password: String });\ns.methods.toJSON = function () { return {}; };\n", None),
+    ("const s = new mongoose.Schema({ resetToken: String });\n", "certain"),
+    ("const s = new mongoose.Schema({ tokenCount: Number, fileHashAt: Date });\n", None),
+])
+def test_exposure_schema(tmp_path, js_mode, schema, expected):
+    code = schema + "const M = mongoose.model('Thing', s);\n" + _route("res.json(await M.find());", "get")
+    _expect(_express(tmp_path, code), "JS-AUTHZ-006", expected, js_mode)
+
+
+def test_exposure_populate_and_prisma_include(tmp_path, js_mode):
+    code = ("const Post = mongoose.model('Post', new mongoose.Schema({ author: { type: 1, ref: 'User' } }));\n"
+            + _route("res.json(await Post.find().populate('author'));", "get"))
+    _expect(_express(tmp_path, code), "JS-AUTHZ-006", "certain", js_mode)
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("prisma.user.findMany()", "certain"),
+    ("prisma.user.findMany({ select: { id: true, name: true } })", None),
+    ("prisma.user.findMany({ omit: { password: true } })", None),
+    ("prisma.post.findMany({ include: { author: true } })", "certain"),
+    ("prisma.post.findMany({ include: { author: { select: { name: true } } } })", None),
+])
+def test_exposure_prisma(tmp_path, js_mode, query, expected):
+    head = "const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n"
+    schema = ("model User {\n  id Int @id\n  name String\n  password String\n  posts Post[]\n}\n"
+              "model Post {\n  id Int @id\n  author User\n}\n")
+    findings = _express(tmp_path, head + _route(f"res.json(await {query});", "get"), {"prisma/schema.prisma": schema})
+    _expect(findings, "JS-AUTHZ-006", expected, js_mode)
+
+
+def test_exposure_without_a_schema(tmp_path, js_mode):
+    code = ("const { User, Widget } = require('./models');\n"
+            + _route("res.json(await User.findByPk(req.params.id));", "get", path="/u/:id")
+            + _route("res.json(await Widget.findByPk(req.params.id));", "get", path="/w/:id"))
+    found = [f for f in _express(tmp_path, code, {"models.js": "module.exports = load();\n"})
+             if f.check_id == "JS-AUTHZ-006"]
+    assert len(found) == 1 and found[0].confidence == "REVIEW", found
