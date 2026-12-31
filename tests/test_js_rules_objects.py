@@ -508,3 +508,15 @@ def test_judging_one_large_file_is_quick(tmp_path):
 ])
 def test_a_pattern_on_text_cut_short(tmp_path, js_mode, body, expected):
     _expect(_handler(tmp_path, body), "JS-RES-004", expected, js_mode)
+
+
+@pytest.mark.parametrize("package,release,expected", [
+    ("extend", "2.0.1", "certain"), ("extend", "2.0.2", None), ("extend", "3.0.1", "certain"),
+    ("extend", "3.0.2", None), ("set-value", "2.0.0", "certain"), ("set-value", "2.0.1", None),
+    ("set-value", "3.0.0", "certain"), ("set-value", "4.0.0", "certain"), ("set-value", "4.0.1", None),
+])
+def test_releases_with_two_fixed_lines(tmp_path, js_mode, package, release, expected):
+    call = "change(true, store, req.body);" if package == "extend" else "change(store, req.body.p, 1);"
+    files = {"package.json": json.dumps({"dependencies": {package: release}})}
+    found = _handler(tmp_path, call, f"const change = require('{package}');\n", files)
+    _expect(found, "JS-PROTO-001", expected, js_mode)

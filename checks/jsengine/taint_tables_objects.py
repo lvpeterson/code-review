@@ -68,12 +68,12 @@ for _package, _member, _positions, _ranges, _kind in (
         ("defaults-deep", "default", _SOURCES, None, PROTO_MERGE),
         ("merge-recursive", "recursive", (0, 1, 2), None, PROTO_MERGE),
         ("dot-prop", "set", (1,), (((0, 0, 0), (4, 2, 1)), ((5, 0, 0), (5, 1, 1))), PROTO_PATH),
-        ("set-value", "default", (1,), _below(4, 0, 1), PROTO_PATH),
+        ("set-value", "default", (1,), (((0, 0, 0), (2, 0, 1)), ((3, 0, 0), (4, 0, 1))), PROTO_PATH),
         ("object-path", "set", (1,), _below(0, 11, 8), PROTO_PATH)):
     _MERGE_SINKS += _merges(_package, f"npm:{_package}#{_member}", _positions, _ranges, _kind)
 
 # `extend(true, target, source)`: deep only when the first argument is true
-_MERGE_SINKS += _merges("extend", "npm:extend#default", (2, 3, 4), _below(3, 0, 2))
+_MERGE_SINKS += _merges("extend", "npm:extend#default", (2, 3, 4), (((0, 0, 0), (2, 0, 2)), ((3, 0, 0), (3, 0, 2))))
 
 # -- regular expressions -------------------------------------------------------------
 
