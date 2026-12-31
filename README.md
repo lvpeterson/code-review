@@ -536,3 +536,8 @@ is unknown (REVIEW), never protected.
   dangerous API was called with a non-literal (or, for SQL specifically,
   concatenated) argument, not that user input actually reaches it. That
   trace is always manual.
+
+## Credits
+
+The offline dependency checks use bundled data taken from public advisory databases and support pages, selected and
+changed. Sources and licences: [CREDITS.md](CREDITS.md).
