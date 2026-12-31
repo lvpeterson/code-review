@@ -764,13 +764,113 @@ def _one_way(fn, key: str, line: int) -> set:
     return out
 
 
-def _key_check(model, rel: str, functions: list, key: str, line: int, deep: bool) -> str:
+def _passed_on(body) -> bool:
+    """The `catch` ends by leaving, so what throws in its `try` stops what comes after it."""
+    return bool(body) and body[-1].get("k") in ("return", "throw", "jump")
+
+
+def _followers(stmts: list, rest: list, out: dict) -> dict:
+    """{id of a statement: what runs only when it has run to its end}. A throw in a `try` whose `catch`
+    goes on stops nothing outside that `try`."""
+    for i, s in enumerate(stmts):
+        after = out[id(s)] = stmts[i + 1:] + rest
+        if s.get("k") == "block":
+            _followers(s.get("body") or [], after, out)
+        elif s.get("k") == "try" and (s.get("catch") is None or _passed_on(s["catch"])):
+            last = s.get("finally") or []
+            _followers(s.get("body") or [], last + after, out)
+            _followers(s.get("catch") or [], [], out)
+            _followers(last, after, out)
+        else:
+            for child in [s.get(x) for x in ("body", "then", "else", "catch", "finally")] \
+                    + [c.get("body") for c in s.get("cases") or []]:
+                _followers(child or [], [], out)
+    return out
+
+
+def _within(stmts: list, functions: list) -> set:
+    """The ids of everything in `stmts` and in the functions written there."""
+    unread = {f.id: f for f in functions}
+    out: set = set()
+    stack = list(stmts)
+    while stack:
+        for n in _walk(stack.pop()):
+            out.add(id(n))
+            if n.get("k") == "func" and (fn := unread.pop(n.get("ref"), None)):
+                stack += fn.body
+    return out
+
+
+def _base(e) -> str:
+    """What a chain of members starts from: `t` of `t[k].a`."""
+    e = _unwrapped(e)
+    while e.get("k") == "member":
+        e = _unwrapped(e.get("obj"))
+    return render(e)
+
+
+def _under(e, key: str) -> bool:
+    """Is `e` under the key: `t[k]`, `t[k].a`."""
+    e = _unwrapped(e)
+    while e.get("k") == "member":
+        if _computed(e) is not None and render(e["computed"]) == key:
+            return True
+        e = _unwrapped(e.get("obj"))
+    return False
+
+
+def _given(n: dict) -> Optional[tuple]:
+    """(name, what it is given) of a declaration or assignment of a name."""
+    if n.get("k") == "var" and n.get("name"):
+        return n["name"], n.get("init")
+    if n.get("k") in ("assign", "assignx") and (n.get("target") or {}).get("k") == "name":
+        return n["target"].get("id"), n.get("value")
+    return None
+
+
+def _writes_under(n: dict, key: str, targets: set, aliases: set) -> bool:
+    """Does `n` write under the key, or into what was taken from under it?"""
+    target = _assigned_to(n)
+    if target is not None:
+        base = _base(target)
+        return target.get("k") == "member" and (base in aliases or base in targets and _under(target, key))
+    if n.get("k") != "call":
+        return False
+    callee = render(n.get("callee"))
+    args = [a for a in n.get("args") or [] if a.get("k") != "bool"]  # `extend(true, target, ..)`
+    if not args or callee.startswith("console.") or "hasOwn" in callee:
+        return False
+    base = _base(args[0])
+    return base in aliases or base in targets \
+        and (_under(args[0], key) or any(_made_of(a, key) for a in args[1:]))
+
+
+def _writes(functions: list, key: str, targets: set, line: int, whole: bool) -> list:
+    """The writes a check of the key has to come before: with `whole` all of `functions`, else those on
+    `line`, the taking of what is under the key counting as one."""
+    nodes = [n for f in functions for n in _walk(f.body)]
+    taken = {id(n): given[0] for n in nodes if (given := _given(n))
+             and any((given[0] in targets or _base(r) in targets) and _under(r, key) for r in _reads_of(given[1]))}
+    aliases = set(taken.values())
+    return [n for n in nodes if (whole or n.get("line") == line)
+            and (_writes_under(n, key, targets, aliases) or not whole and id(n) in taken)]
+
+
+def _key_check(model, rel: str, functions: list, key: str, line: int, deep: bool, targets: set,
+               whole: bool = False) -> str:
     """"refused": the names that reach a prototype cannot get to the write on `line`; "checked":
-    something looks at the key, or at those names; "none"."""
+    something looks at the key, or at those names; "none". The writes are those into `targets`; with
+    `whole`, `line` ends the function and every one of its writes counts."""
+    def all_in(stmts: list) -> bool:
+        found = _writes(functions, key, targets, line, whole)
+        inside = _within(stmts, functions)
+        return bool(found) and all(id(n) in inside for n in found)
+
     seen = False
     lines = read_lines(model, rel)
     for fn in functions:
         aside = _one_way(fn, key, line)
+        follows = _followers(fn.body, [], {})
         nested = {id(n) for d in _walk(fn.body) if d.get("k") == "if" for n in _walk([d.get("then"), d.get("else")])}
         # `const ok = isSafe(key)` and then `if (!ok)`
         answers = {d["name"]: d["init"] for d in _walk(fn.body)
@@ -791,7 +891,7 @@ def _key_check(model, rel: str, functions: list, key: str, line: int, deep: bool
                 if call.get("k") == "call" and any(_made_of(a, key) for a in call.get("args") or []):
                     handed = _handed(model, rel, call, key)
                     thrown = _throws(model, *handed) if handed else set()
-                    if _covers(thrown, deep) and s.get("line", 0) <= line and id(s) not in nested:
+                    if _covers(thrown, deep) and id(s) not in nested and all_in(follows.get(id(s), [])):
                         return "refused"
                     name = render(call.get("callee")).rpartition(".")[2]
                     seen = seen or bool(thrown) or bool(_ASSERTS.search(name)) \
@@ -1180,7 +1280,8 @@ def _merge_of(model, rel: str, fn, functions: list) -> Optional[_Merge]:
         written = down and _writes_by_key(nodes, holds, keys, fn.name)
         if not written:
             continue
-        checks = [_key_check(model, rel, [fn, *inner], key, fn.end_line or fn.line, True) for key in keys]
+        checks = [_key_check(model, rel, [fn, *inner], key, fn.end_line or fn.line, True, holds, True)
+                  for key in keys]
         if "refused" in checks:
             return None
         doubts = ("the recursive merge looks at the key; what that refuses is not proven",) \
@@ -1247,7 +1348,7 @@ def _setter_of(model, rel: str, fn, functions: list) -> Optional[_Setter]:
                 continue
             doubts = []
             for key in {render(k) for k in used}:
-                check = _key_check(model, rel, [fn, *inner], key, fn.end_line or fn.line, True)
+                check = _key_check(model, rel, [fn, *inner], key, fn.end_line or fn.line, True, {target}, True)
                 if check == "refused":
                     return None
                 if check == "checked":
@@ -1607,7 +1708,9 @@ def _judge_key(model, solver, flow) -> Optional[list]:
         if _excluded(_declared(model, flow.file, write.key)):
             continue
         others = [solver.functions(flow.file)[i] for i in write.also if i in solver.functions(flow.file)]
-        check = _key_check(model, flow.file, [*functions, *others], key, flow.line, write.deep)
+        # a `reduce` callback writes into its first parameter
+        targets = {_base(write.root), *(f.params[0].name for f in others if f.params)}
+        check = _key_check(model, flow.file, [*functions, *others], key, flow.line, write.deep, targets)
         if check == "refused":
             continue
         doubts = list(write.why)

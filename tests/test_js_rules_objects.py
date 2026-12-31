@@ -683,3 +683,57 @@ def test_a_helper_that_is_no_guard_silences_nothing(tmp_path, js_mode, helper, g
 def test_a_nested_write_guarded_by_a_helper(tmp_path, js_mode):
     body = "const k = req.body.a;\nif (bad(k)) return res.sendStatus(400);\nstore[k][req.body.b] = 1;"
     _expect(_handler(tmp_path, body, _BAD + "\n"), "JS-PROTO-001", None, js_mode)
+
+
+# -- a key check that throws only silences where it stops the write ------------------------
+
+_CHK = ("function chk(k) {\n  if (k === '__proto__' || k === 'constructor' || k === 'prototype') "
+        "throw new Error('key');\n}")
+_WRITE = "if (isObj(s[k])) {\n      if (!t[k]) t[k] = {};\n      merge(t[k], s[k]);\n    } else t[k] = s[k];"
+_AROUND = ("const isObj = v => v && typeof v === 'object';\n" + _CHK + "\nconst defaults = { a: 1 };\n"
+           "function merge(t, s) {\n  for (const k in s) {\n    BODY\n  }\n}\n")
+
+
+@pytest.mark.parametrize("body", [
+    "try { chk(k); } catch (e) { console.warn(e.message); }\n    " + _WRITE,
+    "try { chk(k); } catch (e) {}\n    " + _WRITE,
+    _WRITE + "\n    chk(k);",
+    "t[k] = s[k];\n    chk(k);\n    merge(t[k], s[k]);",
+    "setImmediate(() => { chk(k); });\n    " + _WRITE,
+    "Object.keys(defaults).forEach(k => { chk(k); });\n    " + _WRITE,
+    "for (const k of Object.keys(defaults)) { chk(k); }\n    " + _WRITE,
+    "try { chk(k); log(s[k]); } catch (e) { log(e); }\n    " + _WRITE,
+])
+def test_a_throwing_check_that_does_not_stop_the_write(tmp_path, js_mode, body):
+    _expect(_handler(tmp_path, "merge(store, req.body);", _AROUND.replace("BODY", body)),
+            "JS-PROTO-001", "review", js_mode)
+
+
+@pytest.mark.parametrize("body", [
+    "chk(k);\n    " + _WRITE,
+    "{ chk(k); }\n    " + _WRITE,
+    "try { chk(k); } catch (e) { return; }\n    " + _WRITE,
+    "try { chk(k); } catch (e) { log(e); throw e; }\n    " + _WRITE,
+    "try {\n    chk(k);\n    " + _WRITE + "\n    } catch (e) { log(e); }",
+    "const v = s[k];\n    chk(k);\n    if (isObj(v)) merge(t[k] || {}, v); else t[k] = v;",
+    "chk(k);\n    if (isObj(s[k])) merge(t[k], s[k]); else Object.assign(t, { [k]: s[k] });",
+    "[1].forEach(() => { chk(k); " + _WRITE.replace("\n", " ") + " });",
+    "chk(k);\n    [1].forEach(() => { t[k] = s[k]; });\n    merge(t[k], s[k]);",
+])
+def test_a_throwing_check_that_stops_the_write(tmp_path, js_mode, body):
+    _expect(_handler(tmp_path, "merge(store, req.body);", _AROUND.replace("BODY", body)),
+            "JS-PROTO-001", None, js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("chk(k);\nstore[k][req.body.b] = 1;", None),
+    ("try { chk(k); } catch (e) { return res.sendStatus(400); }\nstore[k][req.body.b] = 1;", None),
+    ("chk(k);\nconst o = store[k];\no.x = req.body.v;", None),
+    ("chk(k);\n[1].forEach(x => { store[k][x] = 1; });", None),
+    ("chk(k);\nObject.assign(store[k], req.body);", None),
+    ("try { chk(k); } catch (e) { console.warn(e); }\nstore[k][req.body.b] = 1;", "review"),
+    ("store[k][req.body.b] = 1;\nchk(k);", "review"),
+    ("const o = store[k];\no.x = req.body.v;\nchk(k);", "review"),
+])
+def test_a_throwing_check_of_a_nested_write(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, "const k = req.body.a;\n" + body, _CHK + "\n"), "JS-PROTO-001", expected, js_mode)
