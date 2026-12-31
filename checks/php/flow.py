@@ -2159,7 +2159,7 @@ class _Walker(Sinks):
         branches, falls, default = [], None, False
         # `case` compares loosely, so what a written-out label lets through is not certain either way
         key, from_default = self._guard_key(condition), False
-        typed, numeric = self._type_asked(condition), False
+        typed, numeric, open_ = self._type_asked(condition), False, False    # open_: the case above goes on
 
         def run(statements):
             for statement in statements:
@@ -2184,8 +2184,8 @@ class _Walker(Sinks):
             if key and not from_default and self._is_constant(label):
                 self.apply([(key, condition, "maybe")], False)
             if typed:       # every way into this case is one of the types that only a number or a boolean has
-                numeric = (label is not None and self.text(label)[1:-1] in _NUMBER_NAMES
-                           and (numeric or not falls))
+                numeric = (label is not None and label.type in ("string", "encapsed_string")
+                           and self.text(label)[1:-1] in _NUMBER_NAMES and (numeric or not open_))
                 if numeric:
                     self.write(typed, number(self.read(typed)))
             statements = [c for c in _named(case) if c != label]
@@ -2200,6 +2200,7 @@ class _Walker(Sinks):
             if leaves != 2:
                 branches.append(changes)
             falls = None if stops else changes
+            open_, numeric = not stops, numeric and not statements     # statements may have given it another value
         self.merge(branches, not default)
 
     def on_try_statement(self, node):

@@ -352,3 +352,16 @@ QUERY = {
 @pytest.mark.parametrize("code, level", QUERY.values(), ids=QUERY)
 def test_a_value_in_the_query_behind_a_checked_address(tmp_path, code, level):
     assert levels(tmp_path, code, "SSRF-001") == level
+
+
+LABELS = {
+    "falls in without a check of a key": "case 'array': case 'integer': echo $v;",
+    "given another value above": "case 'integer': $v = $_GET['b']; case 'double': echo $v;",
+    "a constant that is named so": "case XNULLX: echo $v;",
+}
+
+
+@pytest.mark.parametrize("cases", LABELS.values(), ids=LABELS)
+def test_a_case_that_other_values_reach_stays_certain(tmp_path, cases):
+    code = f"$v = {GET}['a'];\nswitch (gettype($v)) {{ {cases} }}\n"
+    assert levels(tmp_path, code, "PHP-XSS-001") == "C"
