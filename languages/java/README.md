@@ -369,7 +369,8 @@ Only these. Anything else is reported.
    gives nothing out), or the change inside `if (mine)`. It must hold on every
    path before the change or the return: not inside another condition, switch
    case, lambda or `try` with a `catch`, and not joined with something that can
-   skip it (`!force && !mine`). A helper counts when it throws on every path, or
+   skip it (`!force && !mine`). One lambda counts: `map`, `flatMap` or
+   `ifPresent` directly on the lookup, checking before it gives anything out. A helper counts when it throws on every path, or
    returns exactly that comparison. A comparison that only sets a value (a flag,
    a count, `anyMatch`) is no proof.
 2. A lookup or delete that carries the current user
@@ -381,8 +382,8 @@ Only these. Anything else is reported.
    `ROOT`, `SUPERUSER`, `SUPER_ADMIN`; not `TENANT_ADMIN`). A method annotation
    replaces the class one.
 
-So these common safe shapes are reported: an owner-or-admin test in one
-condition, `Optional.filter(mine).orElseThrow()`, a permission or public data
+So these common safe shapes are reported: an owner-or-admin test or a test of two
+possible owners (`a || b`), `Optional.filter(mine).orElseThrow()`, a permission or public data
 with no owner at all, a check in a custom bean, voter or aspect.
 
 ### 009 and 010: what is not reported

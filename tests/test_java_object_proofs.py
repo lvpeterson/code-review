@@ -65,6 +65,7 @@ _ORDER = {
              "{ return me.getId().equals(o.getUserId()); }\n public static boolean maybe(Me me, Order o) "
              "{ if (o.getNote() == null) { return true; } return me.getId().equals(o.getUserId()); } }",
     "Svc": """@Service public class Svc { OrderRepo orders;
+ public void touch(Order o) { if (orders.findById(o.getId()).isEmpty()) { orders.save(o); } }
  public Order mine(Long id, Me me) { Order o = orders.findById(id).get();
    if (!o.getUserId().equals(me.getId())) { throw new RuntimeException(); } return o; }
  public Order mineOrNull(Long id, Me me) { Order o = orders.findById(id).get();
@@ -97,12 +98,20 @@ _GUARDS = {
         _LOAD + f"boolean same = {_SAME}; if (!same) {_REFUSE}" + _DEL,
         _LOAD + f"if (!Guard.owns(me, o)) {_REFUSE}" + _DEL,
         _LOAD + "svc.require(o, me);" + _DEL,
+        _LOAD + f"if (!{_SAME}) {_REFUSE} svc.touch(o);" + _DEL,
         "return new View(svc.mine(id, me));",
         "View v = new View(svc.mineOrNull(id, me)); return v;",
         "if (!orders.existsByIdAndUserId(id, me.getId())) { throw new RuntimeException(); } "
         "orders.deleteById(id); return null;",
         f"try {{ {_LOAD}if (!{_SAME}) {_REFUSE}" + _DEL + " } catch (Exception e) { return null; }",
+        f"return orders.findById(id).map(o -> {{ if (!{_SAME}) {_REFUSE} orders.delete(o); "
+        "return new View(o); }).orElseThrow();",
     ], [
+        f"return orders.findById(id).map(o -> {{ if (strict) {{ if (!{_SAME}) {_REFUSE} }} "
+        "return new View(o); }).orElseThrow();",
+        "return orders.findById(id).map(o -> new View(o)).orElseThrow();",
+        f"Optional<Order> f = orders.findById(id); f.map(o -> {{ if (!{_SAME}) {_REFUSE} return o; }}); "
+        "return new View(f.get());",
         _LOAD + f"if (!force && !{_SAME}) {_REFUSE}" + _DEL,
         _LOAD + f"if (!{_SAME} && !me.isAdmin()) {_REFUSE}" + _DEL,
         _LOAD + f"if ({_SAME} || me.isAdmin()) {{ orders.delete(o); }} return null;",
@@ -126,6 +135,7 @@ _GUARDS = {
         _LOAD + f"if (!{_SAME}) {{ orders.delete(o); throw new RuntimeException(); }} return null;",
         _LOAD + f"if (!{_SAME}) {{ return new View(o); }}" + _DEL,
         _LOAD + "svc.warn(o, me);" + _DEL,
+        _LOAD + f"svc.touch(o); if (!{_SAME}) {_REFUSE}" + _DEL,
         _LOAD + "svc.sometimes(o, me, strict);" + _DEL,
         _LOAD + "if (strict && svc.mine(id, me) != null) { log.warn(\"x\"); }" + _DEL,
         _LOAD + f"if (!Guard.maybe(me, o)) {_REFUSE}" + _DEL,

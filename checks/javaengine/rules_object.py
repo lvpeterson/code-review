@@ -383,6 +383,8 @@ class _Walk:
         self.changing = changing        # the route is PUT, PATCH or DELETE
         self.branch = 0
         self.lambdas = 0                # a return in one does not leave the method
+        self.inside: list = []          # what is checked at each way out of the lambda being read
+        self.held: set = set()          # what every way out of the last lambda had checked
         self.done: dict = {}            # req key -> the fields set on every path up to here
 
     # -- statements -------------------------------------------------------
@@ -464,6 +466,8 @@ class _Walk:
         self.out.returns |= got - compared
         if self.lambdas:
             self.out.returns |= compared
+            if leaves and not refusal(e):
+                self.inside.append(set(self.out.checked))
             return
         if not (e and e.get("k") == "lit" and e.get("v") is False):
             self.out.compared = compared if self.out.compared is None else self.out.compared & compared
@@ -612,10 +616,16 @@ class _Walk:
         before = set(self.out.checked), set(self.out.thrown)
         self.branch += 1
         self.lambdas += 1
+        outer, self.inside = self.inside, []
         if isinstance(body, dict):      # an expression lambda: its value is what it returns
             self.out.returns |= self.value(body)
+            self.inside.append(set(self.out.checked))
         else:
             self.block(body)
+            if not terminates(body):
+                self.inside.append(set(self.out.checked))
+        self.held = set.intersection(*self.inside) if self.inside else set()
+        self.inside = outer
         self.lambdas -= 1
         self.branch -= 1
         self.out.checked, self.out.thrown = before
@@ -631,12 +641,19 @@ class _Walk:
 
     def call(self, e: dict) -> frozenset:
         name, obj, args = e.get("name") or "", e.get("obj"), e.get("args") or []
+        first = len(self.out.sinks)
         recv = self.value(obj)
+        looked_up = self.out.sinks[first:]
         type_q = self.body.type_of(obj) if obj is not None else None
         values = []
         for a in args:
             if a.get("k") == "lambda":
                 values.append(self.lambda_value(a, recv))
+                # `findById(id).map(o -> { guard; .. })`: the object goes nowhere but into the lambda
+                if name in ("map", "flatMap", "ifPresent") and (obj or {}).get("k") == "call":
+                    for s in looked_up:
+                        if s.kind == "read" and not s.state and s.labels <= self.held:
+                            s.state = "safe"
             elif a.get("k") == "mref":
                 before = set(self.out.checked), set(self.out.thrown)
                 values.append(self.method_ref(a, recv))
@@ -910,7 +927,8 @@ class _Walk:
             # a read that the callee hands back unchecked is judged where the caller gives it out
             out.sinks += [_Sink(frozenset(mapped(s.labels)), s.kind, s.text, s.entity,
                                 frozenset(mapped(s.checked)) | here, s.store,
-                                "" if s.state == "bad" and s.labels & given else s.state)
+                                "safe" if mapped(s.labels) <= here          # checked before the call
+                                else "" if s.state == "bad" and s.labels & given else s.state)
                           for s in r.sinks if mapped(s.labels)]
             out.used |= r.used
             out.notes.update(r.notes)
