@@ -398,7 +398,9 @@ Gradle projects and a `<sourceDirectory>`; other source folders that such a buil
 adds in some other way are named too.
 What this misses: sources in the `src/` folder of such a listing build that no
 listed module covers (`src/legacy` next to a listed `src/core`) are not named, so
-nothing says that their dependencies were not checked. The other way round, a
+nothing says that their dependencies were not checked. The same holds for every
+folder below a root build that lists no modules: it counts as covered, also a
+`legacy/src/main/java` beside the root's `src/main/java`. The other way round, a
 folder outside the project that a build adds (`srcDirs = ['../common']`, a
 `<sourceDirectory>` with `..` or a backslash) may be named although it is built.
 
