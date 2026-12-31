@@ -345,58 +345,64 @@ counts the unfinished methods.
 
 ## Object and property rules (the tree-sitter engine)
 
+All four are always REVIEW: the code cannot show what a field means to the
+business (`Todo.status`, `Product.active`, `Doc.hash`).
+
 - **`JAVA-AUTHZ-004`** -- an object is loaded, changed or deleted by an id from
-  the request and no ownership check was found. Always REVIEW.
+  the request and no proof of an ownership check was found.
 - **`JAVA-AUTHZ-006`** -- a role or admin decision read from client input.
-- **`JAVA-AUTHZ-009`** -- request data bound to a persistent or saved object.
+- **`JAVA-AUTHZ-009`** -- request data bound to, or copied onto, a persistent or
+  saved object.
 - **`JAVA-AUTHZ-010`** -- a password, secret or token field in an API response.
 
-Several REVIEW findings of 004 or 009 with the same cause in one class are one
-finding, placed at the first handler; its text names every handler with file
-and line.
+Several findings of 004 or 009 with the same cause in one class are one finding,
+placed at the first handler; its text names every handler with its route. The
+older Spring checks still report their own `IDOR-001` or `MASS-001` where no
+finding of these rules names the handler.
 
-### Left out, and named in a scan note
+### What 004 accepts as proof
 
-Each note gives the count, the reason and up to 20 handler names. The older
-Spring checks still report their own `IDOR-001` or `MASS-001` on such a handler.
+Only these. Anything else is reported.
 
-- **Data that belongs to nobody (004, and 009 where only a status or createBy
-  field is left).** All of these must hold: the handler asks for a specific
-  permission that is shown to be enforced (`@PreAuthorize` with
-  `hasAuthority('x:y')` and method security on, or Shiro's
-  `@RequiresPermissions` with its `AuthorizationAttributeSourceAdvisor` bean and
-  a proxy creator in the same Spring Boot application); neither the object's
-  class nor the classes of the store have a field or relation that leads to a
-  user, owner, account, customer or tenant, and no user class holds it; and no
-  handler runs that class through a check the scan could not read. With only a
-  `createBy` text as a link, the finding stays at low severity.
-- **Public read-only content (004).** A GET that reads only classes that a GET
-  route with a shown public access lists, with a matching response type. Not for
-  classes with a secret field or a visibility-like field (`status`, `published`,
-  `deleted`, ...), nor for a user class read by the request's own id. Where the
-  response has a declared class that the list returns too, a further read whose
-  id comes from the public object (its creator) is part of it.
-- **Unwritten or overwritten fields (009).** Every sensitive field is set by the
-  code on every path before every save, or is not named by any MyBatis statement
-  (XML or `@Insert`/`@Update`) that receives the object, and the object goes to
-  no code that was not read.
+1. A comparison of this object with the current user (from the principal, not the
+   request) that surely refuses: `if (!mine) throw ...` (or a `return` that
+   gives nothing out), or the change inside `if (mine)`. It must hold on every
+   path before the change or the return: not inside another condition, switch
+   case, lambda or `try` with a `catch`, and not joined with something that can
+   skip it (`!force && !mine`). A helper counts when it throws on every path, or
+   returns exactly that comparison. A comparison that only sets a value (a flag,
+   a count, `anyMatch`) is no proof.
+2. A lookup or delete that carries the current user
+   (`findByIdAndUserId(id, me.getId())`).
+3. `@PreAuthorize` or `@PostAuthorize` (reads only) that as a whole ties the
+   owner to the principal (`returnObject.owner == authentication.name`, joined
+   only with `and`), with method security on.
+4. A role annotation or URL rule that lets only full administrators in (`ADMIN`,
+   `ROOT`, `SUPERUSER`, `SUPER_ADMIN`; not `TENANT_ADMIN`). A method annotation
+   replaces the class one.
+
+So these common safe shapes are reported: an owner-or-admin test in one
+condition, `Optional.filter(mine).orElseThrow()`, a permission or public data
+with no owner at all, a check in a custom bean, voter or aspect.
+
+### 009 and 010: what is not reported
+
+- 009: a field is left out when the code sets it, to a value that is not the
+  request's, on every path before every save, or when no MyBatis statement that
+  receives the object names it and the object goes to no unread code (named in a
+  scan note). `@Transient` and `insertable=false, updatable=false` fields are
+  not assignable.
+- 010: a field is left out when the one object returned surely has it set to a
+  constant before the return, or is made with `new` there and never set.
 
 ### What can be missed
 
-- A permission is taken as limiting who gets in. Whether it is granted to every
-  account, for example by a default role at sign-up, is not checked.
-- "Belongs to nobody" rests on the class. A rule that limits rows per user with
-  no field or relation in Java (a database view, a row policy, an SQL filter
-  added by an interceptor) is not seen.
-- A public list that leaves some rows out in its query, with no field in the
-  class that says so, makes the single-row GET look public.
-- A MyBatis plugin or type handler that writes more than the statement names is
-  not seen.
-- Not proven, so still reported: Shiro's Spring Boot starter or XML set-up, a
-  permission checked by a bean (`@perm.has(...)`), meta-annotations, JPA and
-  JDBC writes, and `@*Provider` statements.
-- A check that is called but not understood (a data-scope helper, for example)
-  keeps the finding; read the helper.
+- 009: copies are followed through `BeanUtils.copyProperties`, `map`,
+  `convertValue`, `updateValue` and MapStruct methods onto a declared class.
+  Builders, constructors, one-field setters such as `setEnabled(dto.isEnabled())`
+  and a `Map` patched onto an object are not reported.
+- A check is matched by shape, not meaning: a comparison of the wrong field with
+  the current user still counts.
 
 ## What's not covered at all
 

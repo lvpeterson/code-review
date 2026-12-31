@@ -1,264 +1,202 @@
-"""The proofs that let the object rules (rules_object.py) say less.
+"""The closed list of proofs that lets the object rules (rules_object.py) say less.
 
-Three questions, each answered "no" whenever something cannot be read:
-  Permissions.proven     is the handler behind a specific permission that is enforced?
-  People.link            can the class of an object be followed to a person?
-  Statements.written     which values does the MyBatis statement of a mapper method write?
-
-The library knowledge used here (the Shiro interceptor, what enables method security) is only read;
-nothing in this file changes what the scan counts as a login."""
+JAVA-AUTHZ-004 is left out only for one of these, and everything else is REVIEW:
+  1. a comparison of this object with the current user that surely refuses (`combine`, `refuses`);
+  2. a lookup or delete that carries the current user (`scoped_query`);
+  3. a security expression that as a whole ties the owner to the principal (`ties`);
+  4. an annotation or URL rule that lets only full administrators in (`full_admin`, `admin_only`).
+`Statements.written` tells AUTHZ-009 which values a MyBatis statement writes.
+Each question is answered "no" whenever something cannot be read."""
 from __future__ import annotations
 
 import re
 
-from checks.javaengine import mybatis, security_spring, units
-from checks.javaengine.ir import iter_types
-from checks.javaengine.project import _is_test_path
+from checks.javaengine import auth_jaxrs, mybatis, security_spring, units
 
-_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
-
-
-def words(name: str) -> list[str]:
-    return [w.lower() for w in _CAMEL.sub("_", name).replace("-", "_").split("_") if w]
+_NONE: frozenset = frozenset()
+_NAME = re.compile(r"[A-Za-z_$][\w$]*")
 
 
 def _simple(name: str | None) -> str:
     return (name or "").split("<", 1)[0].replace("[]", "").replace("...", "").strip().rsplit(".", 1)[-1]
 
 
-# -- enforced permissions -----------------------------------------------------
+# -- 1. guards ----------------------------------------------------------------
 
-_SHIRO_ANNOTATION = "org.apache.shiro.authz.annotation.RequiresPermissions"
-_SHIRO_ADVISOR = "org.apache.shiro.spring.security.interceptor.AuthorizationAttributeSourceAdvisor"
-_ADVISOR_PROXY = "org.springframework.aop.framework.autoproxy.DefaultAdvisorAutoProxyCreator"
-_ASPECTJ = "org.springframework.context.annotation.EnableAspectJAutoProxy"
-_PRE_AUTHORIZE = "org.springframework.security.access.prepost.PreAuthorize"
-_MAPPER_SCAN = "org.mybatis.spring.annotation.MapperScan"
-_PLAIN_BEAN = {"Bean", "DependsOn", "Role", "Primary", "Override", "Autowired"}
-_AUTHORITY = re.compile(r"hasAuthority\s*\(\s*'([^']*)'\s*\)|hasAnyAuthority\s*\(\s*('[^']*'(?:\s*,\s*'[^']*')*)\s*\)")
+def checks(tags) -> frozenset:
+    """The comparisons in a value: ("check", label, negated). Not negated: the value being true shows
+    that the object of `label` is the current user's; negated: the value being false shows it."""
+    return frozenset(t for t in tags if t[0] == "check")
 
 
-def _is(index, name: str, f, qualified: str) -> bool:
-    """`name` written in `f` is the library type `qualified`, not a type of the project."""
-    simple = qualified.rsplit(".", 1)[1]
-    if _simple(name) != simple or index.resolve_type(name, f) is not None:
-        return False
-    if "." in name:
-        return name == qualified
-    return qualified in f.imports or qualified.rsplit(".", 1)[0] + ".*" in f.imports
+def combine(op: str, left: frozenset, right: frozenset) -> frozenset:
+    """The comparisons of `left && right` or `left || right`. A true `&&` shows what either side
+    shows, a false one only what both show; `||` the other way round."""
+    either = op != "&&"       # for negated=False under `||`, both sides must show it
+    got = set()
+    for negated in (False, True):
+        a = {t for t in checks(left) if t[2] == negated}
+        b = {t for t in checks(right) if t[2] == negated}
+        got |= a & b if either != negated else a | b
+    return frozenset(got)
 
 
-def _specific(permission: str) -> bool:
-    return bool(permission.strip()) and "*" not in permission
+_REFUSAL_CALLS = {"forbidden", "unauthorized", "notFound", "accessDenied", "badRequest", "error", "fail"}
+_REFUSAL_NAMES = {"FORBIDDEN", "UNAUTHORIZED", "NOT_FOUND", "BAD_REQUEST"}
 
 
-def _spel_specific(text: str) -> bool:
-    """Every way through the expression asks for a named permission such as `user:edit`."""
-    if re.search(r"\bor\b|\|\||!|\?", text):
-        return False
-    for one, many in _AUTHORITY.findall(text):
-        names = re.findall(r"'([^']*)'", many) if many else [one]
-        if names and all(":" in n and _specific(n) and not n.startswith(("ROLE_", "SCOPE_")) for n in names):
-            return True
+def refusal(expr) -> bool:
+    """`return expr` gives nothing out."""
+    if expr is None:
+        return True
+    if expr.get("k") == "lit" and (expr.get("t") == "null" or expr.get("v") is False):
+        return True
+    stack = [expr]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, list):
+            stack.extend(n)
+        elif isinstance(n, dict) and n.get("k") != "lambda":
+            k = n.get("k")
+            if k == "lit":
+                v = n.get("v")
+                if v in (401, 403, 404) or (isinstance(v, str) and (v.startswith(("redirect:", "error/"))
+                                                                    or v in ("error", "401", "403", "404"))):
+                    return True
+            elif (k == "name" and n.get("id") in _REFUSAL_NAMES) or \
+                    (k == "field" and n.get("name") in _REFUSAL_NAMES) or \
+                    (k == "call" and n.get("name") in _REFUSAL_CALLS):
+                return True
+            stack.extend(v for v in n.values() if isinstance(v, (dict, list)))
     return False
 
 
-class Permissions:
-    def __init__(self, model) -> None:
-        self.model = model
-        self.index = model.index
-        self._shiro: dict[str, bool] = {}
-        self._enabled: list | None = None
+def _returns(stmts):
+    """Every return, continue and break below `stmts`, lambdas not entered."""
+    stack = list(stmts or [])
+    while stack:
+        n = stack.pop()
+        if isinstance(n, list):
+            stack.extend(n)
+        elif isinstance(n, dict) and n.get("k") != "lambda":
+            if n.get("k") in ("return", "continue", "break"):
+                yield n
+            stack.extend(v for v in n.values() if isinstance(v, (dict, list)))
 
-    def proven(self, t, m) -> bool:
-        if "public" not in m.modifiers or {"static", "final"} & set(m.modifiers):
-            return False
-        f = self.index.file_of(t)
-        for a in m.annotations:
-            if _is(self.index, a.name, f, _SHIRO_ANNOTATION) and "value" in a.args:
-                value = a.args["value"]
-                got = [self.index.string_values(x, f, t, m)
-                       for x in (value.get("items", []) if value.get("k") == "array" else [value])]
-                if got and all(v and all(_specific(s) for s in v) for v in got) and self._shiro_enforced(f.path):
-                    return True
-        own = [a for a in m.annotations if _is(self.index, a.name, f, _PRE_AUTHORIZE)]
-        for a in own or [a for a in t.annotations if _is(self.index, a.name, f, _PRE_AUTHORIZE)]:
-            values = self.index.string_values(a.args["value"], f, t, m) if "value" in a.args else None
-            if values and all(_spel_specific(v) for v in values) and self._pre_post(f.path):
-                return True
+
+def terminates(stmts) -> bool:
+    """No path runs off the end of `stmts`."""
+    if not stmts:
         return False
-
-    def _pre_post(self, path: str) -> bool:
-        sec = security_spring.build(self.model)
-        views = [v for _, v in security_spring.views(self.model, sec, path)]
-        views += [v for _, _, v in security_spring.possible_views(self.model, sec, path)]
-        return bool(views) and all(v.method_security.pre_post for v in views)
-
-    def _shiro_enforced(self, path: str) -> bool:
-        """Every application that may deploy `path` registers Shiro's advisor and a proxy creator
-        that applies it."""
-        got = self._shiro.get(path)
-        if got is None:
-            deployed = [*units.units_for(self.model, path), *(u for u, _ in units.possible_units(self.model, path))]
-            got = self._shiro[path] = bool(deployed) and all(self._unit_enforces(u) for u in deployed)
-        return got
-
-    def _enablers(self) -> list:
-        """(module dir, "advisor" | "proxy", enabler) for every class that registers one of the two."""
-        if self._enabled is None:
-            self._enabled = []
-            builder = security_spring._Builder(self.model)
-            for f in self.model.files:
-                mod = self.model.module_of(f.path).dir
-                if _is_test_path(f.path[len(mod) + 1:] if mod else f.path):
-                    continue
-                for t in iter_types(f):
-                    if t.kind != "class" or "abstract" in t.modifiers:
-                        continue
-                    kinds = set()
-                    if any(_is(self.index, a.name, f, _ASPECTJ) for a in t.annotations):
-                        kinds.add("proxy")
-                    for m in t.methods:
-                        names = {a.name.rsplit(".", 1)[-1] for a in m.annotations}
-                        if "Bean" not in names or names - _PLAIN_BEAN:
-                            continue
-                        if _is(self.index, m.return_type or "", f, _SHIRO_ADVISOR):
-                            kinds.add("advisor")
-                        if _is(self.index, m.return_type or "", f, _ADVISOR_PROXY):
-                            kinds.add("proxy")
-                    if not kinds:
-                        continue
-                    scanned = (t.outer is None or "static" in t.modifiers) and any(
-                        a.name.rsplit(".", 1)[-1] == "Configuration" and builder._spring(a, f) for a in t.annotations)
-                    enabler = security_spring._Enabler(None, "", id(t), t.package, scanned, t.name,
-                                                       self._blocked(builder, t))
-                    self._enabled += [(mod, kind, enabler) for kind in kinds]
-        return self._enabled
-
-    def _blocked(self, builder, t) -> str:
-        """Why `t` may not be registered; only annotations known to set no condition are passed."""
-        cur, seen = t, set()
-        while cur is not None and id(cur) not in seen:
-            seen.add(id(cur))
-            f = self.index.file_of(cur)
-            for a in cur.annotations:
-                name = a.name.rsplit(".", 1)[-1]
-                if _is(self.index, a.name, f, _ASPECTJ) or _is(self.index, a.name, f, _MAPPER_SCAN):
-                    continue
-                if name == "Profile" or name.startswith("Conditional") or not builder._spring(a, f):
-                    return f"@{name} on {cur.name}"
-            cur = self.index.resolve_type(cur.outer, f) if cur.outer else None
-        return ""
-
-    def _unit_enforces(self, unit: str) -> bool:
-        sec = security_spring.build(self.model)
-        mains = sec.modules[unit].mains if unit in sec.modules else []
-        if not mains:
-            return False
-        reached = units.reach(self.model, unit).paths
-        filtered = next((sec.modules[d].scan_filtered for d in reached
-                         if d in sec.modules and sec.modules[d].scan_filtered), "")
-        proven = {kind for d, kind, e in self._enablers()
-                  if d in reached and all(not security_spring._unproven(e, m, filtered) for m in mains)}
-        return proven >= {"advisor", "proxy"}
+    last = stmts[-1]
+    k = last.get("k")
+    if k in ("return", "throw"):
+        return True
+    if k == "if":
+        return terminates(last.get("then")) and terminates(last.get("else"))
+    if k in ("block", "sync"):
+        return terminates(last.get("body"))
+    if k == "try":
+        return terminates(last.get("fin")) or (terminates(last.get("body")) and all(
+            terminates(c.get("body")) for c in last.get("catches") or []))
+    return False
 
 
-# -- people -------------------------------------------------------------------
-
-_PERSON_CLASS = {"user", "users", "account", "customer", "member", "tenant", "owner", "order", "message",
-                 "file", "profile", "session", "payment", "invoice", "person", "employee", "patient",
-                 "document", "attachment"}
-_PERSON_FIELD = {"user", "owner", "author", "account", "customer", "tenant", "member", "operator", "oper",
-                 "principal", "person", "creator", "recipient", "sender", "receiver", "assignee", "login",
-                 "leader", "uid", "email", "phone", "mobile", "password", "passwd", "secret", "salt"}
-_AUDIT = {"createby", "createdby", "updateby", "updatedby"}
-_PERSON_IDS = {"userid", "accountid", "customerid", "ownerid", "tenantid", "memberid"}
-_PLAIN_BASES = {"Object", "Serializable", "Comparable", "Cloneable", "Record"}
-_TYPE_NAME = re.compile(r"[A-Za-z_$][\w$.]*")
+def refuses(stmts) -> bool:
+    """A branch that ends every path in a refusal: a throw, or a return that gives nothing out."""
+    return terminates(stmts) and all(n["k"] == "return" and refusal(n.get("e")) for n in _returns(stmts))
 
 
-class People:
-    """Whether a class leads to a person: "personal", "audit" (only a createBy text), "" (neither)."""
+def only_throws(stmts) -> bool:
+    """A refusing branch that also stops the callers."""
+    return refuses(stmts) and not any(True for _ in _returns(stmts))
 
-    def __init__(self, model) -> None:
-        self.index = model.index
-        self.classes = [t for f in model.files for t in iter_types(f) if t.kind in ("class", "record")]
-        self.by_name: dict[str, list] = {}
-        for t in self.classes:
-            self.by_name.setdefault(t.name.lower(), []).append(t)
-        self._own: dict[int, tuple] = {}
-        # classes that a personal class has a field of; a bare id (noteIds) counts only in a class that
-        # is itself a person, since a join record (who has read which notice) owns nothing
-        self.held: set = set()
-        for t in self.classes:
-            personal, _, related, by_id = self.own(t)
-            if personal:
-                self.held |= {id(x) for x in related}
-                if any(w in _PERSON_CLASS for w in words(t.name)):
-                    self.held |= {id(x) for x in by_id}
 
-    def types_in(self, text: str, f) -> list:
-        got = [self.index.resolve_type(n, f) for n in _TYPE_NAME.findall(text or "")]
-        return [t for t in got if t is not None and t.kind != "enum"]
+# -- 2. lookups ---------------------------------------------------------------
 
-    def own(self, t) -> tuple:
-        """(the class itself or a field of it names a person, it has an audit text, the classes of
-        its fields, the classes its other id fields are named after)."""
-        got = self._own.get(id(t))
-        if got is not None:
-            return got
-        personal = any(w in _PERSON_CLASS for w in words(t.name))
-        audit, related, by_id = False, [], []
-        chain = [t, *self.index.supertypes(t)]
-        for x in chain:
-            f = self.index.file_of(x)
-            # a superclass whose source is not here may carry any field
-            if x.kind == "class" and any(_simple(b) not in _PLAIN_BASES and self.index.resolve_type(
-                    b.split("<", 1)[0], f) is None for b in x.extends):
-                personal = True
-            for fld in x.fields:
-                if "static" in fld.modifiers:
-                    continue
-                flat = fld.name.replace("_", "").lower()
-                if flat in _AUDIT and _simple(fld.type) == "String":
-                    audit = True
-                    continue
-                parts = words(fld.name)
-                if flat in _AUDIT or flat in _PERSON_IDS or any(w in _PERSON_FIELD or w.rstrip("s") in
-                                                               _PERSON_FIELD for w in parts):
-                    personal = True
-                found = self.types_in(fld.type, f)
-                related += found
-                if any(y.kind == "interface" for y in found):
-                    personal = True     # any implementation may stand there
-                if len(parts) > 1 and parts[-1] in ("id", "ids"):
-                    base = "".join(parts[:-1])
-                    if not x.name.lower().endswith(base):      # not the class's own key
-                        by_id += [y for name, ys in self.by_name.items() if name.endswith(base) for y in ys]
-        got = self._own[id(t)] = (personal, audit, related, by_id)
-        return got
+_SCOPED = re.compile(r"(And|By)(User|Owner|Author|Account|Customer|Member|Principal|CreatedBy|Creator|"
+                     r"Username)")
+_WIDENED = re.compile(r"(Or|Not)(?![a-z])")
 
-    def link(self, roots: list) -> str:
-        seen, todo, audit = set(), list(roots), False
-        while todo:
-            t = todo.pop()
-            if id(t) in seen:
-                continue
-            seen.add(id(t))
-            if t.kind == "interface":
-                return "personal"
-            personal, found, related, by_id = self.own(t)
-            if personal or id(t) in self.held:
-                return "personal"
-            audit = audit or found
-            todo += related + by_id
-        return "audit" if audit else ""
+
+def scoped_query(name: str) -> bool:
+    """`findByIdAndUserId`: the query takes only rows of the user it is given."""
+    return bool(_SCOPED.search(name)) and not _WIDENED.search(name)
+
+
+# -- 3. expressions -----------------------------------------------------------
+
+_OBJECT = r"(returnObject|#\w+)((?:\.\w+(?:\(\))?)*)"
+_WHO = r"(?:authentication\.name|(?:authentication\.)?principal(?:\.\w+(?:\(\))?)*)"
+_TIES = [re.compile(p) for p in (
+    rf"{_OBJECT}\s*==\s*{_WHO}", rf"{_WHO}\s*==\s*{_OBJECT}",
+    rf"{_OBJECT}\.equals\(\s*{_WHO}\s*\)", rf"{_WHO}\.equals\(\s*{_OBJECT}\s*\)")]
+_NOT_ALL = re.compile(r"(?i)\b(or|not)\b|\|\||!(?!=)|\?")
+
+
+def ties(text: str) -> set:
+    """(root, path) of every object value that the whole expression requires to be the principal's:
+    ("returnObject", "owner"), ("#id", "")."""
+    if _NOT_ALL.search(text):
+        return set()
+    out = set()
+    for part in re.split(r"\band\b|&&", text):
+        part = part.strip().lstrip("( ")
+        while part.endswith(")") and part.count(")") > part.count("("):
+            part = part[:-1].rstrip()
+        for pattern in _TIES:
+            if found := pattern.fullmatch(part):
+                path = [x[:-2] if x.endswith("()") else x for x in found[2].split(".") if x]
+                path = [x[3].lower() + x[4:] if x.startswith("get") and len(x) > 3 else x for x in path]
+                out.add((found[1], ".".join(path)))
+                break
+    return out
+
+
+# -- 4. administrators --------------------------------------------------------
+
+_FULL = {"ADMIN", "ADMINISTRATOR", "ROOT", "SUPERUSER", "SUPERADMIN", "SYSADMIN", "SYSTEMADMIN"}
+_SPEL_ADMIN = re.compile(r"has(?:Any)?(?:Role|Authority)\s*\(([^()]*)\)")
+_QUOTED = re.compile(r"'([^']*)'")
+
+
+def full_admin(role: str) -> bool:
+    """ADMIN and its other names; TENANT_ADMIN, ORG_ADMIN and the like are limited ones."""
+    return role.upper().removeprefix("ROLE_").replace("_", "").replace("-", "") in _FULL
+
+
+def admin_only(name: str, values: list) -> bool:
+    """The annotation lets only full administrators in."""
+    if name in ("Secured", "RolesAllowed"):
+        return all(full_admin(v) for v in values)
+    if name != "PreAuthorize":
+        return False
+    text = values[0]
+    if _NOT_ALL.search(text):
+        return False
+    return any(roles and all(full_admin(r) for r in roles)
+               for roles in (_QUOTED.findall(x) for x in _SPEL_ADMIN.findall(text)))
+
+
+_FLAGS = {"PreAuthorize": "pre_post", "PostAuthorize": "pre_post", "Secured": "secured",
+          "RolesAllowed": "jsr250"}
+
+
+def enforced(model, name: str, path: str, route=None) -> bool:
+    """Every application that may deploy `path` applies the annotation `name`."""
+    if route is not None and route.meta.get("kind") == "jaxrs" and name in ("RolesAllowed", "Secured"):
+        deployed = units.units_for(model, path)
+        return bool(deployed) and all(auth_jaxrs.resource_enforcement(model, u, route)[0] == "on"
+                                      for u in deployed)
+    sec = security_spring.build(model)
+    views = [v for _, v in security_spring.views(model, sec, path)]
+    views += [v for _, _, v in security_spring.possible_views(model, sec, path)]
+    return bool(views) and all(getattr(v.method_security, _FLAGS[name]) for v in views)
 
 
 # -- what a mapper statement writes -------------------------------------------
 
 _REFERENCE = re.compile(r"[#$]\{([^}]*)\}")
-_NAME = re.compile(r"[A-Za-z_$][\w$]*")
 
 
 class Statements:

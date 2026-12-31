@@ -6,6 +6,7 @@ from languages.java import engine_analyzers, spring_combined
 
 _POM = """<project><groupId>a</groupId><artifactId>a</artifactId><version>1</version><dependencies>
 <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>
+<dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-security</artifactId></dependency>
 </dependencies></project>"""
 
 _IMPORTS = """import org.springframework.web.bind.annotation.*;
@@ -25,6 +26,10 @@ _BASE = {
     "OrderRepo": "public interface OrderRepo extends JpaRepository<Order, Long> {\n"
                  " Optional<Order> findByIdAndUserId(Long id, Long userId); }",
     "ProductRepo": "public interface ProductRepo extends JpaRepository<Product, Long> {}",
+    "Security": "@org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity\n"
+                "@org.springframework.context.annotation.Configuration public class Security {}",
+    "App": "@org.springframework.boot.autoconfigure.SpringBootApplication public class App {\n"
+           " public static void main(String[] a) { org.springframework.boot.SpringApplication.run(App.class, a); } }",
     "Me": "public class Me { public Long getId() { return 1L; } public String getName() { return \"\"; } }",
 }
 
@@ -64,7 +69,7 @@ def test_idor_through_service_and_implementation(tmp_path):
         "JAVA-AUTHZ-004")
     (f,) = found
     assert f.confidence == "REVIEW" and f.route is not None
-    assert f.severity == "low"      # a read on a route that needs no login
+    assert f.severity == "medium"
     assert "findById" in f.description
 
 
@@ -90,8 +95,6 @@ def test_idor_ownership_checks_are_not_reported(tmp_path):
  @PreAuthorize("hasRole('ADMIN')")
  @DeleteMapping("/d/{id}") public void d(@PathVariable Long id) { orders.deleteById(id); }
  @DeleteMapping("/e/{id}") public void e(@PathVariable Long id, @AuthenticationPrincipal Me me) { service.cancel(id, me); }
- @GetMapping("/f/{id}") public Object f(@PathVariable Long id, @AuthenticationPrincipal Me me) {
-   return orders.findById(id).filter(o -> o.getUserId().equals(me.getId())); }
  @DeleteMapping("/g/{id}") public void g(@PathVariable Long id, @AuthenticationPrincipal Me me) {
    Order o = orders.findById(id).get(); if (!Guard.owns(me, o)) throw new RuntimeException(); orders.delete(o); }
  @GetMapping("/h/{userId}") public Object h(@PathVariable Long userId, Principal me) {
@@ -152,7 +155,7 @@ def test_role_from_request_is_certain_when_it_guards_an_action(tmp_path):
    if (!role.equals("ADMIN")) throw new RuntimeException(); products.deleteAll(); }
  @PostMapping("/c") public void c(@RequestParam boolean isAdmin) { if (isAdmin) { products.deleteAll(); } }""")}),
         "JAVA-AUTHZ-006")
-    assert [f.confidence for f in found] == [None, None, None]
+    assert [f.confidence for f in found] == ["REVIEW"] * 3
 
 
 def test_role_from_the_server_is_not_reported(tmp_path):
@@ -191,7 +194,7 @@ def test_mass_assignment_certain_only_with_a_sensitive_saved_field(tmp_path):
     (f,) = of(scan(tmp_path, {**_USERS, "C": controller(
         '@PostMapping("/u") public void a(@RequestBody User user) { users.save(user); }', "UserRepo users;")}),
         "JAVA-AUTHZ-009")
-    assert f.confidence is None and "role" in f.description
+    assert f.confidence == "REVIEW" and f.severity == "high" and "role" in f.description
 
 
 def test_mass_assignment_safe_shapes(tmp_path):
@@ -240,7 +243,7 @@ def test_exposure_certain_from_the_return_type(tmp_path):
  @GetMapping("/a") public List<Account> a() { return accounts.findAll(); }
  @GetMapping("/b") public org.springframework.http.ResponseEntity<Account> b() { return null; }""",
                                                            "AccountRepo accounts;")}), "JAVA-AUTHZ-010")
-    assert [f.confidence for f in found] == [None, None]
+    assert [(f.severity, f.confidence) for f in found] == [("high", "REVIEW")] * 2
 
 
 def test_exposure_safe_shapes(tmp_path):
@@ -255,7 +258,7 @@ def test_exposure_safe_shapes(tmp_path):
 
 def test_exposure_uncertain_shapes(tmp_path):
     found = of(scan(tmp_path, {**_ACCOUNT, "C": controller("""
- @GetMapping("/a") public Account a() { Account x = accounts.findById(1L).get(); x.setPasswordHash(null); return x; }
+ @GetMapping("/a") public Account a() { Account x = accounts.findById(1L).get(); x.setPasswordHash(x.toString()); return x; }
  @GetMapping("/b") public org.springframework.http.ResponseEntity<?> b() {
    return org.springframework.http.ResponseEntity.ok(accounts.findById(1L).get()); }""",
                                                            "AccountRepo accounts;")}), "JAVA-AUTHZ-010")
@@ -286,7 +289,7 @@ def test_an_allow_list_with_a_sensitive_field_protects_nothing(tmp_path):
  @InitBinder void init(org.springframework.web.bind.WebDataBinder b) { b.setAllowedFields("name", "role"); }
  @PostMapping("/b") public void b(@ModelAttribute User user) { users.save(user); }""", "UserRepo users;")}),
         "JAVA-AUTHZ-009")
-    assert f.confidence is None
+    assert f.severity == "high"
 
 
 def test_a_role_used_only_to_filter_a_read_is_review(tmp_path):

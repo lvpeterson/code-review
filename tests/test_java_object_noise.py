@@ -1,4 +1,4 @@
-"""What the object rules may leave out, and only with a proof (checks/javaengine/object_proofs.py)."""
+"""AUTHZ-009 fields that need no finding, and one finding for one cause in a class."""
 import re
 
 from checks.javaengine import rules_object
@@ -22,8 +22,6 @@ import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.data.jpa.repository.JpaRepository;
-import org.apache.shiro.authz.annotation.RequiresPermissions;
-import org.apache.shiro.spring.security.interceptor.AuthorizationAttributeSourceAdvisor;
 import org.apache.ibatis.annotations.Mapper;
 import jakarta.persistence.*;
 import java.util.*;
@@ -38,11 +36,6 @@ def app(enable: str = "@EnableMethodSecurity") -> str:
 def entity(name: str, fields: str) -> dict:
     return {name: f"@Entity public class {name} {{ @Id Long id; {fields}\n public Long getId() {{ return id; }} }}",
             f"{name}Repo": f"public interface {name}Repo extends JpaRepository<{name}, Long> {{}}"}
-
-
-def shiro(extra: str = "@EnableAspectJAutoProxy", on_bean: str = "") -> dict:
-    return {"App": app(""), "ShiroConfig": f"""@Configuration {extra} public class ShiroConfig {{
- @Bean {on_bean} public AuthorizationAttributeSourceAdvisor advisor() {{ return new AuthorizationAttributeSourceAdvisor(); }} }}"""}
 
 
 def controller(methods: str, fields: str = "ThingRepo things;", name: str = "C"):
@@ -75,140 +68,6 @@ def notes(found, rule):
 _THING = entity("Thing", "String label; String status;")
 _PERM = '@PreAuthorize("hasAuthority(\'thing:edit\')")\n'
 _GET = '@GetMapping("/things/{id}") public Object one(@PathVariable Long id) { return things.findById(id); }'
-
-
-# -- tenant-wide data behind an enforced permission --------------------------
-
-def test_tenant_wide_object_behind_a_permission_is_noted_not_reported(tmp_path):
-    found = scan(tmp_path, {"App": app(), **_THING, "C": controller(_PERM + _GET)})
-    assert of(found, "JAVA-AUTHZ-004") == []
-    assert "C.one" in notes(found, "JAVA-AUTHZ-004") and "permission" in notes(found, "JAVA-AUTHZ-004")
-
-
-def test_permission_that_is_not_shown_to_be_enforced_proves_nothing(tmp_path):
-    found = scan(tmp_path, {"App": app(""), **_THING, "C": controller(_PERM + _GET)})
-    assert len(of(found, "JAVA-AUTHZ-004")) == 1 and notes(found, "JAVA-AUTHZ-004") == ""
-
-
-def test_a_role_or_an_alternative_is_not_a_specific_permission(tmp_path):
-    for i, spel in enumerate(["hasRole('USER')", "hasAuthority('ROLE_USER')", "isAuthenticated()",
-                              "hasAuthority('a:b') or isAuthenticated()", "!hasAuthority('a:b')",
-                              "@perms.has('a:b')"]):
-        found = scan(tmp_path / str(i), {"App": app(), **_THING,
-                                         "C": controller(f'@PreAuthorize("{spel}")\n' + _GET)})
-        assert len(of(found, "JAVA-AUTHZ-004")) == 1, spel
-
-
-def test_personal_objects_stay_behind_a_permission(tmp_path):
-    for i, (name, fields) in enumerate([
-            ("Thing", "Long userId;"), ("Thing", "Long createdBy;"), ("Thing", "String ownerName;"),
-            ("Thing", "String email;"), ("Thing", "String password;"), ("UserThing", "String label;"),
-            ("Thing", "Invoice invoice;"), ("record", "")]):
-        made = entity(name, fields) if name != "record" else {
-            "record": "", **entity("Thing", "Part part;"), "Part": "public record Part(Long id, Long userId) {}"}
-        name = "Thing" if name == "record" else name
-        made.pop("record", None)
-        files = {"App": app(), **made, "Invoice": "public class Invoice { Long customerId; }",
-                 "C": controller(_PERM + _GET.replace("things", "repo"), f"{name}Repo repo;")}
-        found = scan(tmp_path / str(i), files)
-        assert len(of(found, "JAVA-AUTHZ-004")) == 1, (name, fields)
-
-
-def test_an_object_that_a_user_holds_is_personal(tmp_path):
-    found = scan(tmp_path, {"App": app(), **_THING,
-                            "Holder": "@Entity public class Holder { @Id Long id; Long userId; List<Thing> things; }",
-                            "C": controller(_PERM + _GET)})
-    assert len(of(found, "JAVA-AUTHZ-004")) == 1
-
-
-def test_create_by_text_keeps_the_finding_at_low(tmp_path):
-    change = '@DeleteMapping("/things/{id}") public void drop(@PathVariable Long id) { things.deleteById(id); }'
-    found = scan(tmp_path, {"App": app(), **entity("Thing", "String createBy;"), "C": controller(_PERM + change)})
-    (f,) = of(found, "JAVA-AUTHZ-004")
-    assert f.severity == "low" and "createBy" in f.description
-
-
-def test_a_check_call_on_the_same_object_elsewhere_keeps_it(tmp_path):
-    found = scan(tmp_path, {"App": app(), **_THING, "Scope": "public interface Scope { void checkScope(Long id); }",
-                            "C": controller(_PERM + _GET + "\n" + _PERM + """
- @GetMapping("/b/{id}") public Object b(@PathVariable Long id) { scope.checkScope(id); return things.findById(id); }""",
-                                            "ThingRepo things; Scope scope;")})
-    assert of(found, "JAVA-AUTHZ-004") and notes(found, "JAVA-AUTHZ-004") == ""
-
-
-_REQ = '@RequiresPermissions("thing:edit")\n'
-
-
-def test_shiro_permission_with_its_interceptor(tmp_path):
-    found = scan(tmp_path, {**shiro(), **_THING, "C": controller(_REQ + _GET.replace("public", "public", 1))})
-    assert of(found, "JAVA-AUTHZ-004") == [] and "C.one" in notes(found, "JAVA-AUTHZ-004")
-
-
-def test_shiro_permission_without_a_proven_interceptor_stays(tmp_path):
-    cases = [{"App": app("")}, shiro(extra=""), shiro(on_bean='@Profile("x")')]
-    for i, case in enumerate(cases):
-        found = scan(tmp_path / str(i), {**case, **_THING, "C": controller(_REQ + _GET)})
-        assert len(of(found, "JAVA-AUTHZ-004")) == 1, i
-
-
-def test_at_most_twenty_names_in_a_note(tmp_path):
-    methods = "\n".join(_PERM + f'@GetMapping("/t{i}/{{id}}") public Object m{i}(@PathVariable Long id) '
-                        "{ return things.findById(id); }" for i in range(23))
-    found = scan(tmp_path, {"App": app(), **_THING, "C": controller(methods)})
-    text = notes(found, "JAVA-AUTHZ-004")
-    assert "23 handler" in text and "and 3 more" in text
-
-
-# -- public read-only content -------------------------------------------------
-
-_SEC = """@Configuration public class Sec { @Bean SecurityFilterChain chain(HttpSecurity http) throws Exception {
- http.authorizeHttpRequests(a -> a.requestMatchers(HttpMethod.GET, "/things/**").permitAll().anyRequest().authenticated());
- return http.build(); } }"""
-_LIST = '@GetMapping("/things") public List<Thing> all() { return things.findAll(); }\n'
-_ONE = '@GetMapping("/things/{id}") public Thing one(@PathVariable Long id) { return things.findById(id).get(); }'
-
-
-def _public(fields: str = "String label; Long userId;", methods: str = _LIST + _ONE, name: str = "Thing"):
-    return {"App": app(""), "Sec": _SEC, **entity(name, fields),
-            "C": controller(methods.replace("Thing", name), f"{name}Repo things;")}
-
-
-def test_object_that_is_listed_without_login_is_public(tmp_path):
-    found = scan(tmp_path, _public())
-    assert of(found, "JAVA-AUTHZ-004") == []
-    assert "C.one" in notes(found, "JAVA-AUTHZ-004") and "public" in notes(found, "JAVA-AUTHZ-004")
-
-
-def test_public_object_with_the_creator_it_names(tmp_path):
-    one = ('@GetMapping("/things/{id}") public View one(@PathVariable Long id) {\n'
-           ' Thing t = things.findById(id).get(); Person p = people.findById(t.getBy()).get(); return new View(); }')
-    files = {"App": app(""), "Sec": _SEC, "View": "public class View {}",
-             **entity("Thing", "Long by; public Long getBy() { return by; }"), **entity("Person", "String password;"),
-             "C": controller('@GetMapping("/things") public List<View> all() { things.findAll(); return mapped(things.findAll()); }\n'
-                             ' List<View> mapped(List<Thing> in) { return in.stream().map(x -> new View()).toList(); }\n'
-                             + one, "ThingRepo things; PersonRepo people;")}
-    found = scan(tmp_path, files)
-    assert of(found, "JAVA-AUTHZ-004") == [] and "C.one" in notes(found, "JAVA-AUTHZ-004")
-
-
-def test_public_read_needs_every_part_of_the_proof(tmp_path):
-    hidden_list = _LIST.replace('"/things"', '"/mine"')
-    cases = {
-        "list needs login": _public(methods=hidden_list + _ONE),
-        "no list": _public(methods=_ONE),
-        "has a visibility flag": _public("boolean published;"),
-        "holds a secret": _public("public String password;"),
-        "a user": _public(name="User"),
-        "a delete": _public(methods=_LIST + '@DeleteMapping("/things/{id}") public void d(@PathVariable Long id) '
-                                             "{ things.deleteById(id); }"),
-        "list is of the user": _public(methods='@GetMapping("/things") public List<Thing> all(java.security.Principal me) '
-                                               "{ return things.findByName(me.getName()); }\n" + _ONE),
-        "list returns less": _public(methods='@GetMapping("/things") public List<String> all() '
-                                             "{ things.findAll(); return List.of(); }\n" + _ONE),
-    }
-    for i, (why, files) in enumerate(cases.items()):
-        found = scan(tmp_path / str(i), files)
-        assert len(of(found, "JAVA-AUTHZ-004")) == 1, why
 
 
 # -- mass assignment ----------------------------------------------------------
@@ -278,17 +137,6 @@ def test_overwritten_on_every_path_before_saving(tmp_path):
         assert len(of(found, "JAVA-AUTHZ-009")) == 1, body
 
 
-def test_status_on_a_lookup_table_behind_a_permission(tmp_path):
-    save = '@PreAuthorize("hasAuthority(\'item:add\')")\n@PostMapping("/i") public void i(Item item) { mapper.insert(item); }'
-    for i, (cls, expected) in enumerate([(_ITEM, "low"), (_ITEM.replace("String createBy;", "").replace(
-            "return createBy;", "return null;"), None)]):
-        files = {**_items("", save), "App": app(), "Item": cls}
-        files["C"] = controller(save, "ItemMapper mapper;")
-        found = scan(tmp_path / str(i), files, _xml(insert="#{status}"))
-        assert [f.severity for f in of(found, "JAVA-AUTHZ-009")] == ([expected] if expected else [])
-        assert bool(notes(found, "JAVA-AUTHZ-009")) == (expected is None)
-
-
 # -- one finding for one cause in a class -------------------------------------
 
 def test_same_cause_in_one_class_is_one_finding_naming_every_handler(tmp_path):
@@ -307,13 +155,3 @@ def test_same_cause_in_one_class_is_one_finding_naming_every_handler(tmp_path):
         f.check_id = "IDOR-001"
         old.append(f)
     assert spring_combined._carry(old, None, [one]) == old[-1:]
-
-
-def test_an_id_field_links_to_another_class_not_to_its_own_key(tmp_path):
-    files = {"App": app(), **entity("Thing", "Long thingId; String label;"),
-             "AppThing": "public class AppThing { Long userId; }",
-             "Read": "public class Read { Long thingId; Long userId; }",     # who has read it: owns nothing
-             "C": controller(_PERM + _GET)}
-    assert of(scan(tmp_path, files), "JAVA-AUTHZ-004") == []
-    files["UserAccount"] = "public class UserAccount { List<Long> thingIds; }"
-    assert len(of(scan(tmp_path / "held", files), "JAVA-AUTHZ-004")) == 1
