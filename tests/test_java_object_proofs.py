@@ -595,3 +595,11 @@ def test_a_constant_set_before_the_object_is_taken_does_not_count(tmp_path):
                                f" @RequestParam String status) {{ {body} }} }}")
     found = scan(tmp_path, mappers)
     assert {n for n in handlers if named(found, "JAVA-AUTHZ-009", n)} == {"applied", "unread", "wrapped"}
+
+
+def test_a_text_property_of_a_request_body_holds_no_id(tmp_path):
+    body = "Order made = new Order(req.getNote()); orders.deleteById(made.getId()); orders.deleteById(req.getNote().getId());"
+    files = {**_STRICT, "Req": "@Data public class Req { String note; }"}
+    controller = ("@RestController public class C { OrderRepo orders;\n @PostMapping(\"/c\") public void h("
+                  f"@RequestBody Req req) {{ {body} }} }}")
+    assert not named(scan(tmp_path, {**files, "C": controller}), "JAVA-AUTHZ-004", "h")

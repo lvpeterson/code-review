@@ -424,7 +424,8 @@ with no owner at all, a check in a custom bean, voter or aspect.
   Builders, constructors, one-field setters such as `setEnabled(dto.isEnabled())`
   and a `Map` patched onto an object are not reported.
 - 004: ids inside a request body are seen through getters, record components and
-  `map.get("name")` with a literal name. A key that is a constant or a variable,
+  `map.get("name")` with a literal name. An object held by a body class counts
+  when the field's class is one of the project. A key that is a constant or a variable,
   ids taken with a method reference (`map(Item::getId)`) and
   `map.values()` are not seen.
 - 004: a check still counts when request data was copied onto the checked object

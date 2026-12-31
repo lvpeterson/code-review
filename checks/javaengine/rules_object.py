@@ -704,7 +704,7 @@ class _Walk:
                 out.add(("in", prop))
                 if _idish(prop):
                     out.add(("id", _field_label(t[1], prop)))
-                else:
+                elif self.holds_object(t[1], prop):
                     out.add(("sub", f"{t[1] if isinstance(t[1], str) else 'argument'}.{prop}"))
             elif t[0] == "sub":         # a property of an object inside the request body
                 prop = name[0].lower() + name[1:]
@@ -714,6 +714,18 @@ class _Walk:
             elif t[0] in ("id", "obj", "user", "in", "many", "dirty", "multi"):
                 out.add(t)
         return frozenset(out)
+
+    def holds_object(self, key, prop: str) -> bool:
+        """The property of the request body may be an object with an id of its own: the bound class
+        declares it with a class of the project, or nothing is known (a map)."""
+        t = self.fields.get(key)
+        if t is None:
+            return True
+        got = self.p.fields(t).get(prop)
+        if got is None:
+            return False
+        inner = self.p.index.resolve_type(_inner(got[0].type), self.p.index.file_of(got[1]))
+        return inner is not None and inner.kind in ("class", "record")
 
     def compare(self, a: frozenset, b: frozenset, negated: bool) -> frozenset:
         out = set()
@@ -845,7 +857,10 @@ class _Walk:
             return recv
         got = frozenset().union(recv, *[frozenset(t for t in v if t[0] != "sub") for v in values])
         got -= checks(got)
-        either = name in _EITHER and any(a.get("t") != "null" for a in args)
+        other = frozenset().union(_NONE, *[_ids(v) for v in values])
+        # a fallback from the same ids is no second object
+        either = name in _EITHER and any(a.get("t") != "null" for a in args) \
+            and not (other and other <= _ids(recv))
         return _several(got) if either or len(_ids(got)) > 1 else _not_user(got)
 
     def has_body(self, e: dict) -> bool:
