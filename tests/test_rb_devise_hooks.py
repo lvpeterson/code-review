@@ -135,3 +135,33 @@ def test_every_hook_of_a_devise_controller_is_certain(tmp_path, name):
 def test_another_hook_from_above_is_review(tmp_path, files):
     source = files.pop(APP)
     assert verdicts(taint_of(app(tmp_path, source, files=files))) == [("RB-REDIR-001", "REVIEW")]
+
+
+USER = {"app/models/user.rb": "class User < ApplicationRecord\n  devise :database_authenticatable\nend\n"}
+ADMIN = {"app/models/admin.rb": "class Admin < ApplicationRecord\n  devise :database_authenticatable\nend\n"}
+
+
+@pytest.mark.parametrize("files", [USER, {**USER, **ADMIN}, {}], ids=["one model", "two models", "no model"])
+@pytest.mark.parametrize("body", ["    resource.link || root_path", "    path = resource.link\n    path"])
+def test_a_stored_column_is_review(tmp_path, files, body):
+    assert found(tmp_path, body, files=files) == [("RB-REDIR-001", "REVIEW")]
+
+
+def test_a_stored_column_of_another_record_is_review(tmp_path):
+    post = {"app/models/post.rb": "class Post < ApplicationRecord\nend\n"}
+    assert found(tmp_path, "    Post.first.link", files=post) == [("RB-REDIR-001", "REVIEW")]
+
+
+@pytest.mark.parametrize("files", [USER, {}], ids=["model", "no model"])
+@pytest.mark.parametrize("body", [
+    "    resource",
+    "    stored_location_for(resource) || resource",
+    "    stored_location_for(resource) || super",
+    "    user_path(resource)",
+    "    edit_user_path(resource.id)",
+    "    \"/users/#{resource.id}\"",
+    "    resource.admin? ? admin_root_path : root_path",
+    "    resource.sign_in_count > 1 ? root_path : '/welcome'",
+])
+def test_the_record_itself_and_routes_are_quiet(tmp_path, files, body):
+    assert found(tmp_path, body, files=files) == []

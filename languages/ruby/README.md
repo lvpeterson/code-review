@@ -813,8 +813,9 @@ bare `expose` looks up is not judged. A name that is also set with `self.u =` is
 `after_resetting_password_path_for`, `after_confirmation_path_for`, `after_omniauth_failure_path_for`,
 `after_accept_path_for` or `after_invite_path_for` of a controller is judged as a `redirect_to` target (RB-REDIR-001).
 It is certain in a subclass of a Devise controller, and for sign in and sign out also in what
-`ApplicationController` has; otherwise REVIEW (Devise's controllers define the other hooks themselves). An instance variable the
-hook reads but does not set is not followed, and is named in a gap.
+`ApplicationController` has; otherwise REVIEW (Devise's controllers define the other hooks themselves). A column of the
+record the hook is given, or of another record, is stored data and only REVIEW. An instance variable the hook reads but
+does not set is not followed, and is named in a gap.
 
 ### Rules
 

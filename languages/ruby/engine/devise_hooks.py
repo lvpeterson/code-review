@@ -1,6 +1,7 @@
 """Devise redirects to what a path hook of a controller returns: each returned value is a `redirect_to` target.
 
-The hook is evaluated once, with every returned value marked as a redirect; its parameter is a record. It is certain
+The hook is evaluated once, with every returned value marked as a redirect; its parameters are records, so a column of
+one is stored data (REVIEW). It is certain
 only where Devise is known to call it: in a subclass of a Devise controller, and for sign in and sign out in what
 `ApplicationController` has. Devise's other controllers define the other hooks themselves, over the parent's."""
 from __future__ import annotations
@@ -11,6 +12,7 @@ from dataclasses import replace
 from languages.ruby.engine.ir import Expr, Stmt, default_stmts
 from languages.ruby.engine.libraries import controller_class, gems
 from languages.ruby.engine.taint import Env, Frame, Hit, evaluate, mentioned
+from languages.ruby.engine.taint_values import Value
 
 MARK = "__devise_redirect__"
 HOOKS = frozenset(f"after_{n}_path_for" for n in (
@@ -18,6 +20,8 @@ HOOKS = frozenset(f"after_{n}_path_for" for n in (
     "omniauth_failure", "accept", "invite"))
 # the hooks no controller of Devise defines: the application's own is the one called
 APP_HOOKS = frozenset({"after_sign_in_path_for", "after_sign_out_path_for"})
+# these are given the name of a scope, not a record
+SCOPE_HOOKS = frozenset({"after_sign_out_path_for", "after_omniauth_failure_path_for"})
 UNKNOWN_CALLER = "Devise is not known to call this hook of this controller"
 
 
@@ -115,6 +119,17 @@ def _hooks(project) -> list:
     return [found[at] for at in sorted(found)]
 
 
+def _records(project, m) -> Env:
+    """The hook's parameters as records; of the one model that uses `devise`, where there is just one."""
+    if m.name in SCOPE_HOOKS:
+        return Env()
+    models = [c for c in project.classes
+              if any(s.expr is not None and s.expr.kind == "call" and s.expr.name == "devise"
+                     for _, s in project.class_body(c))]
+    record = Value({}, "record", models[0] if len(models) == 1 else None)
+    return Env({p.lstrip("*&").rstrip(":"): record for p in m.params})
+
+
 def hook_hits(project) -> list[Hit]:
     from languages.ruby.engine.entries import REQUEST_KINDS, entry_solver
     if not gems(project) & {"devise", "devise_invitable"}:
@@ -131,13 +146,13 @@ def hook_hits(project) -> list[Hit]:
         _tail(body, m.name)
         frame = Frame(project, cls, False, m.file, "rails", {}, solver.hook, solver.guard, m.partial)
         try:
-            result = evaluate(default_stmts(m) + body, frame, Env())
+            result = evaluate(default_stmts(m) + body, frame, _records(project, m))
         except Exception as e:  # noqa: BLE001 -- one hook lost is a gap; the others go on
             project.gap(m.file, m.line, f"taint analysis failed ({type(e).__name__}): `{m.name}` was not checked")
             continue
         solver.budget.spend(result.steps)
         for h in result.hits:
-            if h.kind != "redirect" or h.label != m.name or h.origin.kind not in REQUEST_KINDS:
+            if h.kind != "redirect" or h.label != m.name or h.origin.kind not in (*REQUEST_KINDS, "stored"):
                 continue
             if not certain:
                 h = replace(h, review=True, why=h.why or UNKNOWN_CALLER)
