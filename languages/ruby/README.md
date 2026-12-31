@@ -507,7 +507,92 @@ and role checks guarding a deny.
 | RB-AUTHZ-003 | low, REVIEW | one finding per scanned project that lists every controller that includes Pundit without `after_action :verify_authorized` (or with it skipped by `skip_after_action` / `skip_after_filter` / `skip_callback :process_action, :after`), with the reason per controller; one finding per controller that uses CanCanCan without `check_authorization` (or with `skip_authorization_check`) |
 | RB-AUTHZ-004 | high / medium REVIEW | a known admin tool (Sidekiq::Web, Resque, RailsAdmin, Flipper, PgHero, Blazer ...) mounted without authentication (`unprotected`), or with authentication that could not be determined (`unknown`) |
 | RB-CSRF-001 | low to medium, REVIEW | no `protect_from_forgery` where the Rails version does not default it on (before 5.2), or `ActionController::API` with the forgery module; `skip_forgery_protection` / `skip_before_action :verify_authenticity_token` on a state-changing action; conditional `protect_from_forgery`; `with: :null_session` on a session-authenticated controller; a routed controller that is not a project class; a state-changing-looking action reachable by GET; a Sinatra app with sessions and no token-based protection |
-| IDOR-001 | info | shared check: a route taking an object identifier in the path or body. Ownership checks are not traced, so a properly scoped lookup is still listed |
+| RB-IDOR-001 | medium, or low REVIEW | a record looked up by an id from the request with no ownership check found (see below) |
+
+## Records looked up by an id (RB-IDOR-001)
+
+This replaces the shared IDOR-001 for Ruby.
+
+A lookup is `find`, `find_by`, `find_by_<id>`, `where(id: ..)` (also `"id = ?"` text), `exists?`, `get`, or
+`destroy` / `delete` / `update` / `update_all` by id, with an id that comes from the request, followed through calls.
+There is one finding per lookup line, naming the routes that reach it.
+
+A lookup is **not** reported only when one of these forms limits it to the logged-in person. The list is closed:
+anything else stays REVIEW.
+
+- A chain from `current_<noun>` (or a variable only ever assigned from one) that stays inside what that model declares:
+  `has_many`, `has_one`, `has_many through:` on the person, `has_and_belongs_to_many` on the person, a named `scope`,
+  ordinary query steps and finders. After a finder only `has_many` / `has_one` of the record found. No `belongs_to` step
+  (but for `current_user.<team or account>.<has_many>`), `unscoped`, `or`, `rewhere`, `merge`, or `where` with SQL text.
+  - A named scope counts when its lambda is one expression that starts with a query step of its own (`where(..)`,
+    `order(..)`), with no constant or other call.
+  - An association is not declared when it has a block or `extend:` / `extending`, or when its name is defined any
+    other way anywhere (`def`, `define_method`, `delegate`, `attr_*`, `alias`). With a computed method name anywhere,
+    nothing is declared.
+- A condition on the person in the same chain (`where(user: current_user)`), with no splat or computed key. Without a
+  login, `current_user` and `current_user&.id` do not count.
+- `policy_scope`, `authorized_scope` or `accessible_by` whose scope or ability puts an owner condition (below).
+- `authorize` of that very record with the default policy class, when the policy method is one expression comparing the
+  record's owner with the person: `record.user == user` or `record.user_id == user.id` (either order; also `owner`,
+  `author`, `creator`), alone or joined by `&&`.
+- An owner condition in a policy scope is `scope.where(user: user)` or `scope.where(user_id: user.id)`, with only
+  narrowing steps. In CanCan every `can` rule that reaches the model needs that hash (`user: user`), and no block.
+- A model that answers `record.user` (or `user_id`, `owner`, ..) with a method of its own gets no guard, policy or
+  ability proof. A `can` rule for a constant that is not a class of the project makes the ability unreadable.
+- Roles (`admin?`, `has_role?`), `||`, early returns, helpers and ternaries prove nothing.
+- No `authorize`, policy or ability counts when the project defines `policy`, `policy_class`, `pundit_user` or
+  `current_ability`, or when a `rescue_from`, `error` or `rescue` of a refusal does more than refuse.
+- An own `authorize` method counts only when it is nothing but an owner guard on what it is given.
+- A guard comparing the record's owner with the person, whose refusing branch only refuses (`head`, `raise`,
+  `redirect_to`, a literal `render`, `return`). No role beside the comparison.
+- Either check must come on every path, before anything else uses the record.
+- CanCan's `load_and_authorize_resource`, declared in that controller with nothing but `only:` / `except:`, no `skip_*`,
+  such an ability, loading the same record by the same parameter.
+
+No policy, scope or ability counts on a route without a proven login, nor with `user ||= ..` or `user&.` in it; CanCan's
+loader proves nothing for `id` on `new`, `create` or `index`; an ability that passes `self` on is not read.
+
+A creating finder (`find_or_create_by`, `find_or_initialize_by`, `first_or_create`, `create_or_find_by`, `build`,
+`new`, `create`) that a request value reaches is never quiet.
+
+`current_<noun>` is no owner when any code of the project lets the request choose it: request data reaching
+`session[..]`, `Current.x`, `current_x` or `@current_x`, or a definition reading a parameter, header or unsigned cookie
+that is no credential; nor when the code assigns `current_<noun>.id`. When any request value is written into the session (`[]=`, `store`, `merge!`, `update`,
+`replace`), no `current_<noun>` other than a person is an owner. A login checked by a password or a provider, or a
+record the request creates, is not such a choice.
+
+It is **certain** only when all of this holds:
+
+- `current_user` is a `User` (its definition names no other model, and `devise_for` sets no `class_name`);
+- the route requires the plain user's login, through one login mechanism, under no constraint, `authenticate` block or
+  condition;
+- the record is found by one id and nothing else;
+- the write is `destroy` / `delete`, or an update with a value that is plainly the request's (`params[..]` or a
+  `*_params` method that is nothing else);
+- every step before the write is a plain load;
+- the model is the person model or `belongs_to :user`, with no hook, `scope` or `delegate` that replaces a finder or
+  write, nothing naming `Current` or the person, and it is changed from nowhere else;
+- no tenant gem, session `SET` or own middleware is present, and nothing suggests a role guard.
+
+A route with an id in its path or body also keeps one low REVIEW finding unless every read of that id is the key of a
+scoped lookup, in code that was all read. Views are not followed: a view, helper or class under `app/` outside the
+controllers that reads the id or `request`, or takes `params` as a whole, keeps the finding; so do templates that are
+not found, `__END__` templates, `layout :method`, `default_url_options` and error handlers that read the request.
+
+Known limits (these stay quiet or unseen):
+
+- `current_user.<team or account>.<has_many>.find(id)` is taken as scoped: every member of the same team or account
+  may reach those records. The same holds for a guard on `account_id == current_user.account_id`.
+- A `has_many through:` or `has_and_belongs_to_many` on the person counts, although the rows of a shared table may be
+  other people's too.
+- An id under a nested body key (`params[:comment][:user_id]`) is not looked at.
+- A Sinatra regex capture that reaches a block parameter is not followed as an id.
+- GraphQL resolvers are not judged.
+- A person model that is not in the project, or whose associations come from a gem, gives REVIEW.
+- Not seen beside an owner policy or rule: an STI subclass's own open policy or `can` rule, `Admin::Post` beside `Post`,
+  `Ability.class_eval`, an `ApplicationPolicy#initialize` that replaces `@user`, and an error handler that renders
+  `e.record` or rescues `Pundit::Error`. A `current_<noun>` chosen through an aliased session or a cache (`Rails.cache`,
+  Redis) is still an owner, and an all-capitals model (`FAQ`) keeps only the low route finding.
 
 ## Rules over the route list
 
@@ -983,8 +1068,8 @@ the first Ruby result. The engine records gaps for, among others:
   gem's vulnerable feature is used is not traced.
 - Taint: every REVIEW flow, and Haml and Slim templates.
 - Authorization quality: whether a policy or ability actually restricts the
-  right users, and whether a lookup is scoped to the current user (the
-  IDOR-001 candidate list is a starting point, not a verdict).
+  right users, and every RB-IDOR-001 finding: whether the record is meant to
+  be reachable by that person.
 - Every `unknown` route and every REVIEW finding: open the reason, read the
   handler, decide.
 - Behaviour that depends on runtime state: environment-specific middleware,

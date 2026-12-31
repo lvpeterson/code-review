@@ -36,6 +36,8 @@ class _Pass:
             if at in self.routed or h.origin.detail == RECORD:
                 continue
             if h.origin.kind not in REQUEST_KINDS:
+                if h.kind == "lookup":
+                    continue
                 if at not in self.unfed:
                     self.unfed.add(at)
                     self.holders.add(holder)

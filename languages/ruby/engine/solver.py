@@ -454,9 +454,10 @@ class Solver:
         for h in sorted(hits, key=lambda h: (h.file, h.line, h.kind, h.review, h.origin)):
             held = h.origin.kind in ("param", "ivar")
             best.setdefault((h.kind, h.file, h.line, h.origin if held else h.origin.kind), h)
-        kept, over = [], {}
+        kept, over, counts = [], {}, [0, 0]
         for h in best.values():
-            if h.origin.kind not in ("param", "ivar") or len(kept) < MAX_HITS:
+            if h.origin.kind not in ("param", "ivar") or counts[h.kind == "lookup"] < MAX_HITS:
+                counts[h.kind == "lookup"] += 1
                 kept.append(h)
             else:
                 over.setdefault((h.kind, h.file, h.line), h)

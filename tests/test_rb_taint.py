@@ -41,7 +41,8 @@ def run(project, src, env=None, **kw):
 
 def hits(project, src, **kw):
     out = run(project, src, **kw)
-    return sorted({(h.kind, h.review, h.line) for h in out.hits}, key=lambda t: (t[2], t[0], t[1]))
+    return sorted({(h.kind, h.review, h.line) for h in out.hits if h.kind != "lookup"},     # record lookups: test_rb_rules_idor
+                  key=lambda t: (t[2], t[0], t[1]))
 
 
 def gaps(project):

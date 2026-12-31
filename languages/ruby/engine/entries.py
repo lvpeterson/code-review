@@ -177,7 +177,8 @@ class _Chain:
         self.project.cache["rb_taint_statements"] = self.project.cache.get("rb_taint_statements", 0) + out.steps
         self.solver.budget.spend(out.steps)
         for h in out.hits:
-            if h.origin.kind not in REQUEST_KINDS or h.origin.kind == "source" and h.origin.detail in self.run.safe:
+            if h.origin.kind not in REQUEST_KINDS or h.origin.kind == "source" and h.kind != "lookup" \
+                    and h.origin.detail in self.run.safe:
                 continue
             if matches_checked(h.origin, self.checked):
                 h = replace(h, review=True, why=NOT_CHECKED)

@@ -6,6 +6,7 @@ import re
 from dataclasses import replace
 
 from languages.ruby.engine.ir import Expr
+from languages.ruby.engine import lookups
 from languages.ruby.engine.rejects import framework_call, harmless, library
 from languages.ruby.engine.sinks import SinkCtx, match_sinks
 from languages.ruby.engine.solver_resolve import get_resolver, reader_ivars
@@ -517,6 +518,7 @@ class Calls(Results):
             block_value = merge(block_value or CLEAN, weaken(given))
         sure = result is not None and result.certain
         sink = self.sinks(e, recv, args, kwargs, keys, block_value, sure, result is not None and not sure)
+        lookups.record(self, e, recv, args, kwargs)
         if e is self.discarded and not sure and not sink and e.name not in RENDERS and self.may_reject(e):
             # it takes the value and gives nothing back that is used: it may be what rejects it
             self.checked |= {(o.kind, o.detail) for v in (*args, *kwargs.values()) for o in v.flows}

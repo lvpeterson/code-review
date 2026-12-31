@@ -276,8 +276,9 @@ class Evaluator:
                 why: str) -> None:
         # `j` escapes for the inside of a string only
         unquoted = kind == "script" and self.place == "jsbare" and "jsstring" in flow.cleansed
-        if "*" in flow.cleansed or kind in flow.cleansed and not unquoted \
-                or origin.kind == "stored" and kind not in _STORED_KINDS:
+        # a lookup by id stays one however its key was converted
+        if kind != "lookup" and ("*" in flow.cleansed or kind in flow.cleansed and not unquoted
+                                 or origin.kind == "stored" and kind not in _STORED_KINDS):
             return
         if unquoted:
             review, why = True, "escaped for a script string, but it may not be inside one"
