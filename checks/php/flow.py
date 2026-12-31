@@ -11,7 +11,6 @@ Whatever is not understood is unknown, never plain.
 from __future__ import annotations
 
 import re
-from bisect import bisect_left
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -46,8 +45,6 @@ _SKIP = frozenset({"comment", "php_tag", "php_end_tag", "function_definition",
                    "namespace_use_declaration", "const_declaration", "named_label_statement", "goto_statement",
                    "attribute_list", "variadic_placeholder"})
 _EXITS = frozenset({"exit", "die"})
-_BRANCHING = frozenset({"if_statement", "else_if_clause", "switch_statement", "conditional_expression",
-                        "match_expression"})
 _ROW_READERS = frozenset({"fetcharray", "querysingle", "fetchcolumn"})
 _FORMATS = frozenset({"format", "formatcurrency"})      # of the classes in `tables.FORMATTERS`
 _SETS_TEXT = re.compile(rb"->\s*set(?:Pattern|Symbol|TextAttribute)\s*\([^;$]{0,200}\$", re.I)
@@ -1396,6 +1393,8 @@ class _Walker(Sinks):
 
     def on_assignment_expression(self, node):
         left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        if left is not None and left.type == "variable_name":
+            self.handles.pop((self.func, self.text(left)), None)     # another handle, until `curl_init` says
         value = yield self.visit(right)
         yield self.assign(left, value)
         self.noted(left, right)
@@ -2690,79 +2689,18 @@ class _Walker(Sinks):
 
     def _guards(self, func, body: Node) -> tuple:
         places = {p.name: i for i, p in enumerate(func.params)}
+        conditions, returned, stops, handed, answers = [], [], False, set(), False
         taken: dict = {}        # a variable that holds what `parse_url` gave of a parameter -> the parameter
-        returned, stops, handed, answers = [], False, set(), False
-        ending, refusing, parts = set(), set(), set()      # parameters whose check ends the request, or says no
-        up: list = []           # the nodes around the one looked at
-        around: list = []       # per node: (the parameters that every condition above it looks at, `try` blocks)
-        later: dict = {}        # a block -> where one of its statements starts -> how the ones after it leave
-        abouts: dict = {}
-        conditions: dict = {}   # a node that branches -> its condition
-        chains: dict = {}       # an `if` -> where each `else if` starts -> how it and the ones after it leave
         skip_to = 0
-        returns, others = [], []        # where each `return` starts, and each that is no `return false`
         for node, _ in _preorder(body):
-            if node.type == "return_statement":
-                returns.append(node.start_byte)
-                if _first(node) is None or self.text(_first(node)).lower() != "false":
-                    others.append(node.start_byte)
-
-        def way(branch) -> str:
-            return self._way(branch, returns, others)
-
-        def looks_at(condition: Node | None) -> set:
-            if condition is None:
-                return set()
-            found = abouts.get(condition.id)
-            if found is None:
-                found = abouts[condition.id] = self._tested(condition, places) | self._tested(condition, taken)
-            return found
-
-        for node, depth in _preorder(body):
-            del up[depth:], around[depth:]
-            limit, tries = around[-1] if around else (None, 0)
-            parent = up[-1] if up else None
-            if parent is not None and parent.type in _BRANCHING:
-                if parent.id not in conditions:     # once: an `if` may have thousands of children
-                    conditions[parent.id] = parent.child_by_field_name("condition")
-                if node != conditions[parent.id]:
-                    seen = looks_at(conditions[parent.id])
-                    limit = seen if limit is None else limit & seen
-            elif parent is not None and parent.type == "try_statement" and node == parent.child_by_field_name("body") \
-                    and any(c.type == "catch_clause" for c in parent.named_children):
-                tries += 1
-            up.append(node)
-            around.append((limit, tries))
             if node.start_byte < skip_to:
                 continue
             kind = node.type
-            self.try_depth = tries
-            ways, condition, anchor, branches = set(), None, None, []
             if kind in _SCOPES:
                 skip_to = node.end_byte
-            elif kind == "if_statement":
-                condition, anchor = node.child_by_field_name("condition"), depth
-                clauses = node.children_by_field_name("alternative")
-                after: set = set()
-                found = chains[node.id] = {}
-                for clause in reversed(clauses):
-                    after = after | {way(clause.child_by_field_name("body"))}
-                    found[clause.start_byte] = after
-                ways = after | {way(node.child_by_field_name("body"))}
-            elif kind == "else_if_clause":
-                condition, anchor = node.child_by_field_name("condition"), depth - 1
-                ways = chains[parent.id][node.start_byte]
-            elif kind == "switch_statement":
-                condition, anchor = node.child_by_field_name("condition"), depth
-                branches = [[s for s in _named(case) if s != case.child_by_field_name("value")]
-                            for case in _named(node.child_by_field_name("body"))]
-            elif kind == "conditional_expression":
-                condition = node.child_by_field_name("condition")
-                branches = [node.child_by_field_name("body"), node.child_by_field_name("alternative")]
-            elif kind == "match_expression":
-                condition = node.child_by_field_name("condition")
-                branches = [a.child_by_field_name("return_expression")
-                            for a in _named(node.child_by_field_name("body"))]
+            elif kind in ("if_statement", "else_if_clause", "switch_statement", "conditional_expression",
+                          "match_expression"):
+                conditions.append(node.child_by_field_name("condition"))
             elif kind == "assignment_expression":
                 left, right = node.child_by_field_name("left"), _bare(node.child_by_field_name("right"))
                 if left is not None and left.type == "variable_name" and right is not None \
@@ -2772,45 +2710,22 @@ class _Walker(Sinks):
                     if name in places:
                         taken[self.text(left)[1:]] = places[name]
             elif kind == "binary_expression" and _operator(node) in ("||", "or", "&&", "and"):
-                condition = node.child_by_field_name("left")
-                branches = [node.child_by_field_name("right")]
+                if self._stops(node.child_by_field_name("right")):
+                    conditions.append(node.child_by_field_name("left"))
             elif kind == "return_statement" and _first(node) is not None:
                 value = _bare(_first(node))
                 if value.type == "boolean":
                     answers |= self.text(value).lower() == "false"
                 elif value.type in ("binary_expression", "unary_op_expression", "function_call_expression"):
                     returned.append(value)
-            if condition is not None:
-                ways = ways | {way(branch) for branch in branches}
-                rest = ""
-                if anchor and ways & {"returns", "no"}:      # one way goes on to what follows
-                    block = up[anchor - 1]
-                    if block.id not in later:
-                        found, after = {}, ""
-                        for statement in reversed(_named(block)):
-                            found[statement.start_byte] = after
-                            after = way(statement) or after
-                        later[block.id] = found
-                    rest = later[block.id].get(up[anchor].start_byte, "")
-                ends = "ends" in ways or rest == "ends"          # `rest` is looked at only where a branch returns
-                no = ends or "no" in ways or rest == "no" and "returns" in ways
-                for names, out in ((places, ending), (taken, parts)):
-                    found = self._tested(condition, names) if ends else set()
-                    out |= found if limit is None else found & limit
-                if no:
-                    found = self._tested(condition, places)
-                    refusing |= found if limit is None else found & limit
             if self._stops(node, here=True):
                 stops = True
             if kind in ("function_call_expression", "member_call_expression", "scoped_call_expression"):
                 target = self.project.resolve_call(node, func)
                 if kind == "function_call_expression" and self._calls(node, "abort_unless"):
                     first = next((a for a in _named(node.child_by_field_name("arguments")) if _named(a)), None)
+                    conditions.append(_named(first)[-1] if first is not None else None)
                     stops = True
-                    if first is not None and not tries:
-                        for names, out in ((places, ending), (taken, parts)):
-                            found = self._tested(_named(first)[-1], names)
-                            out |= found if limit is None else found & limit
                 elif target.kind == "project" and target.func is not None:
                     stops |= self._never_returns(target.func) != 0      # it answers and ends the request
                     inner = self.guards_of(target.func)[0]
@@ -2818,11 +2733,11 @@ class _Walker(Sinks):
                             if a.type == "argument" and _named(a)]
                     for i, arg in enumerate(args):
                         if i in inner and arg.type == "variable_name" and self.text(arg)[1:] in places:
-                            at = places[self.text(arg)[1:]]
-                            if limit is None or at in limit:
-                                handed.add(at)
+                            handed.add(places[self.text(arg)[1:]])
                             stops = True
-        self.try_depth = 0
+        tested: set = set()
+        for condition in conditions:
+            tested |= self._tested(condition, places)
         answered: set = set()
         for value in returned:
             found = self._tested(value, places)
@@ -2830,27 +2745,12 @@ class _Walker(Sinks):
                 answered |= found
                 answers = True
         if answers:
-            answered |= refusing | ending
-        return (frozenset(ending | handed if stops else ()), frozenset(answered), answers,
-                frozenset(parts if stops else ()))
-
-    def _way(self, branch, returns: list, others: list) -> str:
-        """How a branch (a node, or the statements of a case) surely leaves: "ends" the request, says "no" with
-        `return false`, "returns" something else, or "" when it goes on."""
-        if branch is None:
-            return ""
-        if not isinstance(branch, list):
-            if not branch.type.endswith(("_statement", "_block")):     # an arm of a choice, or what follows `||`
-                return "ends" if self._ends(_bare(branch)) == 2 else ""
-            branch = [branch]
-        leaving = next((s for s in branch if s.type != "comment" and self.leaves(s) == 2), None)
-        if leaving is None:
-            return ""
-        def holds(starts: list) -> bool:
-            at = bisect_left(starts, leaving.start_byte)
-            return at < len(starts) and starts[at] < leaving.end_byte
-
-        return "returns" if holds(others) else "no" if holds(returns) else "ends"
+            answered |= tested
+        parts: set = set()
+        if stops:
+            for condition in conditions:
+                parts |= self._tested(condition, taken)
+        return frozenset(tested | handed if stops else ()), frozenset(answered), answers, frozenset(parts)
 
     def _is_check(self, call: Node) -> bool:
         function = call.child_by_field_name("function")

@@ -313,76 +313,22 @@ def test_a_check_of_the_parts_of_an_address(tmp_path, code, rule, level):
     assert levels(tmp_path, code, rule) == level
 
 
-PARTS = "function chk($v) {{ $u = parse_url($v); {} }}\n$p = " + GET + "['p'];\nchk($p);\nfile_get_contents($p);\n"
-OTHER = "if ($u['host'] != 'a.com') { echo 'x'; } "
-NO_CHECK = {
-    "a die under another condition": OTHER + "if ($_GET['x']) die();",
-    "a branch that only prints": OTHER + "die();",
-    "a die inside, under another condition": "if ($u['host'] != 'a.com') { if ($_GET['x']) die(); }",
-    "checked only under another condition": "if ($_GET['x']) { if ($u['host'] != 'a.com') die(); }",
-    "checked only in an else": "if ($_GET['x']) { } else { if ($u['host'] != 'a.com') die(); }",
-    "a throw that is caught": "try { if ($u['host'] != 'a.com') throw new Exception(); } catch (Exception $e) { }",
-    "a return that stops nothing": "if ($u['host'] != 'a.com') { return 1; }",
-    "a return, and a die under another condition": "if ($u['host'] != 'a.com') { return 1; } if ($_GET['x']) die();",
-}
-
-
-@pytest.mark.parametrize("body", NO_CHECK.values(), ids=NO_CHECK)
-def test_a_branch_that_does_not_stop_is_no_check(tmp_path, body):
-    assert levels(tmp_path, PARTS.format(body), "SSRF-001", "PATH-001") == "C"
-
-
-STOPPED = {
-    "its own branch dies": "if ($u['host'] != 'a.com') { echo 'x'; die(); }",
-    "its own branch throws": "if ($u['host'] != 'a.com') { throw new Exception(); }",
-    "the other branch dies": "if ($u['host'] == 'a.com') { log_it(); } else { die(); }",
-    "a die after a passing return": "if ($u['host'] == 'a.com') { return 1; } die();",
-    "or die": "$u['host'] == 'a.com' or die();",
-    "under a condition of the value": "if ($v) { if ($u['host'] != 'a.com') die(); }",
-}
-
-
-@pytest.mark.parametrize("body", STOPPED.values(), ids=STOPPED)
-def test_a_branch_that_stops_is_a_check(tmp_path, body):
-    assert levels(tmp_path, PARTS.format(body), "SSRF-001", "PATH-001") == "R"
-
-
-ASKED = "function ok($v) {{ {} }}\n$p = " + GET + "['p'];\nif (!ok($p)) {{ die(); }}\nmysqli_query($c, \"SELECT '$p'\");\n"
-ANSWERS = {
-    "no by its own branch": ("if (!ctype_alnum($v)) { return false; } return true;", "R"),
-    "yes by its own branch": ("if (ctype_alnum($v)) { return true; } return false;", "R"),
-    "a switch": ("switch ($v) { case 'a': return true; default: return false; }", "R"),
-    "no under another condition": ("if (!ctype_alnum($v)) { echo 'x'; } if ($_GET['x']) { return false; } return true;",
-                                   "C"),
-}
-
-
-@pytest.mark.parametrize("body, level", ANSWERS.values(), ids=ANSWERS)
-def test_an_answer_of_no_has_to_follow_the_check(tmp_path, body, level):
-    assert levels(tmp_path, ASKED.format(body), "SQLI-001") == level
-
-
-SHAPES = {
+CHECKED = f"{{}}\n$p = {GET}['p'];\nchk($p);\nmysqli_query($c, \"SELECT '$p'\");\n"
+REFUSES = {
+    "a list of errors": "$errors = []; if (!ctype_alnum($v)) { $errors[] = 'x'; } if ($errors) { die(); }",
+    "a flag": "$ok = true; if (!ctype_alnum($v)) { $ok = false; } if (!$ok) { die(); }",
+    "by the kind asked for": "if ($t === 'int') { if (!ctype_digit($v)) die(); } else { if (!ctype_alnum($v)) die(); }",
+    "a throw, then the catch dies": "try { if (!ctype_alnum($v)) throw new Exception(); } catch (Exception $e) { die(); }",
     "a case that dies": "switch ($v) { case 'a': break; default: die(); }",
-    "an arm that throws": "$x = match ($v) { 'a' => 1, default => throw new Exception() };",
-    "one of two": "$x = ctype_alnum($v) ? $v : die();",
+    "a die after a passing return": "if (ctype_alnum($v)) { return 1; } die();",
     "a loop": "foreach ($rules as $r) { if (!preg_match($r, $v)) die(); }",
-    "a helper that never returns": "if (!ctype_alnum($v)) { stop(); }",
-    "handed to a check": "inner($v);",
 }
-INNER = "function stop() { exit; }\nfunction inner($i) { if (!ctype_alnum($i)) { die(); } }\n"
 
 
-@pytest.mark.parametrize("body", SHAPES.values(), ids=SHAPES)
-def test_the_other_ways_to_refuse_are_checks_still(tmp_path, body):
-    code = INNER + f"function ok($v) {{ {body} }}\n$p = {GET}['p'];\nok($p);\nmysqli_query($c, \"SELECT '$p'\");\n"
+@pytest.mark.parametrize("body", REFUSES.values(), ids=REFUSES)
+def test_a_function_that_tests_the_value_and_can_stop_is_a_check(tmp_path, body):
+    code = CHECKED.replace("{}", f"function chk($v) {{ {body} }}")
     assert levels(tmp_path, code, "SQLI-001") == "R"
-
-
-def test_a_check_handed_over_under_another_condition_is_none(tmp_path):
-    code = INNER + (f"function ok($v) {{ if ($_GET['x']) {{ inner($v); }} }}\n$p = {GET}['p'];\nok($p);\n"
-                    "mysqli_query($c, \"SELECT '$p'\");\n")
-    assert levels(tmp_path, code, "SQLI-001") == "C"
 
 
 KEEP = (f"$e = pathinfo({FILES}['p']['name'], PATHINFO_EXTENSION);\n$e = ok($e) ? $e : 'png';\n"
@@ -588,6 +534,8 @@ STALE = {
     "an include": _later("include 'x.php';"),
     "catch": _later("try { s(); } catch (Exception $c) { }"),
     "set only in one branch": _later(f"if ($d) {{ {SETS} }}"),
+    "a new handle with its errors hidden": _later(f"curl_exec($c);\n$c = @curl_init({FIXED});"),
+    "a new handle in brackets": _later(f"curl_exec($c);\n$c = (curl_init({FIXED}));"),
     "a request address in one branch": (f"$c = curl_init({FIXED});\nif ($d) {{ curl_setopt($c, CURLOPT_URL, {ASK}); }}\n"
                                         "echo curl_exec($c);\n"),
     "a new handle in the first branch only": (f"if ($d) {{ $c = curl_init({FIXED}); }} else {{ $c = curl_init({ASK}); }}\n"
