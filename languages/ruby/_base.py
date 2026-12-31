@@ -26,12 +26,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from checks import idor as idor_checks
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
 from languages.ruby.detector import ROUTELESS, detect_frameworks
 from languages.ruby.engine import entry_points, project as project_mod
+from languages.ruby.engine import rules_idor, rules_taint
 from languages.ruby.engine.auth import AuthInfo
+from languages.ruby.engine.entries import taint_results
 from languages.ruby.engine.project import RubyProject, get_project
 from languages.ruby.engine.rails_actions import request_param_names
 from languages.ruby.engine.rails_routes import RailsRoute, rails_routes
@@ -67,7 +68,7 @@ def apply_auth(route: Route, info: AuthInfo) -> None:
 
 
 def block_param_names(block) -> list[str]:
-    return request_param_names(SimpleNamespace(body=block.body)) if block is not None else []
+    return request_param_names(SimpleNamespace(body=block.body, defaults=block.defaults)) if block is not None else []
 
 
 def unique(names: list[str]) -> list[str]:
@@ -109,13 +110,25 @@ def _compute(project: RubyProject, caller: str) -> Engine:
     everything = [r for fw in FRAMEWORKS for r in eng.routes[fw]]
     for name in ROUTELESS:
         eng.routes[name] = []
-    found: list[Finding] = list(idor_checks.check_id_param_routes(everything))
+    found: list[Finding] = []
     for name, rule in (("auth", auth_findings), ("csrf", csrf_findings), ("route", route_rule_findings),
                        ("inventory", inventory_findings)):
         try:
             found += rule(project, everything)
         except Exception as e:  # noqa: BLE001 -- a failed rule is a gap, never a clean result
             project.gap(".", 1, f"ruby {name} rules failed: {type(e).__name__}: {e}")
+    results, unreached = [], []
+    try:
+        results, unreached = taint_results(project, project.cache.get("rb_runs", []))
+        found += rules_taint.taint_findings(project, results, unreached, running)
+    except Exception as e:  # noqa: BLE001 -- a failed analysis is a gap, never a clean result
+        project.gap(".", 1, f"ruby taint analysis failed ({type(e).__name__}): no injection, XSS, path, redirect, "
+                            "SSRF, deserialization or log flow was checked")
+    try:
+        found += rules_idor.idor_findings(project, results, unreached, everything, running)
+    except Exception as e:  # noqa: BLE001 -- every route with an id keeps a finding
+        project.gap(".", 1, f"ruby IDOR analysis failed ({type(e).__name__}): record lookups were not checked")
+        found += rules_idor.unproven_routes(everything, "the analysis failed")
     eng.findings = {fw: [] for fw in FRAMEWORKS}
     for name in ROUTELESS:
         eng.findings[name] = []
@@ -135,6 +148,7 @@ def _compute(project: RubyProject, caller: str) -> Engine:
     except Exception as e:  # noqa: BLE001 -- a failed rule is a gap, never a clean result
         project.gap(".", 1, f"ruby code rules failed: {type(e).__name__}: {e}")
     (eng.own_notes["config"] if "config" in running else eng.notes).extend(code_notes(project))
+    eng.notes.extend(project.cache.get("rb_notes", []))
     if "deps" in running:
         eng.findings["deps"], eng.own_notes["deps"] = deps_analyzer.build(project)
     try:

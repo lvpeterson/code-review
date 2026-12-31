@@ -12,6 +12,7 @@ from core.registry import register
 from languages.ruby._base import RubyAnalyzerBase, apply_auth, block_param_names, cached_sinatra
 from languages.ruby.engine.auth import AuthInfo
 from languages.ruby.engine.auth_rack import resolve_sinatra_safe
+from languages.ruby.engine.entry_builders import record_sinatra
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.surface import sinatra_api_surface
 
@@ -46,6 +47,7 @@ def build(project: RubyProject, running: list[str]) -> list[Route]:
         if surface is not None:
             route.meta["api_surface"] = surface
         apply_auth(route, auth)
+        record_sinatra(project, route, sr, app)
         routes.append(route)
     return routes
 

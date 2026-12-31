@@ -150,7 +150,7 @@ _add(["AUTH-001", "AUTH-002", "AUTH-005", "PROXY-001"], "A01", "A01", "API5")
 _add(["AUTH-003"], "A01", "A01", None)                      # CSRF, as DNL-CSRF-001
 _add(["AUTH-004"], "A02", "A05", "API8")                    # exposed actuator endpoints = misconfig
 _add(["AUTH-006"], "A07", "A07", "API2")                    # cookie flags, as DNL-SESS-001/002
-_add(["IDOR-001"], "A01", "A01", "API1")
+_add(["IDOR-001", "RB-IDOR-001"], "A01", "A01", "API1")
 # Go (languages/go): function-level authorization, as AUTH-001.
 _add(["GO-AUTHZ-001", "GO-AUTHZ-004", "GO-AUTHZ-007"], "A01", "A01", "API5")
 # Go object-level rules (languages/go/rules_object.py): object id as IDOR (API1); model write and
@@ -455,6 +455,13 @@ _add(["RB-ERR-001", "RB-ERR-003", "RB-ERR-004"], "A10", "A04", None)
 _add(["RB-ERR-002"], "A10", "A05", "API8")
 _add(["RB-MASS-001", "RB-MASS-002"], "A06", "A04", "API3")
 _add(["RB-RES-001", "RB-RES-004"], "A06", "A04", "API4")
+_add(["RB-INJ-001", "RB-INJ-002", "RB-INJ-003", "RB-INJ-004", "RB-INJ-005"], "A05", "A03", "API8")
+_add(["RB-XSS-001", "RB-XSS-002"], "A05", "A03", None)
+_add(["RB-XSS-003"], "A05", "A03", None)
+_add(["RB-PATH-001", "RB-REDIR-001"], "A01", "A01", None)
+_add(["RB-SSRF-001"], "A01", "A10", "API7", "always")
+_add(["RB-LOG-003"], "A09", "A09", None)
+_add(["RB-CONSUME-001"], "A08", "A08", "API10", "always")
 
 # ---------------------------------------------------------------------------
 # Java engine (checks/javaengine). Each row is added by the task that first
