@@ -1,7 +1,8 @@
 """JS-AUTHZ-004, -005 and -006 from the source text. Both frontends; the degraded one gives REVIEW only."""
 import pytest
 
-from checks.jsengine import project, routes_express, routes_koa, routes_nestjs, routes_nextjs, rules_records
+from checks.jsengine import (auth, project, routes_express, routes_fastify, routes_hono, routes_koa, routes_nestjs,
+                             routes_nextjs, rules_records)
 
 _HEAD = ("const express = require('express');\n"
          "const mongoose = require('mongoose');\nconst app = express();\napp.use(express.json());\n"
@@ -56,10 +57,10 @@ def _route(body, verb="delete", guard="login, ", path="/orders/:id"):
 # -- ownership ----------------------------------------------------------------
 
 @pytest.mark.parametrize("body,expected", [
-    ("await Order.findByIdAndDelete(req.params.id);\nres.sendStatus(204);", "certain"),
-    ("await Order.deleteOne({ _id: req.params.id });\nres.end();", "certain"),
-    ("const { id } = req.params;\nawait Order.findByIdAndUpdate(id, { total: 1 });\nres.end();", "certain"),
-    ("const o = await Order.findById(req.params.id);\nawait o.deleteOne();\nres.end();", "certain"),
+    ("await Order.findByIdAndDelete(req.params.id);\nres.sendStatus(204);", "review"),
+    ("await Order.deleteOne({ _id: req.params.id });\nres.end();", "review"),
+    ("const { id } = req.params;\nawait Order.findByIdAndUpdate(id, { total: 1 });\nres.end();", "review"),
+    ("const o = await Order.findById(req.params.id);\nawait o.deleteOne();\nres.end();", "review"),
     # tied to the user
     ("await Order.deleteOne({ _id: req.params.id, owner: req.user.id });\nres.end();", None),
     ("const where = { _id: req.params.id };\nwhere.owner = req.user.id;\nawait Order.deleteOne(where);", None),
@@ -106,7 +107,7 @@ def test_ownership(tmp_path, js_mode, body, expected):
 def test_route_without_a_login_is_review_and_names_001(tmp_path, js_mode):
     found = _expect(_express(tmp_path, _route("await Order.findByIdAndDelete(req.params.id);", guard="")),
                     "JS-AUTHZ-004", "review", js_mode)
-    assert "JS-AUTHZ-001" in found.description and found.severity == "medium"
+    assert "JS-AUTHZ-001" in found.description and found.severity == "high"
 
 
 def test_read_is_low_review(tmp_path, js_mode):
@@ -158,32 +159,32 @@ def test_a_crud_app_with_correct_checks_is_not_flooded(tmp_path, js_mode):
 
 @pytest.mark.parametrize("head,body,expected", [
     ("const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n",
-     "await prisma.order.delete({ where: { id: Number(req.params.id) } });", "certain"),
+     "await prisma.order.delete({ where: { id: Number(req.params.id) } });", "review"),
     ("const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n",
      "await prisma.order.delete({ where: { id: parseInt(req.params.id), userId: req.user.id } });", None),
     ("const { Sequelize } = require('sequelize');\nconst db = new Sequelize('x');\n"
      "const Item = db.define('Item', { userId: 1 });\n",
-     "await Item.destroy({ where: { id: req.params.id } });", "certain"),
+     "await Item.destroy({ where: { id: req.params.id } });", "review"),
     ("const { Sequelize } = require('sequelize');\nconst db = new Sequelize('x');\n"
      "const Item = db.define('Item', { userId: 1 });\n",
      "await Item.destroy({ where: { id: req.params.id, userId: req.user.id } });", None),
     ("const { Pool } = require('pg');\nconst pool = new Pool();\n",
-     "await pool.query('DELETE FROM orders WHERE id = $1', [req.params.id]);", "certain"),
+     "await pool.query('DELETE FROM orders WHERE id = $1', [req.params.id]);", "review"),
     ("const { Pool } = require('pg');\nconst pool = new Pool();\n",
      "await pool.query('DELETE FROM orders WHERE id = $1 AND user_id = $2', [req.params.id, req.user.id]);", None),
     ("const knex = require('knex')({ client: 'pg' });\n",
-     "await knex('orders').where({ id: req.params.id }).del();", "certain"),
+     "await knex('orders').where({ id: req.params.id }).del();", "review"),
     ("const knex = require('knex')({ client: 'pg' });\n",
      "await knex('orders').where('id', req.params.id).andWhere('user_id', req.user.id).del();", None),
     ("const { drizzle } = require('drizzle-orm/node-postgres');\nconst { eq, and } = require('drizzle-orm');\n"
      "const db = drizzle(url);\nconst { orders } = require('./schema');\n",
-     "await db.delete(orders).where(eq(orders.id, req.params.id));", "certain"),
+     "await db.delete(orders).where(eq(orders.id, req.params.id));", "review"),
     ("const { drizzle } = require('drizzle-orm/node-postgres');\nconst { eq, and } = require('drizzle-orm');\n"
      "const db = drizzle(url);\nconst { orders } = require('./schema');\n",
      "await db.delete(orders).where(and(eq(orders.id, req.params.id), eq(orders.userId, req.user.id)));", None),
     ("const { MongoClient, ObjectId } = require('mongodb');\nconst c = new MongoClient(url);\n"
      "const coll = c.db('a').collection('orders');\n",
-     "await coll.deleteOne({ _id: new ObjectId(req.params.id) });", "certain"),
+     "await coll.deleteOne({ _id: new ObjectId(req.params.id) });", "review"),
 ])
 def test_data_layers(tmp_path, js_mode, head, body, expected):
     findings = _express(tmp_path, head + _route(body))
@@ -192,10 +193,7 @@ def test_data_layers(tmp_path, js_mode, head, body, expected):
         assert not found, [f.description for f in found]
     else:
         assert found, findings
-        if expected == "review" or js_mode == "degraded":
-            assert found[0].confidence == "REVIEW", found[0].description
-        else:
-            assert found[0].confidence is None, found[0].description
+        assert found[0].confidence == "REVIEW", found[0].description
 
 
 _NEST_HEAD = ("import { Controller, Delete, Get, Post, Body, Param, UseGuards, Req } from '@nestjs/common';\n"
@@ -404,14 +402,14 @@ def test_models_or_model_is_one_model(tmp_path, js_mode):
 
 def test_reading_a_parameter_is_no_param_callback(tmp_path, js_mode):
     code = _route("await Order.findByIdAndDelete(req.param('id', 0));")
-    _expect(_express(tmp_path, code), "JS-AUTHZ-004", "certain", js_mode)
+    _expect(_express(tmp_path, code), "JS-AUTHZ-004", "review", js_mode)
 
 
 def test_a_name_that_feeds_itself_ends(tmp_path, js_mode):
     steps = "".join(f"q = wrap(q, q.a{n}, q);\n" for n in range(40))
     code = _route("let q = req.query;\n" + steps + "await Order.findByIdAndDelete(req.params.id, q);\n"
                   "await Order.create(q);")
-    _expect(_express(tmp_path, code), "JS-AUTHZ-004", "certain", js_mode)
+    _expect(_express(tmp_path, code), "JS-AUTHZ-004", "review", js_mode)
 
 
 # -- a field written on the context or the request --------------------------------
@@ -450,3 +448,134 @@ def test_a_response_field_does_not_hide_the_body(tmp_path, js_mode):
 def test_a_field_on_the_request_does_not_hide_the_body(tmp_path, js_mode):
     code = _route("req.started = Date.now();\nawait User.create(req.body);\nres.end();", "post")
     _expect(_express(tmp_path, code), "JS-AUTHZ-005", "certain", js_mode)
+
+
+# -- ownership is never certain ------------------------------------------------
+
+def _owned(findings):
+    return [f for f in findings if f.check_id == "JS-AUTHZ-004"]
+
+
+def _real(tmp_path, code, extra=None):
+    """With the login engine of the analyzers, which also says what runs in front of a route."""
+    return _scan(tmp_path, {"server.js": _HEAD + code, **(extra or {})}, resolve=auth.resolve)
+
+
+def test_a_delete_by_id_of_an_owned_record_is_high_review(tmp_path, js_mode):
+    found = _owned(_express(tmp_path, _route("await Order.findByIdAndDelete(req.params.id);")))
+    assert len(found) == 1 and found[0].confidence == "REVIEW" and found[0].severity == "high", found
+    assert "was found" in found[0].description
+
+
+_DELETE = "await Order.findByIdAndDelete(req.params.id);\nres.end();"
+_ADMIN = ("function requireAdmin(req, res, next) {\n"
+          "  if (req.user.role !== 'admin') return res.sendStatus(403);\n  next();\n}\n")
+
+
+@pytest.mark.parametrize("code", [
+    _ADMIN + "const r = express.Router();\nr.delete('/:id', async (req, res) => {\n" + _DELETE
+    + "\n});\napp.use('/admin/orders', login, requireAdmin, r);\n",
+    _ADMIN + "const r = express.Router();\nr.use(login);\nr.use(requireAdmin);\n"
+    "r.delete('/:id', async (req, res) => {\n" + _DELETE + "\n});\napp.use('/admin/orders', r);\n",
+    _ADMIN + "app.use(login);\napp.use('/orders', requireAdmin);\n" + _route(_DELETE, guard=""),
+    "function gate(req, res, next) { if (!req.session.user || !req.session.user.isAdmin) return res.sendStatus(403); "
+    "next(); }\n" + _route(_DELETE, guard="gate, "),
+])
+def test_a_role_check_in_front_of_the_route_is_seen(tmp_path, js_mode, code):
+    found = _owned(_real(tmp_path, code))
+    assert len(found) == 1 and found[0].severity == "low" and "role check" in found[0].description, \
+        [f.description for f in found]
+
+
+@pytest.mark.parametrize("code", [
+    "const own = async ({ params, user }, res, next) => {\n"
+    "  const o = await Order.findOne({ _id: params.id, owner: user.id });\n"
+    "  if (!o) return res.sendStatus(404);\n  next();\n};\napp.use('/orders/:id', login, own);\n" + _route(_DELETE),
+    "async function own(req, res, done) {\n  const o = await Order.findById(req.params.id);\n"
+    "  if (o.owner !== req.user.id) return res.sendStatus(403);\n  done();\n}\n"
+    "const r = express.Router();\nr.use('/:id', login, own);\nr.delete('/:id', async (req, res) => {\n" + _DELETE
+    + "\n});\napp.use('/orders', r);\n",
+])
+def test_ownership_checked_in_front_of_the_route_is_seen(tmp_path, js_mode, code):
+    found = _owned(_real(tmp_path, code))
+    assert not found, [f.description for f in found]
+
+
+def test_ownership_checked_in_a_fastify_hook(tmp_path, js_mode):
+    code = ("const fastify = require('fastify')();\nconst mongoose = require('mongoose');\n"
+            "const Order = mongoose.model('Order', new mongoose.Schema({ owner: String }));\n"
+            "const load = async (request, reply) => {\n  const o = await Order.findById(request.params.id);\n"
+            "  if (o.owner !== request.user.id) return reply.code(403).send();\n};\n"
+            "fastify.delete('/o/:id', { preHandler: [load] }, async (request, reply) => {\n"
+            "  await Order.findByIdAndDelete(request.params.id);\n  return 1;\n});\n")
+    found = _owned(_scan(tmp_path, {"server.js": code}, routes_fastify.discover))
+    assert not found, [f.description for f in found]
+
+
+_COMPARE_WITH = ("const o = await Order.findById(req.params.id);\nif (o.owner !== {}) return res.sendStatus(403);\n"
+                 "await o.deleteOne();\nres.end();")
+
+
+@pytest.mark.parametrize("head,body", [
+    ("", _COMPARE_WITH.format("res.locals.user.id")),
+    ("", _COMPARE_WITH.format("req.decoded.id")),
+    ("", _COMPARE_WITH.format("req.oidc.user.sub")),
+    ("async function whoami(req) { const s = await Order.findOne({ sid: req.cookies.sid }); return s.person; }\n",
+     "const me = await whoami(req);\n" + _COMPARE_WITH.format("me.id")),
+    ("const { als } = require('./context');\n", _COMPARE_WITH.format("als.getStore().userId")),
+    ("const { getServerSession } = require('next-auth');\nconst mine = () => getServerSession(options);\n",
+     "const s = await mine();\n" + _COMPARE_WITH.format("s.user.id")),
+])
+def test_the_user_under_another_name(tmp_path, js_mode, head, body):
+    found = _owned(_express(tmp_path, head + _route(body)))
+    assert not found, [f.description for f in found]
+
+
+def test_the_user_in_a_hono_context_variable(tmp_path, js_mode):
+    code = ("import { Hono } from 'hono';\nimport mongoose from 'mongoose';\nconst app = new Hono();\n"
+            "const Order = mongoose.model('Order', new mongoose.Schema({ owner: String }));\n"
+            "app.delete('/o/:id', async (c) => {\n  const o = await Order.findById(c.req.param('id'));\n"
+            "  if (o.owner !== c.var.jwtPayload.sub) return c.text('no', 403);\n  await o.deleteOne();\n"
+            "  return c.text('ok');\n});\n")
+    found = _owned(_scan(tmp_path, {"server.ts": code}, routes_hono.discover))
+    assert not found, [f.description for f in found]
+
+
+def test_an_app_that_keeps_the_user_in_res_locals_is_quiet(tmp_path, js_mode):
+    head = ("const jwt = require('jsonwebtoken');\n"
+            "app.use((req, res, next) => { res.locals.user = jwt.verify(req.headers.authorization, 'k'); next(); });\n")
+    code = "".join(f"app.put('/o{n}/:id', async (req, res) => {{\n"
+                   "  await Order.updateOne({ _id: req.params.id, owner: res.locals.user.id }, "
+                   "{ total: req.body.total });\n  res.end();\n});\n" for n in range(12))
+    assert not _owned(_express(tmp_path, head + code))
+
+
+@pytest.mark.parametrize("setup", [
+    "const s2 = new mongoose.Schema({ owner: String });\ns2.pre('deleteOne', function () { this.where(scope()); });\n",
+    "mongoose.plugin(require('./tenant-plugin'));\n",
+    "const pool = require('./pool');\napp.use(async (req, res, next) => {\n"
+    "  await pool.query(`SET LOCAL app.current_user_id = '1'`);\n  next();\n});\n",
+    "const Item = require('./item');\nItem.addHook('beforeBulkDestroy', (o) => { o.where.userId = current(); });\n",
+])
+def test_scoping_in_the_data_layer_is_named(tmp_path, js_mode, setup):
+    found = _owned(_express(tmp_path, setup + _route("await Order.deleteOne({ _id: req.params.id });")))
+    assert len(found) == 1 and found[0].severity == "medium" and "may limit the records" in found[0].description, \
+        [f.description for f in found]
+
+
+def test_records_nobody_owns_are_one_review_for_each_model(tmp_path, js_mode):
+    head = ("const Category = mongoose.model('Category', new mongoose.Schema({ title: String }));\n"
+            "const Tag = mongoose.model('Tag', new mongoose.Schema({ color: String }));\n")
+    code = "".join(_route(f"await {model}.findByIdAndDelete(req.params.id);", path=f"/{model}{n}/:id")
+                   for model in ("Category", "Tag") for n in range(3))
+    found = _owned(_express(tmp_path, head + code))
+    assert len(found) == 2, [f.description for f in found]
+    assert all(f.severity == "medium" and f.confidence == "REVIEW" and "3 routes" in f.description for f in found)
+    assert "no field that names a user" in found[0].description
+
+
+def test_logout_by_the_session_cookie_is_not_high(tmp_path, js_mode):
+    head = "const Session = mongoose.model('Session', new mongoose.Schema({ userId: String }));\n"
+    body = "await Session.findByIdAndDelete(req.cookies.sessionId);\nres.end();"
+    found = _owned(_express(tmp_path, head + _route(body, "post", path="/logout")))
+    assert len(found) == 1 and found[0].severity == "medium" and "cookie" in found[0].description

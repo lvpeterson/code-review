@@ -567,12 +567,19 @@ Access to single records (`checks/jsengine/rules_records.py`, tables in
 `pg` and `mysql`. There is at most one finding for each route.
 
 - **JS-AUTHZ-004** ownership: a record is loaded, changed or deleted by an id from the request, and nothing
-  ties it to the signed-in user. Quiet: the filter also holds the user (`where: {id, userId: req.user.id}`),
-  a field of the record (or the id) is compared with the user and the request is refused, a second query
-  asks for both, or the query is on the user's own object. It cannot be proven from code, so it is `REVIEW`;
-  the exception (`medium`) is a route behind a login that changes or deletes by the id alone, where the
-  handler looks at the user nowhere. Reads are `low`, one for each model. Routes behind an admin or role
-  check are one `low` `REVIEW` for each file.
+  was found that ties it to the signed-in user. Code cannot show that a record is not meant to be shared,
+  or that no layer elsewhere scopes it, so every finding is `REVIEW`. It is `high` for a write or delete by
+  the id alone of a record whose schema was read and names a user, owner, tenant or account; else `medium`.
+  Reads are `low`, one for each model. Records that nobody owns are one finding for each file and model.
+  Routes behind an admin or role check (a comparison or a flag such as `isAdmin`) are one `low` finding for
+  each file. Quiet: the filter also holds the user (`where: {id, userId: req.user.id}`), a field of the
+  record (or the id) is compared with the user and the request is refused, a second query asks for both, or
+  the query is on the user's own object. The handler, the functions it calls and the middleware that the
+  login engine found in front of it (app, router, mount, hooks, options) are all read. The user is
+  recognised as `req.user`, `req.session`, `req.auth`, `req.decoded`, `req.oidc`, `res.locals.user`,
+  `ctx.state`, `c.var.jwtPayload`, what a session call or a first-party helper that returns one answers, and
+  `getStore()`. A hook, plugin, default scope, subscriber or row level security set up for the whole app is
+  named in the finding, which is then not `high`.
 - **JS-AUTHZ-005** mass assignment: the request body or query, or a spread of it, is written to a record.
   Quiet: named fields, `pick`, a `zod` object schema (not `passthrough`), `joi` with `stripUnknown`, a Nest
   DTO behind a global `ValidationPipe` with `whitelist`, a Fastify body schema with
@@ -583,7 +590,7 @@ Access to single records (`checks/jsengine/rules_records.py`, tables in
   `ClassSerializerInterceptor`, or a serializer. A `User` or `Account` whose schema was not found is `REVIEW`.
 
 Not covered: ids that were not traced to a request (also `+req.params.id`), ownership rules set up in the
-database or in a query hook (these turn certain findings into `REVIEW`), `req.user` sent as it is, records
+database that the code does not mention, `req.user` sent as it is, records
 sent by Next.js pages, raw SQL other than a fixed `WHERE`, and keys that are not named like an id.
 
 ## What still needs a human

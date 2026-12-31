@@ -5,9 +5,10 @@ For 004 and 005 the data flows of `taint.py` are followed into the data-layer ca
 read: which argument is the key, which is the data that is written, and whether something ties the
 record to the signed-in user. 006 follows no request data: it reads what a handler sends.
 
-Ownership cannot be proven wrong from code, so 004 is REVIEW except for one case: a route behind a
-login that changes or deletes a record by an id from the request, where nothing the handler runs looks
-at the user at all. The login state is read from the route, never decided here.
+Code cannot show that a record is not meant to be shared, or that no layer elsewhere scopes it, so
+every 004 finding is REVIEW and says what was looked for. It is high for a write or delete by the id
+alone of a record whose schema names who it belongs to. The login state is read from the route, never
+decided here, and the middleware in front of a route is what the login engine says it went through.
 """
 from __future__ import annotations
 
@@ -31,12 +32,12 @@ _REQUEST_ROOTS = {"req", "request", "ctx", "c"}
 _CLIENT_PARTS = {"body", "query", "params", "headers", "header", "cookies", "url", "originalUrl", "json",
                  "parseBody", "formData", "param", "queries", "files", "file"}
 _IDENTITY = re.compile(r"^(user\w*|auth\w*|session\w*|tenant\w*|account\w*|org\w*|principal|member\w*|jwt\w*|"
-                       r"token\w*|claims|payload|me|identity|profile|current\w*|locals|state|uid)$", re.I)
+                       r"token\w*|claims|payload|me|identity|profile|current\w*|locals|state|uid|oidc|kauth|decoded\w*)$", re.I)
 # calls that answer who is signed in
 _SESSION_CALL = re.compile(r"^(getServerSession|auth|getSession|currentUser|getCurrentUser|getUser|getAuth|"
                            r"requireUser|requireAuth|requireSession|getToken|verifyToken|verifyJwt|verify|"
                            r"verifyIdToken|getAuthUser|getAuthSession|validateRequest|getLoggedInUser|getUserId|"
-                           r"requireUserId|getSessionUser|getViewer)$")
+                           r"requireUserId|getSessionUser|getViewer|getServerAuthSession|whoami|getStore)$")
 _VERIFIES = ("verify", "verifyToken", "verifyJwt", "verifyIdToken")  # given a token from the request
 _USER_PARAM = re.compile(r"^(user|currentUser|authUser|session|me|actor|requester|viewer|principal|userId|"
                          r"currentUserId|tenantId|orgId)$")
@@ -354,10 +355,16 @@ class Where:
             return self.is_user(fn, e.get("then"), depth + 1) and self.is_user(fn, e.get("else"), depth + 1)
         if k == "tpl":
             return any(self.is_user(fn, p, depth + 1) for p in e.get("parts") or [] if isinstance(p, dict))
+        if k == "member":
+            local = re.match(r"(?:res|response|reply)\.locals\.(\w+)", render(e))
+            if local:
+                return bool(_IDENTITY.match(local.group(1)))
         if k in ("member", "name"):
             path = self.request_path(fn, e)
             if path is not None:
                 if path[:1] in (("request",), ("req",)):
+                    path = path[1:]
+                if path[:1] == ("var",):  # Hono `c.var.jwtPayload`
                     path = path[1:]
                 return bool(path) and path[0] not in _CLIENT_PARTS and bool(_IDENTITY.match(str(path[0])))
         if k == "member":
@@ -370,6 +377,8 @@ class Where:
                                               or not any(self.client_read(fn, a) for a in args)):
                 return True
             holder = callee.get("obj")
+            if any(self._answers_user(t, depth) for t in self.code.called(fn, e)):
+                return True
             if name == "get" and args and self.request_path(fn, holder) is not None \
                     and _IDENTITY.match(str(args[0].get("v", ""))):
                 return self.client_read(fn, e) is None
@@ -380,6 +389,14 @@ class Where:
         if k != "name":
             return False
         return self.once("user", fn, e.get("id"), False, lambda: self._named_user(fn, e, depth))
+
+    def _answers_user(self, fn, depth) -> bool:
+        """Does the function give back who is signed in, whatever it is called?"""
+        def answer():
+            given = [d["e"] for d in _walk(fn.body) if d.get("k") == "return" and d.get("e")
+                     and d["e"].get("k") not in ("str", "num", "null", "bool")]
+            return bool(given) and all(self.is_user(fn, g, depth + 1) for g in given)
+        return self.once("answers", fn, "", False, answer)
 
     def _named_user(self, fn, e, depth) -> bool:
         found = self.code.lookup(fn, e.get("id"))
@@ -889,6 +906,48 @@ def _name(route) -> str:
     return f"{'/'.join(route.methods)} {route.path}"
 
 
+_REGISTERS = ("get", "post", "put", "patch", "delete", "del", "all", "route", "use", "on", "addHook")
+# what the login engine says of a middleware that does not run before the route
+_NOT_IN_FRONT = re.compile(r"does not cover|registered after|runs too late")
+_PLACE = re.compile(r"([^\s()'\"]+\.[cm]?[jt]sx?):(\d+)\)?(?:: (.*?) is )?")
+_ADMIN_WORDS = re.compile(r"(?i)admin|role|permission|superuser|staff|rbac|polic|abilit")
+
+
+def _in_front(code: Code, route, fid) -> tuple:
+    """(functions, names) of the middleware that the login engine found in front of the route, on the
+    app, a router or a mount."""
+    model = code.model
+    fns, names = [], []
+    for reason in (route.meta.get("auth") or {}).get("reasons") or ():
+        found = _PLACE.search(reason)
+        if not found or _NOT_IN_FRONT.search(reason):
+            continue
+        rel, line = found.group(1), int(found.group(2))
+        if rel not in model.ir:
+            continue
+        if found.group(3) and _ADMIN_WORDS.search(found.group(3)):
+            names.append(found.group(3))
+        fns += [f for f in model.ir[rel].functions if f.line == line and f.id not in (fid, model.ir[rel].top)]
+        for fn, call in code.calls_by_line.get((rel, line), ()):
+            if _method(call) in _REGISTERS:
+                fns += [f for f in _given(model, rel, fn, call.get("args") or []) if f.id != fid]
+    return fns, names
+
+
+def _given(model, rel, fn, args) -> list:
+    """The functions among the arguments of a registration, in a list or in options."""
+    out = []
+    for a in args:
+        if a.get("k") == "arr":
+            out += _given(model, rel, fn, a.get("items") or [])
+        elif a.get("k") == "obj":
+            out += _given(model, rel, fn, [p.get("value") or {} for p in a.get("props") or []])
+        elif a.get("k") in ("func", "name", "member", "call"):
+            found = resolve_handler(model, rel, a, fn)
+            out += [found.fn] if found else []
+    return out
+
+
 class Entry:
     """A route with the code it runs."""
 
@@ -915,6 +974,7 @@ class Entry:
                             extra.append(found.fn)
                     if a.get("k") == "obj":
                         self.guard_texts += [x.get("id", "") for x in _walk(a) if x.get("k") == "name"]
+                        extra += [f for f in _given(model, rel, fn, [a]) if f.id != fid]
         if self.handler:
             hrel = code.rel(self.handler)
             cls = code.program.class_of(self.handler.id)
@@ -931,6 +991,9 @@ class Entry:
                     key = code.program.class_named(hrel, guard)
                     if key:
                         extra += [code.function(m) for m in code.program.methods(key, "canActivate")]
+        front, names = _in_front(code, route, fid)
+        extra += front
+        self.guard_texts += names
         self.guard_fns = {fn.id for fn in code.reach(extra)} if extra else set()
         self.fns = code.reach(roots + extra)
 
@@ -1012,7 +1075,7 @@ def _about(code: Code, where: Where, fn, other, keys: set) -> bool:
     found = code.lookup(fn, root)
     if not found or found[0] != "var":
         return True
-    loaded = {got for value, _ in found[2] for d in _walk(value or {}) if d.get("k") in ("name", "member")
+    loaded = {got for value, _ in found[2] for d in _walk(value or {}) if d.get("k") in ("name", "member", "call")
               and (got := where.client_read(found[1], d))}
     return not loaded or bool(loaded & keys)
 
@@ -1036,6 +1099,11 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, limit: int) -> Ties
                 cond = s.get("e")
             elif k == "cond":
                 cond = s.get("test")
+            if k == "if" and cond and (_leaves(s.get("then")) or _leaves(s.get("else"))):
+                # `if (!req.user.isAdmin) return ..`: a role check, with no comparison in it
+                if any(d.get("k") == "member" and _ROLE_FIELD.search(d.get("prop") or "")
+                       and where.is_user(fn, d.get("obj")) for d in _walk(cond)):
+                    role = role or f"a check of the user at line {s.get('line')}"
             for left, right in _comparisons(cond) if cond else ():
                 pairs = [(fn, left, fn, right)]
                 for a in (right or {}).get("args") or []:
@@ -1080,11 +1148,16 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, limit: int) -> Ties
 
 _SCOPING = (
     (r"\$extends\s*\(|prisma\.\$use\s*\(", "the Prisma client is extended"),
-    (r"\.pre\(\s*(/\^?find|\[?\s*['\"]find)", "a query hook changes what is found"),
+    (r"\.pre\(\s*(/\^?\(?(find|count|delete|update|remove)|\[?\s*['\"](find|count|delete|update|remove))",
+     "a query hook may change which records are reached"),
+    (r"\bmongoose\s*\.\s*plugin\(", "a plugin is added to every schema"),
+    (r"@EventSubscriber|EntitySubscriberInterface", "an entity subscriber is registered"),
     (r"\.param\(\s*['\"][\w-]+['\"]\s*,\s*(async\b|function\b|\(|[A-Za-z_$][\w$.]*\s*\))",
      "a `param` callback loads or checks ids"),
-    (r"defaultScope|addScope\(|addHook\(\s*['\"]beforeFind", "a default scope is set"),
-    (r"(?i)row level security|set_config\(|\bSET\s+app\.", "row level security may be set up"),
+    (r"defaultScope|addScope\(|addHook\(\s*['\"]before(Find|Count|Destroy|Update|BulkDestroy|BulkUpdate)",
+     "a default scope or a data hook is set"),
+    (r"(?i)row level security|set_config\(|\bSET\s+app\.|\bSET\s+(LOCAL|SESSION)\s+\w+\.",
+     "row level security may be set up"),
 )
 
 
@@ -1105,7 +1178,6 @@ def _project_scoping(code: Code, handlers: set) -> Optional[str]:
 
 
 class Item(NamedTuple):
-    certain: bool
     severity: str
     op: str
     model: str
@@ -1180,6 +1252,22 @@ def _table_of(call) -> str:
     return ""
 
 
+_OWNER_FIELD = re.compile(r"(?i)user|owner|tenant|account|organi[sz]ation|^org|author|creator|created_?by|member|"
+                          r"customer|workspace|team|seller|buyer|^uid$")
+_PERSON_MODEL = re.compile(r"(?i)^(user|account|profile)s?$")
+
+
+def _owned(schemas: Schemas, name) -> Optional[bool]:
+    """Does the record say who it belongs to? None when its schema was not read."""
+    if _PERSON_MODEL.match(name or ""):
+        return True
+    model = schemas.get(name)
+    if not model or not model.fields:
+        return None
+    names = [*model.fields, *(f for f, _ in model.refs), *(t for _, t in model.refs)]
+    return any(_OWNER_FIELD.search(n or "") for n in names)
+
+
 def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping) -> list:
     if access.op == "create" or not access.keys:
         return []
@@ -1222,29 +1310,40 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping) -> lis
         elif state != "protected":
             notes.append("Whether the route needs a login could not be resolved (JS-AUTHZ-001)")
         only_id = len(access.keys) == 1 and not access.alternative
+        owned = _owned(schemas, name or label)
+        cookie = reads[0][1].startswith("req.cookies")
+        if cookie:
+            notes.append("The id comes from a cookie, which may be a secret only its owner has")
         # the sinks name a method on anything of the package, so a chain of calls is how they are all reached
         doubts = [d for d in flow.doubts if "chain of calls" not in d
                   and not (traced and ("is not traced" in d or "may be more than one function" in d))]
-        certain = (op != "read" and state == "protected" and only_id and not doubts and not role
-                   and not ties.unread and not ties.user_seen and not ties.hidden and not scoping and not ties.tied)
-        if not certain and not role:
+        if not role:
             if ties.user_seen:
                 notes.append("The user is read on the way, but nothing was seen to tie the record to them")
-            elif scoping:
+            if scoping:
                 notes.append(scoping[0].upper() + scoping[1:] + ", which may limit the records")
-            elif ties.hidden:
+            if ties.hidden:
                 notes.append(f"The request is given to `{ties.hidden}`, whose code could not be read")
-            elif doubts:
-                notes.append("Not certain: " + "; ".join(doubts))
+            if doubts:
+                notes.append("In doubt: " + "; ".join(doubts))
+        shared = owned is False and not role
+        if shared:
+            notes.append(f"The schema of {label} was read and has no field that names a user, owner, tenant or "
+                         "account; if these records are shared by everyone who gets here, this is as intended")
         if op == "read" and group is None:
             group = ("read", label.lower(), state == "protected")
-        out.append(Item(certain, "low" if op == "read" else "medium", op, label, ". ".join(notes), reads[0][1],
-                        flow.file, flow.line, route, group))
+        elif shared:
+            group = ("shared", flow.file, label.lower())
+        bare = (owned is True and only_id and not role and not cookie and not scoping and not ties.unread
+                and not ties.hidden and not ties.tied)
+        severity = "low" if op == "read" else "high" if bare else "medium"
+        out.append(Item(severity, op, label, ". ".join(notes), reads[0][1], flow.file, flow.line, route, group))
     return out
 
 
 _VERB = {"read": ("loaded", "read"), "write": ("changed", "change"), "delete": ("deleted", "delete")}
 _RANK = {"delete": 2, "write": 1, "read": 0}
+_HIGH = {"high": 2, "medium": 1, "low": 0}
 
 
 def _route_key(route) -> tuple:
@@ -1255,17 +1354,19 @@ def _ownership_findings(model, items: list) -> list:
     best: dict = {}  # one for each route: the strongest
     for i in items:
         old = best.get(_route_key(i.route))
-        if old is None or (i.certain, _RANK[i.op]) > (old.certain, _RANK[old.op]):
+        if old is None or (_HIGH[i.severity], _RANK[i.op]) > (_HIGH[old.severity], _RANK[old.op]):
             best[_route_key(i.route)] = i
     groups: dict = {}
     for i in sorted(best.values(), key=lambda x: (x.file, x.line, _name(x.route))):
         groups.setdefault(i.group or ("one", _route_key(i.route)), []).append(i)
     out = []
     for key, found in groups.items():
-        i = max(found, key=lambda x: (x.certain, _RANK[x.op]))
+        i = max(found, key=lambda x: (_HIGH[x.severity], _RANK[x.op]))
         done, verb = _VERB[i.op]
-        text = (f"A record of {i.model} is {done} by `{i.key}`, and nothing on the way ties it to the signed-in "
-                f"user. Check that one user cannot {verb} another's record by changing the id.")
+        text = (f"A record of {i.model} is {done} by `{i.key}`. No filter on the signed-in user, and no comparison "
+                "with them that stops the request, was found that ties the record to them, in the handler, the "
+                f"middleware in front of it or what they call. Check that one user cannot {verb} another's record "
+                "by changing the id.")
         if len(found) > 1:
             names = list(dict.fromkeys(f"{_name(x.route)} ({x.file}:{x.line})" for x in found))
             more = f" and {len(names) - _LISTED} more" if len(names) > _LISTED else ""
@@ -1276,9 +1377,8 @@ def _ownership_findings(model, items: list) -> list:
             text += f" {i.note}."
         out.append(js_finding(
             OWNERSHIP_RULE, "low" if key[0] == "role" else i.severity,
-            f"No ownership check on a record {done} by a request id", text, i.file, i.line, model=model,
-            route=i.route, api_surface=bool(i.route.meta.get("api_surface")),
-            confidence=None if i.certain else "REVIEW"))
+            f"No ownership check found for a record {done} by a request id", text, i.file, i.line, model=model,
+            route=i.route, api_surface=bool(i.route.meta.get("api_surface")), confidence="REVIEW"))
     return out
 
 
