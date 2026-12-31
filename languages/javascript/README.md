@@ -588,6 +588,12 @@ Not covered: validators that are handed a pattern (`zod`, `express-validator`), 
 the objects in some other way than a recursive call or `reduce` with a start value, a path walk that a helper
 returns to its caller, writes by `Reflect.set` or `Object.defineProperty`, and other libraries.
 
+A key check written as an `if` is read as protecting although it does not in these forms, so the finding stays
+silent: `if (bad(k)) continue;` after the write, by a helper or written out; `try { if (bad(k)) throw .. }
+catch {}` followed by the write; and the check in an earlier loop over another object whose variable has the
+same name. The scan's notes list the lines of the key checks it relied on; look there whether each check stands
+before the write, in the same loop.
+
 ## What still needs a human
 
 - **Ownership checks** -- IDOR-001 flags that an id-like parameter exists, never whether

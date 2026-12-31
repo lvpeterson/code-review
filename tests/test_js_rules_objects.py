@@ -828,3 +828,69 @@ _FILTER = "const f = { $or: [{ name: { $regex: req.query.q } }] };\n"
 ])
 def test_a_replaced_filter_property(tmp_path, js_mode, body, expected):
     _expect(_handler(tmp_path, body, _MONGO), "JS-RES-004", expected, js_mode)
+
+
+# -- what may protect is never certain -----------------------------------------------------
+
+@pytest.mark.parametrize("body", [
+    "setImmediate(() => chk(k));\n    " + _WRITE,
+    "chk(k).catch(() => {});\n    " + _WRITE,
+    "const ok = await safeKey(k);\n    if (!ok) continue;\n    " + _WRITE,
+    "[1].map(() => chk(k));\n    " + _WRITE,
+])
+def test_a_key_check_run_in_some_other_way(tmp_path, js_mode, body):
+    head = _AROUND.replace("BODY", body).replace("function chk", "async function chk") \
+        .replace("function merge", "async function safeKey(k) { return " + _SAFE + "; }\nasync function merge")
+    _expect(_handler(tmp_path, "merge(store, req.body);", head), "JS-PROTO-001", "review", js_mode)
+
+
+@pytest.mark.parametrize("loop,expected", [
+    ("Object.keys(s).forEach(chk);", "review"),
+    ("Object.keys(s).forEach(name => chk(name));", "review"),
+    ("Object.keys(s).forEach(name => { chk(name); });", "review"),
+    ("Object.keys(s).forEach(name => { console.log(name); });", "certain"),
+    ("Object.keys(s).forEach(name => { seen.push(name); });", "certain"),
+])
+def test_names_looked_at_before_the_merge(tmp_path, js_mode, loop, expected):
+    head = _AROUND.replace("BODY", _WRITE).replace("  for (const k in s)", "  " + loop + "\n  for (const k in s)")
+    _expect(_handler(tmp_path, "merge(store, req.body);", "const seen = [];\n" + head), "JS-PROTO-001",
+            expected, js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("[1].forEach(() => { chk(k); });\nstore[k][req.body.b] = 1;", "review"),
+    ("setImmediate(() => chk(k));\nstore[k][req.body.b] = 1;", "review"),
+    ("[1].forEach(() => { console.log(k); });\nstore[k][req.body.b] = 1;", "certain"),
+])
+def test_a_nested_write_with_its_check_in_a_callback(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, "const k = req.body.a;\n" + body, _CHK + "\n"), "JS-PROTO-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("Object.assign(f, { $or: [] });\nUser.find(f);", "review"),
+    ("Object.assign(f, limits);\nUser.find(f);", "review"),
+    ("Object.assign(f, { limit: 1 });\nUser.find(f);", "certain"),
+    ("f.$or = f.$or.filter(Boolean);\nUser.find(f);", "review"),
+    ("f.$or = f.$or.concat([{ a: 1 }]);\nUser.find(f);", "certain"),
+])
+def test_a_filter_that_may_have_been_replaced(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, _FILTER + body, _MONGO + "const limits = require('./limits');\n"),
+            "JS-RES-004", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,noted", [
+    ("if (bad(k)) continue;\n    " + _WRITE, True),
+    (_WRITE + "\n    if (bad(k)) continue;", True),
+    ("chk(k);\n    " + _WRITE, False),
+    (_WRITE, False),
+])
+def test_a_merge_read_as_safe_is_noted(tmp_path, js_mode, body, noted):
+    """Where an `if` on the key stands is not checked, so the scan says which ones it relied on."""
+    code = _EXPRESS + _BAD + "\n" + _AROUND.replace("BODY", body) + "app.post('/a', (req, res) => merge(store, req.body));\n"
+    (tmp_path / "server.js").write_text(code, encoding="utf-8")
+    model = project.get_model(tmp_path)
+    rules_objects.check(model, routes_express.discover(model)[0])
+    rules_objects.check(model, routes_express.discover(model)[0])
+    found = [n for n in model.notes if "prototype pollution" in n.lower()]
+    assert len(found) == noted, model.notes
+    assert not noted or "server.js:" in found[0]

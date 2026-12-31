@@ -712,6 +712,31 @@ def _asks(model, rel: str, cond, key: str) -> bool:
                and not _says_nothing(model, rel, d, key) for d in _walk(cond))
 
 
+def _asserts(model, rel: str, call: dict, key: str) -> bool:
+    """A call handed the key that throws for dangerous names, or by its name may."""
+    if not any(_made_of(a, key) for a in call.get("args") or []):
+        return False
+    handed = _handed(model, rel, call, key)
+    name = render(call.get("callee")).rpartition(".")[2]
+    return bool(handed and _throws(model, *handed)) \
+        or bool(_ASSERTS.search(name)) and not _says_nothing(model, rel, call, key)
+
+
+def _looked_over(model, rel: str, call: dict, functions: list) -> bool:
+    """`Object.keys(x).forEach(check)`: the names went through something that may refuse them."""
+    callee = call.get("callee") or {}
+    if callee.get("prop") not in ("forEach", "every", "some", "map", "find") or not call.get("args") \
+            or not any(render(d.get("callee")) in ("Object.keys", "Object.entries") for d in _walk(callee.get("obj"))):
+        return False
+    given = call["args"][0]
+    if given.get("k") == "func":
+        fn = next((f for f in functions if f.id == given.get("ref") and f.params and f.params[0].name), None)
+        return bool(fn) and any(d.get("k") == "call" and _asserts(model, rel, d, fn.params[0].name)
+                                for d in _walk(fn.body))
+    name = {"k": "name", "id": "a name"}
+    return _asserts(model, rel, {"k": "call", "callee": given, "args": [name]}, render(name))
+
+
 def _filtered(model, rel: str, call: dict, functions: list) -> bool:
     """`Object.keys(x).filter(helper)`: the names that are walked went through a helper."""
     callee = call.get("callee") or {}
@@ -886,8 +911,9 @@ def _key_check(model, rel: str, functions: list, key: str, line: int, deep: bool
         nested = {id(n) for d in _walk(fn.body) if d.get("k") == "if" for n in _walk([d.get("then"), d.get("else")])}
         # `const ok = isSafe(key)` and then `if (!ok)`
         answers = {d["name"]: d["init"] for d in _walk(fn.body)
-                   if d.get("k") == "var" and d.get("name") and (d.get("init") or {}).get("k") == "call"
-                   and _handed(model, rel, d["init"], key)}
+                   if d.get("k") == "var" and d.get("name") and (init := d.get("init") or {})
+                   and (asked := (init.get("e") or {}) if init.get("k") == "await" else init).get("k") == "call"
+                   and _handed(model, rel, asked, key)}
 
         def resolved(x):
             if isinstance(x, dict) and x.get("k") == "unary" and x.get("op") == "!":
@@ -901,18 +927,16 @@ def _key_check(model, rel: str, functions: list, key: str, line: int, deep: bool
                 call = s.get("e") or {}
                 awaited = call.get("k") == "await"
                 call = (call.get("e") or {}) if awaited else call
-                if call.get("k") == "call" and any(_made_of(a, key) for a in call.get("args") or []):
-                    handed = _handed(model, rel, call, key)
-                    thrown = _throws(model, *handed) if handed else set()
-                    stopping = handed and (awaited or not handed[1].is_async)  # else it only rejects a promise
+                handed = call.get("k") == "call" and _handed(model, rel, call, key)
+                if handed:
+                    thrown = _throws(model, *handed)
+                    stopping = awaited or not handed[1].is_async  # else it only rejects a promise
                     if stopping and _covers(thrown, deep) and id(s) not in nested and all_in(follows.get(id(s), [])):
                         return "refused"
-                    name = render(call.get("callee")).rpartition(".")[2]
-                    seen = seen or bool(thrown) or bool(_ASSERTS.search(name)) \
-                        and not _says_nothing(model, rel, call, key)
             elif kind == "cond":
                 seen = seen or _asks(model, rel, s.get("test"), key)
-            if kind == "call" and _filtered(model, rel, s, functions):
+            if kind == "call" and (_filtered(model, rel, s, functions) or _looked_over(model, rel, s, functions)
+                                   or _asserts(model, rel, s, key)):
                 seen = True
             if kind == "str" and s.get("v") == "__proto__" or kind == "regex" and "__proto__" in str(s.get("v")):
                 seen = True
@@ -931,6 +955,7 @@ def _key_check(model, rel: str, functions: list, key: str, line: int, deep: bool
                 stops = any(x.get("k") in ("return", "throw") for x in s.get("then") or []) \
                     or not s.get("then") and re.search(r"\b(continue|break)\b", text)
                 if stops and start <= line and _covers(refused, deep) and id(s) not in aside:
+                    model.cache.setdefault("js_key_checks", set()).add((rel, start))
                     return "refused"
                 allowed = set().union(*(_refused(model, rel, resolved(x), key, False) for x in _leaves(cond, "&&")))
                 if _covers(allowed, deep) and any(x.get("line") == line for x in _walk(s.get("then") or [])) \
@@ -1575,6 +1600,7 @@ class _Solver(taint.Solver):
         self.walked: dict = {}  # function id -> _walked
         self.held: dict = {}  # function id -> _held
         self.by_file: dict = {}  # file -> {function id: function}
+        self.made_of_itself = False
         for rel, f in model.ir.items():
             for fn in f.functions:
                 found = _merge_of(model, rel, fn, f.functions)
@@ -1648,7 +1674,12 @@ class _Solver(taint.Solver):
     def assign(self, frame, state, target, value_expr, op, line):
         if isinstance(target, dict) and target.get("k") == "member":
             self.written(frame, state, target, line)
-        return super().assign(frame, state, target, value_expr, op, line)
+        # `f.a = f.a.filter(..)` may hold what it held before
+        before, self.made_of_itself = self.made_of_itself, target.get("k") == "member" and _mentioned(value_expr, target)
+        try:
+            return super().assign(frame, state, target, value_expr, op, line)
+        finally:
+            self.made_of_itself = before
 
     def store(self, frame, state, target, value, line, alias=False):
         path, e = [], target
@@ -1658,7 +1689,7 @@ class _Solver(taint.Solver):
                 prop = str(e["computed"]["v"])
             path.append(prop)
             e = e["obj"]
-        if path and e.get("k") == "name":
+        if path and e.get("k") == "name" and not self.made_of_itself:
             held = self.local_key(frame, state, e.get("id"), e.get("sym"))
             if held is not None and len(path) <= V.MAX_DEPTH:  # deeper, the old value is joined in
                 state.env[held] = _without(state.env[held], path[::-1])
@@ -1758,6 +1789,16 @@ def _composed_on_the_way(model, flow) -> bool:
                for file, line, _ in flow.steps)
 
 
+def _checked_beside(model, rel: str, functions: list, key: str) -> bool:
+    """Is the key handed to a check in some other function written within the outermost of `functions`?"""
+    index = _index(model, rel)
+    if functions is index.top or not functions:
+        return False
+    outer = functions[-1]
+    return any(_asserts(model, rel, c, key) for line in range(outer.line, (outer.end_line or outer.line) + 1)
+               for c in index.calls.get(line, ()))
+
+
 def _judge_key(model, solver, flow) -> Optional[list]:
     verdicts = []
     functions = _around(model, flow.file, flow.line)
@@ -1773,6 +1814,8 @@ def _judge_key(model, solver, flow) -> Optional[list]:
         check = _key_check(model, flow.file, [*functions, *others], key, flow.line, write.deep, targets)
         if check == "refused":
             continue
+        if check == "none" and _checked_beside(model, flow.file, functions, key):
+            check = "checked"
         doubts = list(write.why)
         if check == "checked":
             doubts.append("the key is checked; whether that refuses `__proto__` and `constructor` is not proven")
@@ -1822,7 +1865,40 @@ def _judge_regex(model, flow) -> Optional[list]:
     """None when an escape is written out on the way."""
     if any(file in model.ir and line in _index(model, file).escapes for file, line, _ in flow.steps):
         return None
+    if flow.sink in QUERY_SINKS and _may_replace(model, flow):
+        return ["the filter is changed on the way, which may take the pattern out of it"]
     return []
+
+
+def _has_pattern(e) -> bool:
+    return any(p.get("key") == "$regex" for d in _walk(e) if d.get("k") == "obj" for p in d.get("props") or [])
+
+
+def _may_replace(model, flow) -> bool:
+    """`Object.assign(f, x)` or `f.a = f.a.filter(..)` near the flow, where that may drop a `$regex`."""
+    places = {(flow.file, flow.line), *((s[0], s[1]) for s in flow.steps)}
+    functions = {(file, fn.id): fn for file, line in places if file in model.ir for fn in _around(model, file, line)}
+    nodes = [n for fn in functions.values() for n in _walk(fn.body)]
+    holding = {p.get("key") for n in nodes if n.get("k") == "obj" for p in n.get("props") or []
+               if _has_pattern(p.get("value"))}
+    holding |= {_last_prop(t) for n in nodes if (t := _assigned_to(n)) and _has_pattern(n.get("value"))}
+    for n in nodes:
+        if n.get("k") == "call" and render(n.get("callee")) in ("Object.assign", "_.assign", "_.extend"):
+            for given in (n.get("args") or [])[1:]:
+                props = given.get("props") or []
+                if given.get("k") != "obj" or not holding - {None} or any(
+                        p.get("spread") or p.get("key") is None or p["key"] in holding for p in props):
+                    return True
+        target, value = _assigned_to(n), n.get("value") or {}
+        if target and target.get("k") == "member" and value.get("k") == "call" \
+                and (value.get("callee") or {}).get("prop") != "concat" and _mentioned(value, target):
+            return True
+    return False
+
+
+def _mentioned(e, target: dict) -> bool:
+    wanted = render(target)
+    return any(d.get("k") == "member" and render(d) == wanted for d in _walk(e))
 
 
 def _judge_pattern(model, solver, flow) -> list:
@@ -2020,4 +2096,13 @@ def check(model, routes: list) -> list:
     solver = _Solver(model, routes)
     solver.solve()
     model.cache.setdefault("js_taint_gaps", {}).update(solver.gaps)
-    return findings_of(model, routes, solver)
+    out = findings_of(model, routes, solver)
+    checks = sorted(model.cache.get("js_key_checks", ()))
+    if checks:
+        where = ", ".join(f"{file}:{line}" for file, line in checks[:5]) + (", ..." if len(checks) > 5 else "")
+        note = (f"Prototype pollution: {len(checks)} key check{'s' if len(checks) > 1 else ''} read as keeping "
+                f"`__proto__` out ({where}). Whether each stands ahead of the write, in the same loop and outside a "
+                "`try` that swallows it, was not checked.")
+        if note not in model.notes:
+            model.notes.append(note)
+    return out
