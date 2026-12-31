@@ -32,7 +32,7 @@ MAX_ENTRY_BYTES = 64 * 1024
 MAX_NAMES = 8
 _SEVERITY = {"critical": "high", "high": "high", "moderate": "medium", "low": "low"}
 _RANK = {"low": 0, "medium": 1, "high": 2}
-_BUILD_OUTPUT = {"target", "build", "out", ".gradle", "bin", "node_modules"}
+BUILD_OUTPUT = frozenset({"target", "build", "out", ".gradle", "bin", "node_modules"})
 _WRAPPERS = ("gradle/wrapper/gradle-wrapper.jar", ".mvn/wrapper/maven-wrapper.jar")
 _FRAMEWORK = frozenset(f"spring-{n}" for n in (
     "core", "context", "beans", "web", "webmvc", "webflux", "jdbc", "orm", "aop", "tx", "expression",
@@ -233,7 +233,7 @@ def _java_versions(model, texts) -> list:
             continue
         parts = rel.split("/")
         name = parts[-1]
-        if _BUILD_OUTPUT.intersection(parts[:-1]):
+        if BUILD_OUTPUT.intersection(parts[:-1]):
             continue
         if name == "pom.xml":
             out += _pom_java(model.root / rel, rel, texts)
@@ -533,7 +533,7 @@ def _downloads(model, texts) -> list:
     gradle_props = sca_deps._Gradle(model, texts, sca_deps.Inventory(), {}).props
     for rel in model.all_files:
         parts = rel.split("/")
-        if in_tests(rel) or _BUILD_OUTPUT.intersection(parts[:-1]):
+        if in_tests(rel) or BUILD_OUTPUT.intersection(parts[:-1]):
             continue
         name = parts[-1]
         if name == "pom.xml":
@@ -556,6 +556,18 @@ def _downloads(model, texts) -> list:
 
 
 # -- 006 -----------------------------------------------------------------------------------------------------------
+def not_counted(rel: str) -> bool:
+    """A jar the dependency rules say nothing about: of a test folder or build output, or a build tool's wrapper."""
+    return in_tests(rel) or bool(BUILD_OUTPUT.intersection(rel.split("/")[:-1])) or rel.endswith(_WRAPPERS)
+
+
+def jar_finding(title: str, text: str, rel: str, single: bool = False) -> Finding:
+    """JAVA-SCA-006 at the folder of the jar `rel`, not at the jar: a report quotes the lines of a finding's file,
+    and a jar is not text. `single`: the scanned target is the jar itself."""
+    return _finding("JAVA-SCA-006", "low", title, text, rel if single else posixpath.dirname(rel) or ".", 1,
+                    "confirm where each comes from and that it is current")
+
+
 def read_jar(path) -> tuple[list, str]:
     """(Maven coordinates inside the jar, "name version" from its manifest). Reads the directory and small entries
     only; anything corrupt or too large gives ([], "")."""
@@ -611,21 +623,20 @@ def _system_dependencies(model, texts) -> tuple[list, set]:
                 out.append(_finding(
                     "JAVA-SCA-006", "low", f"System-scoped dependency: {name}",
                     f"{name} is taken from a file path, not from a repository, so its version and origin are not "
-                    "verified and it is not checked by dependency tools.", rel, int(dep.get("_line", "1")),
+                    "verified and it is not checked by dependency tools. Known vulnerabilities were not checked for the "
+                    "version the POM declares.", rel, int(dep.get("_line", "1")),
                     "confirm where the file comes from and that it is current"))
     return out, paths
 
 
 def _jars(model, texts, packages: dict) -> tuple[list, bool, list]:
-    """(findings, whether there are jars, libraries inside jars that could not be compared)."""
+    """(findings, whether a jar names a library, libraries inside jars that could not be compared)."""
     out, system = _system_dependencies(model, texts)
     uncompared: list = []
     unknown: dict = {}                                # folder -> [(path, manifest text)]
     identified = False
     for rel in model.all_files:
-        parts = rel.split("/")
-        if (not rel.lower().endswith(".jar") or in_tests(rel) or _BUILD_OUTPUT.intersection(parts[:-1])
-                or rel.endswith(_WRAPPERS)):
+        if not rel.lower().endswith(".jar") or not_counted(rel):
             continue
         coords, manifest = read_jar(model.root / rel)
         if coords:
@@ -641,12 +652,12 @@ def _jars(model, texts, packages: dict) -> tuple[list, bool, list]:
         elif rel not in system:
             unknown.setdefault(posixpath.dirname(rel), []).append((rel, manifest))
     for folder, jars in unknown.items():
-        listed = _listed([posixpath.basename(r) + (f" (manifest says {m})" if m else "") for r, m in jars])
-        out.append(_finding(
-            "JAVA-SCA-006", "low", f"Unidentified jar files committed: {folder or '.'}",
-            f"{len(jars)} jar file(s) with no Maven coordinates inside: {listed}. They were not checked against "
-            "advisories.", jars[0][0], 1, "confirm where each comes from and that it is current"))
-    return out, identified or bool(unknown), uncompared
+        listed = _listed([r + (f" (manifest says {m})" if m else "") for r, m in jars])
+        out.append(jar_finding(
+            f"Unidentified jar files committed: {folder or '.'}",
+            f"{len(jars)} jar file(s) with no Maven coordinates inside: {listed}. Their versions and known "
+            "vulnerabilities were not checked.", jars[0][0]))
+    return out, identified, uncompared
 
 
 _MAX_UNCOVERED = 100
@@ -684,27 +695,29 @@ def check(model, routes) -> list[Finding]:
     inv = sca_deps.inventory(model, texts, boot_table)
     packages, head, missing, advisory_notes = load_advisories()
     eol, eol_notes = _eol_table()
-    jars, has_jars, jar_uncompared = _jars(model, texts, packages)
+    jars, named_jars, jar_uncompared = _jars(model, texts, packages)
     found = (_vulnerable(inv, packages) + _end_of_life(model, texts, inv, eol) + _unresolved(inv, packages)
              + _moving(model, inv) + _downloads(model, texts) + jars)
     notes += eol_notes
     if inv.both:
         notes.append(f"{_listed(inv.both)}: both a Maven and a Gradle build; dependency versions and lines were "
                      "read from the Maven one only.")
-    if inv.any_dependency or has_jars or inv.boot or inv.test_deps or inv.parents:
+    if inv.any_dependency or named_jars or inv.boot or inv.test_deps or inv.parents:
         notes += advisory_notes
         text = ""
         if missing:
             text = (f"The dependencies of this project were not compared with any advisory: {missing}. This is not "
                     "a clean result.")
+            if jar_uncompared:
+                text += f" Libraries named inside committed jars: {_listed(jar_uncompared)}."
         else:
             parts = _not_covered(model, inv, packages, jar_uncompared)
             if parts:
                 text = f"{' '.join(parts)} This is not a clean result. {head}"
         if text:
             builds = [m.build_file for m in model.modules if m.build_file and not in_tests(m.build_file)]
-            anchor = builds[0] if builds else next((f for f in model.all_files if f.lower().endswith(".jar")),
-                                                   inv.deps[0].file if inv.deps else ".")
+            jar = next((f for f in model.all_files if f.lower().endswith(".jar") and not not_counted(f)), "")
+            anchor = builds[0] if builds else inv.deps[0].file if inv.deps else posixpath.dirname(jar) or "."
             # one finding per place: what a module could not resolve at the same line is said here
             for f in [f for f in found if f.check_id == "JAVA-SCA-003" and (f.file, f.line) == (anchor, 1)]:
                 found.remove(f)

@@ -9,7 +9,7 @@ import zipfile
 import pytest
 
 import main
-from checks.javaengine import maven_version, sca
+from checks.javaengine import jar_files, maven_version, sca
 from tests.javaengine_util import fresh_model, write_tree
 from tools import refresh_java_advisories, refresh_java_boot_versions
 
@@ -318,8 +318,10 @@ def test_jars(tmp_path, table):
     found, _ = scan(tmp_path, {"pom.xml": text})
     assert [(f.file, f.confidence) for f in of(found, 1)] == [("lib/known.jar", None)]
     got = {f.file: f for f in of(found, 6)}
-    assert set(got) == {"pom.xml", "lib/broken.jar"}
-    assert "2 jar file(s)" in got["lib/broken.jar"].description and "Thing 3" in got["lib/broken.jar"].description
+    assert set(got) == {"pom.xml", "lib"}                         # the folder: a jar is never quoted
+    assert "2 jar file(s)" in got["lib"].description and "Thing 3" in got["lib"].description
+    assert "lib/mystery.jar" in got["lib"].description
+    assert "versions and known vulnerabilities were not checked" in got["lib"].description
     assert all(f.confidence == "REVIEW" for f in got.values())
 
 
@@ -569,16 +571,94 @@ def test_unreadable_build_is_named_when_there_is_data(tmp_path, table):
     assert "could not be read" in of(found, 3)[0].description
 
 
-@pytest.mark.parametrize("files", [
-    {"build.gradle": gradle("implementation 'org.example:lib:1.0'")},
-    {},
-])
-def test_gradle_or_jars_only_say_there_is_no_data(tmp_path, files):
-    if not files:
-        jar(tmp_path / "app/lib/x.jar", {"a": "b"})
-    found, model = scan(tmp_path, files)
+def test_gradle_says_there_is_no_data(tmp_path):
+    found, model = scan(tmp_path, {"build.gradle": gradle("implementation 'org.example:lib:1.0'")})
     assert sca.NO_DATA in model.notes
     assert [f for f in of(found, 3) if f.title == "Known vulnerabilities were not checked"]
+
+
+def test_unidentified_jars_are_said_once(tmp_path):
+    jar(tmp_path / "app/lib/x.jar", {"a": "b"})
+    found, _ = scan(tmp_path, {})
+    assert [f.check_id for f in found] == ["JAVA-SCA-006"]
+    assert "known vulnerabilities were not checked" in found[0].description
+
+
+def test_a_jar_that_names_its_library_is_named_without_data(tmp_path):
+    jar(tmp_path / "app/lib/x.jar", {"META-INF/maven/org.example/lib/pom.properties":
+                                     "groupId=org.example\nartifactId=lib\nversion=1.0\n"})
+    found, model = scan(tmp_path, {})
+    assert sca.NO_DATA in model.notes and "org.example:lib 1.0 (lib/x.jar)" in of(found, 3)[0].description
+
+
+# -- the line for jar files ----------------------------------------------------------------------------------------
+def whole_scan(tmp_path, monkeypatch, capsys, *extra):
+    out, page = tmp_path / "out.json", tmp_path / "out.html"
+    monkeypatch.setattr(sys, "argv", ["main.py", str(tmp_path / "app"), "--json", str(out), "--html", str(page),
+                                      *extra])
+    main.main()
+    return capsys.readouterr().out, json.loads(out.read_text(encoding="utf-8")), page.read_text(encoding="utf-8")
+
+
+def binary_jar(path):
+    jar(path, {"a": "b"})
+    path.write_bytes(b"PK-MARKER-IN-A-JAR\n" + path.read_bytes())
+
+
+@pytest.mark.parametrize("files", [{}, {"app.py": "print(1)\n", "requirements.txt": "flask\n"}])
+def test_a_project_with_only_jars_says_so_everywhere(tmp_path, monkeypatch, capsys, files):
+    write_tree(tmp_path / "app", files)
+    (tmp_path / "app").mkdir(exist_ok=True)
+    for i in range(7):
+        binary_jar(tmp_path / f"app/lib/l{i}.jar")
+    for rel in ("gradle/wrapper/gradle-wrapper.jar", ".mvn/wrapper/maven-wrapper.jar", "node_modules/x/n.jar",
+                "vendor/v.jar", "tests/t.jar"):
+        binary_jar(tmp_path / "app" / rel)
+    opened = []
+    real = zipfile.ZipFile.__init__
+    monkeypatch.setattr(zipfile.ZipFile, "__init__", lambda self, *a, **k: (opened.append(a), real(self, *a, **k))[1])
+    console, data, page = whole_scan(tmp_path, monkeypatch, capsys)
+    (f,) = [f for r in data for f in r["findings"] if f["check_id"] == "JAVA-SCA-006"]
+    assert f["description"].startswith("7 jar file(s) in this project: lib/l0.jar")
+    assert "and 2 more" in f["description"] and f["file"] == "lib" and f["owasp"]
+    for text in (console, page):
+        assert "7 jar file(s)" in text and "were not checked" in text and "PK-MARKER" not in text
+    assert not opened
+
+
+def test_jars_in_a_java_project_are_not_quoted_in_the_report(tmp_path, monkeypatch, capsys):
+    write_tree(tmp_path / "app", {"pom.xml": pom()})
+    binary_jar(tmp_path / "app/src/main/webapp/WEB-INF/lib/x.jar")
+    console, data, page = whole_scan(tmp_path, monkeypatch, capsys)
+    found = [f for r in data for f in r["findings"] if f["check_id"] == "JAVA-SCA-006"]
+    assert len(found) == 1 and "src/main/webapp/WEB-INF/lib/x.jar" in found[0]["description"]
+    assert "PK-MARKER" not in page and "were not checked" in console
+    assert not [r for r in data if r["framework"] == "jars"]
+
+
+def test_wrapper_jars_alone_say_nothing(tmp_path, monkeypatch, capsys):
+    binary_jar(tmp_path / "app/gradle/wrapper/gradle-wrapper.jar")
+    binary_jar(tmp_path / "app/.mvn/wrapper/maven-wrapper.jar")
+    _, data, _ = whole_scan(tmp_path, monkeypatch, capsys)
+    assert data == []
+
+
+def test_forced_java_on_only_jars_still_says_so(tmp_path, monkeypatch, capsys):
+    binary_jar(tmp_path / "app/x.jar")
+    _, data, _ = whole_scan(tmp_path, monkeypatch, capsys, "--language", "java")
+    assert [f["check_id"] for r in data for f in r["findings"] if f["check_id"] == "JAVA-SCA-006"]
+
+
+@pytest.mark.parametrize("files", [
+    {"pom.xml": pom(dep("org.example", "lib", "1.0")), "src/main/java/A.java": "class A { }\n"},
+    {"app.py": "from flask import Flask\napp = Flask(__name__)\n", "requirements.txt": "flask==3.0.0\n"},
+])
+def test_a_project_without_jars_is_scanned_as_before(tmp_path, monkeypatch, capsys, files):
+    write_tree(tmp_path / "app", files)
+    _, with_step, _ = whole_scan(tmp_path, monkeypatch, capsys)
+    monkeypatch.setattr(jar_files, "not_checked", lambda target: None)
+    _, without_step, _ = whole_scan(tmp_path, monkeypatch, capsys)
+    assert with_step == without_step
 
 
 def test_lockfile_makes_a_dynamic_version_review(tmp_path):

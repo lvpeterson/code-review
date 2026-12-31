@@ -355,7 +355,7 @@ Dockerfiles and the jar files in the tree. Nothing is run or downloaded.
 | JAVA-SCA-003 | Versions that could not be checked, one per module (also ranges and dynamic versions); and one per scan that names what was not compared: everything while there is no advisory data, else packages the data does not cover, test dependencies and parent POMs from outside | always |
 | JAVA-SCA-004 | Dynamic versions (`1.+`, `LATEST`, version ranges) and outside `SNAPSHOT`s | the build is itself a `SNAPSHOT`, a lockfile exists, or the declaration may not apply |
 | JAVA-SCA-005 | A repository, applied script or wrapper download over `http://` (not localhost) | the address comes from `gradle.properties`; `allowInsecureProtocol` with an address that is not read; `mavenLocal()`; a wrapper with no `distributionSha256Sum` (at most one) |
-| JAVA-SCA-006 | `system`-scoped dependencies and jars with no Maven coordinates, one per folder | always |
+| JAVA-SCA-006 | `system`-scoped dependencies and jars with no Maven coordinates, one per folder. In a scan where no Java analyzer ran, one line for all committed jars | always |
 
 **The advisory data ships empty.** Until it is filled, no known advisory is
 checked: the scan says so in a note and in a `JAVA-SCA-003` finding. Run
@@ -385,8 +385,11 @@ What can be missed:
 - Properties that override a version Spring Boot manages are not applied.
 - Servlet and Jakarta EE API levels, Spring Framework 6.1 and Spring Boot 4 are
   not judged for end of life.
-- Jars under build output or test folders, larger than 100 MB, or inside other
-  archives are not opened; the wrapper jars are not verified. Gradle
+- Jars under build output or test folders are neither counted nor opened; jars
+  larger than 100 MB are not opened, nor archives inside a jar. The wrapper jars
+  are not counted or verified. Where no Java analyzer ran, only the names of the
+  jars are read, and folders the scanner skips (`vendor`, `dist` and the like)
+  are not looked into. With `--language` set to another language nothing is said. Gradle
   verification metadata and Maven checksum policy are not checked.
 
 ## What's not covered at all
