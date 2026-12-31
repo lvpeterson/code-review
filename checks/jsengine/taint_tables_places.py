@@ -116,6 +116,11 @@ _REDIRECT_SINKS = [
     *_sinks(REDIRECT, "npm:next/server", "NextResponse.redirect"),
     *_sinks(REDIRECT, "npm:next/navigation", "redirect permanentRedirect"),
     Sink("global:Response.redirect", (0,), REDIRECT, "JS-REDIR-001"),
+    # what a handler returns: the rule reads which of these a redirect is made from
+    Sink("return:nestjs#url", (), REDIRECT, "JS-REDIR-001"),
+    Sink("return:nestjs", (), REDIRECT, "JS-REDIR-001"),
+    Sink("return:nextjs.server_props#redirect.destination", (), REDIRECT, "JS-REDIR-001"),
+    Sink("return:nextjs.static_props#redirect.destination", (), REDIRECT, "JS-REDIR-001"),
 ]
 
 # -- headers -------------------------------------------------------------------------

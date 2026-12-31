@@ -1087,7 +1087,49 @@ def _not_a_client(flow) -> bool:
     return False
 
 
+def _redirects(fn) -> bool:
+    """Is the method marked `@Redirect`, so that the `url` it returns is where the visitor goes?"""
+    return any(render(d.get("callee")) == "Redirect" or str((d.get("callee") or {}).get("sym")).endswith("#Redirect")
+               for d in fn.decorators)
+
+
+def _prop(scope: Scope, e: dict, name: str) -> Optional[dict]:
+    """The value written as `name` in the object `e` is."""
+    e = scope.follow(e)
+    if e.get("k") != "obj":
+        return None
+    return next((p.get("value") for p in e.get("props") or [] if p.get("key") == name), None)
+
+
+def _judge_return(model, flow) -> Optional[Verdict]:
+    """A redirect made from what the handler returns: `@Redirect` in NestJS, `redirect.destination` in Next.js."""
+    target, _, path = flow.sink.symbol.removeprefix("return:").partition("#")
+    scope = Scope(model, flow.file, flow.line)
+    unread = ("which part of the returned value holds the request data is not clear",)
+    found = None
+    for fn in scope.functions:
+        found = next((s for s in _decls(model, fn).nodes
+                      if s.get("k") == "return" and s.get("line") == flow.line and s.get("e")), None)
+        if found:
+            break
+    if target == "nestjs" and (found is None or not _redirects(fn)):
+        return None
+    if found is None:
+        return Verdict("JS-REDIR-001", "medium", unread)
+    value = scope.follow(found["e"])
+    if not path:  # a value returned whole; one written out is for the sink of its property
+        return None if value.get("k") == "obj" else Verdict("JS-REDIR-001", "medium", unread)
+    for name in path.split("."):
+        value = _prop(scope, value, name)
+        if value is None:
+            return Verdict("JS-REDIR-001", "medium", unread)
+    got = _target_of(model, scope, flow, value)
+    return None if got is None else Verdict("JS-REDIR-001", "medium", got)
+
+
 def _judge(model, flow) -> Optional[Verdict]:
+    if flow.sink.symbol.startswith("return:"):
+        return _judge_return(model, flow)
     calls = _calls_at(model, flow)
     if not calls:
         return Verdict(flow.sink.rule, _SEVERITY[flow.sink.rule], ("the call at this line could not be read",))
@@ -1304,7 +1346,9 @@ def _zip_slip(model) -> list:
 
 def _describe(flow, certain: bool, doubts: list, others: int) -> str:
     file, line, read = flow.source
-    text = f"Request data reaches {_label(flow.sink.symbol)}. Source: {read} ({file}:{line})."
+    what = "the redirect made from what the handler returns" if flow.sink.symbol.startswith("return:") \
+        else _label(flow.sink.symbol)
+    text = f"Request data reaches {what}. Source: {read} ({file}:{line})."
     if flow.steps:
         text += " Steps: " + " -> ".join(f"{step} ({f}:{n})" for f, n, step in flow.steps) + "."
     if not certain and doubts:

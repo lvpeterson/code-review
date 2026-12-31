@@ -451,3 +451,38 @@ def test_work_limit_is_listed_as_a_gap(tmp_path, js_mode, monkeypatch):
     monkeypatch.setattr(rules_places, "WORK_BUDGET", 50)
     rules_places.findings_of(model, routes, flows)
     assert any("work limit" in why for _, _, why in taint.gaps(model))
+
+
+def _nest(tmp_path, method, extra=""):
+    code = ("import { Body, Controller, Get, Query, Redirect } from '@nestjs/common';\n@Controller('a')\n"
+            "export class C {\n" + method + "\n}\n" + extra)
+    return _scan(tmp_path, {"c.ts": code}, routes_nestjs.discover)
+
+
+@pytest.mark.parametrize("method,expected", [
+    ("@Get() @Redirect()\n a(@Query('u') u: string) { return { url: u }; }", "certain"),
+    ("@Get() @Redirect('https://a.example', 302)\n a(@Query('u') u: string) { const to = { url: u };\n return to; }",
+     "certain"),
+    ("@Get() @Redirect()\n a(@Body() dto: any) { return dto; }", "review"),
+    ("@Get() a(@Query('u') u: string) { return { url: u }; }", None),
+    ("@Get() @Redirect()\n a(@Query('u') u: string) { return { url: '/users/' + u }; }", None),
+    ("@Get() @Redirect()\n a(@Query('u') u: string) { return { url: '/a', name: u }; }", None),
+])
+def test_nest_redirect_decorator(tmp_path, js_mode, method, expected):
+    _expect(_nest(tmp_path, method), "JS-REDIR-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("name,body,expected", [
+    ("getServerSideProps", "return { redirect: { destination: context.query.next, permanent: false } };", "certain"),
+    ("getServerSideProps", "const redirect = { destination: context.query.next };\nreturn { redirect };", "certain"),
+    ("getServerSideProps", "return { redirect: { destination: `/a/${context.query.id}` } };", None),
+    ("getServerSideProps", "return { props: { next: context.query.next } };", None),
+    ("getStaticProps", "return { redirect: { destination: context.params.next } };", "review"),
+])
+def test_next_props_redirect(tmp_path, js_mode, name, body, expected):
+    other = "" if name == "getServerSideProps" else "export async function getStaticPaths() { return { paths: [] }; }\n"
+    page = (f"export async function {name}(context) {{\n{body}\n}}\n{other}"
+            "export default function P() { return null; }\n")
+    found = _scan(tmp_path, {"pages/a.js": page, "package.json": '{"dependencies": {"next": "15.0.0"}}'},
+                  routes_nextjs.discover)
+    _expect(found, "JS-REDIR-001", expected, js_mode)
