@@ -68,19 +68,85 @@ def _unwrap(e):
     return e
 
 
+def _key(e) -> str | None:
+    """The variable an expression names: `x` or `this.x`."""
+    if isinstance(e, dict):
+        if e.get("k") == "name":
+            return e.get("id")
+        if e.get("k") == "field" and (e.get("obj") or {}).get("k") == "this":
+            return e.get("name")
+    return None
+
+
+class _Index:
+    """One walk over a body, so that each of many sites in it is answered without walking it again."""
+
+    def __init__(self, body) -> None:
+        self.held: dict[int, tuple[str | None, bool]] = {}      # expression -> (variable, is a local)
+        self.inits: dict[str, list] = {}                        # local -> what it starts with
+        self.made: dict[str, list] = {}                         # factory variable -> products of it
+        self.on: dict[str, list] = {}                           # variable a call chain starts at -> calls
+        self.given: dict[str, list] = {}                        # variable handed over -> (node, position)
+        self.returned: set = set()                              # names and ids of returned expressions
+        self.chain: dict[int, list] = {}                        # receiver node -> calls made on it
+        self.order: dict[int, int] = {}
+        declared = {p.name for p in body.m.params}
+        assigns = []
+        for n in sites.walk(body.m.body):
+            k = n.get("k")
+            self.order[id(n)] = len(self.order)
+            if k == "local":
+                declared.add(n.get("name"))
+                value = _unwrap(n.get("init"))
+                if n.get("init"):
+                    self.inits.setdefault(n.get("name"), []).append(n["init"])
+                if value is not None:
+                    self.held.setdefault(id(value), (n.get("name"), True))
+                    self._product(n.get("name"), value)
+            elif k == "assign":
+                value, target = _unwrap(n.get("value")), n.get("target") or {}
+                name = target.get("id") if target.get("k") == "name" else target.get("name")
+                if value is not None:
+                    assigns.append((value, name))
+                    self._product(name, value)
+            elif k == "return" and n.get("e") is not None:
+                value = _unwrap(n["e"])
+                self.returned.add(_key(value) or id(value))
+            elif k in ("call", "new"):
+                if k == "call":
+                    obj = n.get("obj")
+                    name = _key(_root(obj))
+                    if name:
+                        self.on.setdefault(name, []).append(n)
+                    while isinstance(obj, dict) and obj.get("k") in ("call", "new", "cast"):
+                        self.chain.setdefault(id(obj), []).append(n)
+                        obj = obj.get("obj") if obj.get("k") == "call" else obj.get("e")
+                for i, a in enumerate(n.get("args") or []):
+                    if _key(a):
+                        self.given.setdefault(_key(a), []).append((n, i))
+        for value, name in assigns:
+            self.held.setdefault(id(value), (name, name in declared))
+
+    def _product(self, name, value) -> None:
+        if isinstance(value, dict) and value.get("k") == "call" and value.get("name") in _PRODUCTS:
+            root = _key(_root(value))
+            if root:
+                self.made.setdefault(root, []).append(name)
+
+
+def _index(body) -> _Index:
+    found = getattr(body, "parsers_index", None)
+    if found is None:
+        found = body.parsers_index = _Index(body)
+    return found
+
+
 def _holder(body, node) -> tuple[str | None, bool]:
     """(variable the expression `node` is stored in, it is a field)."""
     if body.m.name.startswith("<field "):
         return body.m.name[7:-1], True
-    for n in sites.walk(body.m.body):
-        if n.get("k") == "local" and _unwrap(n.get("init")) is node:
-            return n.get("name"), False
-        if n.get("k") == "assign" and _unwrap(n.get("value")) is node:
-            target = n.get("target") or {}
-            name = target.get("id") if target.get("k") == "name" else target.get("name")
-            local = any(x.get("k") == "local" and x.get("name") == name for x in sites.walk(body.m.body))
-            return name, not local and name not in {p.name for p in body.m.params}
-    return None, False
+    name, local = _index(body).held.get(id(node), (None, True))
+    return name, name is not None and not local
 
 
 def _scope(model, body, is_field: bool) -> list:
@@ -92,19 +158,27 @@ def _scope(model, body, is_field: bool) -> list:
 
 def _classpath(e, scope) -> bool:
     """A resource the application ships."""
+    return _built_from(e, scope, lambda n: n.get("k") == "call" and n.get("name") in ("getResourceAsStream", "getResource")
+                       or n.get("k") == "new" and (n.get("type") or "").endswith("ClassPathResource"))
+
+
+def _local_file(e, scope) -> bool:
+    return _built_from(e, scope, lambda n: n.get("k") == "call" and n.get("name") == "newInputStream"
+                       or n.get("k") == "new" and (n.get("type") or "").endswith("FileInputStream"))
+
+
+def _built_from(e, scope, wanted) -> bool:
+    """A node `wanted` accepts is in `e` or in what a local it names starts with."""
     seen: set[str] = set()
     stack = [e]
     while stack:
         n = stack.pop()
         if isinstance(n, dict):
-            if n.get("k") == "call" and n.get("name") in ("getResourceAsStream", "getResource"):
-                return True
-            if n.get("k") == "new" and (n.get("type") or "").endswith("ClassPathResource"):
+            if wanted(n):
                 return True
             if n.get("k") == "name" and n.get("id") not in seen:
                 seen.add(n.get("id"))
-                stack += [x.get("init") for b in scope for x in sites.walk(b.m.body)
-                          if x.get("k") == "local" and x.get("name") == n.get("id") and x.get("init")]
+                stack += [x for b in scope for x in _index(b).inits.get(n.get("id"), ())]
             stack += [v for v in n.values() if isinstance(v, (dict, list))]
         elif isinstance(n, list):
             stack += n
@@ -183,47 +257,57 @@ class _Use:
 def _collect(model, scope: list, name: str, use: _Use, depth: int) -> None:
     names = {name}
     for body in scope:          # builders and parsers made from the factory, and builders of builders
-        for n in sites.walk(body.m.body):
-            made = _unwrap(n.get("init") if n.get("k") == "local" else n.get("value") if n.get("k") == "assign" else None)
-            if isinstance(made, dict) and made.get("k") == "call" and made.get("name") in _PRODUCTS \
-                    and any(_is_name(_root(made), x) for x in names):
-                target = n.get("target") or {}
-                names.add(n.get("name") or target.get("id") or target.get("name"))
+        todo = list(names)
+        while todo:
+            for made in _index(body).made.get(todo.pop(), ()):
+                if made not in names:
+                    names.add(made)
+                    todo.append(made)
     for body in scope:
-        for n in sites.walk(body.m.body):
+        index = _index(body)
+        if names & index.returned:
+            use.escapes = True
+        mine_calls = {id(n): n for x in names for n in index.on.get(x, ())}
+        handed: dict[int, list] = {}
+        nodes = dict(mine_calls)
+        for x in names:
+            for n, i in index.given.get(x, ()):
+                nodes[id(n)] = n
+                handed.setdefault(id(n), []).append(i)
+        for key, n in sorted(nodes.items(), key=lambda kv: index.order[kv[0]]):
             k = n.get("k")
-            if k == "return" and _unwrap(n.get("e")) is not None and any(_is_name(_unwrap(n["e"]), x) for x in names):
-                use.escapes = True
-            if k not in ("call", "new"):
-                continue
-            mine = k == "call" and any(_is_name(_root(n.get("obj")), x) for x in names)
+            mine = key in mine_calls
             if mine and n.get("name") in _SETTERS:
                 if n["name"] == "setExpandEntityReferences" or n["name"] == "setExpandEntities":
                     continue        # does not stop entities from being read
                 if n["name"] in ("setEntityResolver", "setXMLResolver", "setResourceResolver", "setURIResolver"):
                     use.unknown = f"a custom resolver is set ({n['name']}); check that it refuses external entities"
                     continue
-                key, value = _setting(model, body, n)
-                if not key:
+                setting, value = _setting(model, body, n)
+                if not setting:
                     use.unknown = "a parser setting with a name that could not be read is applied"
-                use.settings.add((key, value))
+                use.settings.add((setting, value))
             elif mine and n.get("name") in _PARSES:
                 use.parses.append((body, n))
-            for i, a in enumerate(n.get("args") or []):
-                if not any(_is_name(a, x) for x in names):
-                    continue
+            for i in sorted(handed.get(key, ())):
                 if mine or n.get("name") in ("StAXSource",):
                     continue
                 targets = model.index.resolve_call(body.f, body.t, body.m, n) if k == "call" else []
                 helpers = [(owner, m) for owner, m in targets if m.body is not None and i < len(m.params)]
                 if helpers and depth < 3:
                     for owner, m in helpers:
-                        inner = [b for b in sites.bodies(model) if b.m is m]
-                        _collect(model, inner, m.params[i].name, use, depth + 1)
+                        _collect(model, _bodies_of(model, m), m.params[i].name, use, depth + 1)
                 elif k == "new" or n.get("name") in _PARSES:
                     use.parses.append((body, n))
                 else:
                     use.unknown = f"it is handed to {n.get('name')}(...), which could not be read"
+
+
+def _bodies_of(model, m) -> list:
+    cached = model.cache.get("parsers_bodies")
+    if cached is None:
+        cached = model.cache["parsers_bodies"] = {id(b.m): [b] for b in sites.bodies(model)}
+    return cached.get(id(m), [])
 
 
 def _parsed(scope, kind: str, parses: list, tainted: dict) -> list:
@@ -236,8 +320,7 @@ def _parsed(scope, kind: str, parses: list, tainted: dict) -> list:
         if kind == "transform" and name == "transform":
             source = args[0]
             if source.get("k") == "name":
-                source = next((x.get("init") for x in sites.walk(body.m.body)
-                               if x.get("name") == source.get("id") and x.get("init")), source)
+                source = next(iter(_index(body).inits.get(source.get("id"), ())), source)
             if (source.get("type") or "").endswith("DOMSource"):
                 continue
         if _classpath(args[0], scope) and (body.f.path, node.get("line", 0), "xml") not in tainted:
@@ -309,15 +392,18 @@ _GADGETS = ("Deserializing data an attacker controls can run code through classe
 
 def _calls_on(scope, site, name: str | None, wanted: tuple) -> list:
     """Calls of `wanted` on the object `site` creates."""
-    out = [(c.body, c.node) for b in scope for c in b.calls
-           if c.node["k"] == "call" and c.name in wanted
-           and (_starts_at(c.node.get("obj"), site.node) or name and _is_name(_root(c.node.get("obj")), name))]
+    out = []
+    for b in scope:
+        index = _index(b)
+        found = {id(n): n for n in [*index.chain.get(id(site.node), ()), *(index.on.get(name, ()) if name else ())]
+                 if n.get("name") in wanted}
+        out += [(b, n) for _, n in sorted(found.items(), key=lambda kv: index.order[kv[0]])]
     return out
 
 
 def _returned(body, site, name) -> bool:
-    return any(n.get("k") == "return" and (_unwrap(n.get("e")) is site.node or name and _is_name(_unwrap(n.get("e")), name))
-               for n in sites.walk(body.m.body))
+    returned = _index(body).returned
+    return id(site.node) in returned or bool(name) and name in returned
 
 
 def _deser(model, tainted: dict) -> list:
@@ -356,10 +442,23 @@ def _deser(model, tainted: dict) -> list:
         review = "check where the stream comes from: a file or a queue others can write to is as dangerous"
         if own or filtered:
             review = "a serialization filter is set; check that it allows only the expected classes"
+        file = bool(site.args) and _local_file(site.args[0], scope)
+        if file and not (own or filtered):
+            review = ("the stream is a local file (request input may choose which); check who can write the files "
+                      "it reads")
         for body, node in reads:
-            add(site.name, body, node, reached(body, node) and not (own or filtered), review)
+            add(site.name, body, node, reached(body, node) and not (own or filtered or file), review)
         if not reads and _returned(site.body, site, name):
             add(site.name, site.body, site.node, False, "the stream is handed out; check who reads objects from it")
+    own_streams = {t.name for f in model.files for t in iter_types(f)
+                   if any(x.partition("<")[0].rsplit(".", 1)[-1] == "ObjectInputStream" for x in t.extends)}
+    for site, name, scope in created(*sorted(own_streams)):
+        if site.args and _classpath(site.args[0], scope):
+            continue
+        for body, node in _calls_on(scope, site, name, ("readObject", "readUnshared")):
+            add(site.name, body, node, False,
+                "this project subclass of ObjectInputStream may limit the classes; check that it allows only the "
+                "expected ones (a list of refused classes can be bypassed)")
     for site in sites.sites(model, "deserialize"):
         if site.on(*_SERIALIZATION) and not (site.args and _classpath(site.args[0], [site.body])):
             add("SerializationUtils.deserialize", site.body, site.node, reached(site.body, site.node),
@@ -476,7 +575,9 @@ def _templates(model) -> list[tuple[str, str]]:
             if path.stat().st_size > _MAX_TEMPLATE:
                 model.notes.append(f"{rel} is too large to read as a template; it was not checked")
                 continue
-            out.append((rel, path.read_text(encoding="utf-8", errors="replace")))
+            text = path.read_text(encoding="utf-8", errors="replace")
+            markers = _COMMENTS.get(path.suffix)
+            out.append((rel, _uncommented(text, *markers) if markers else text))
         except OSError:
             model.notes.append(f"{rel} could not be read; it was not checked as a template")
     return out
@@ -489,6 +590,42 @@ _VELOCITY = re.compile(r"\$!?\{?([A-Za-z_]\w*)")
 _FIXED = re.compile(r"^\s*(?:#\{|'[^']*'\s*$|_csrf\b|\$\{\s*_csrf\b|pageContext\.request\.contextPath|"
                     r"request\.getContextPath\(\)|fn:escapeXml\(|fn:length\()")
 _ROOT_NAME = re.compile(r"\$\{\s*([A-Za-z_]\w*)")
+# A JSP tag that writes nothing of its attributes, or writes them escaped.
+_QUIET_TAGS = frozenset({"c:if", "c:when", "c:set", "c:foreach", "c:fortokens", "c:out"})
+_EL = re.compile(r"\$\{[^{}\n]*\}")
+_TAG_NAME = re.compile(r"<([A-Za-z][\w-]*:[\w-]+)")
+# The expression does something with the request value before it is written.
+_CHANGED = re.compile(r"(?i)==|!=|\?|[<>]|\b(?:eq|ne|empty|not)\b|escape|encode|sanitiz|clean|parse|equals|length|"
+                      r"contains|size")
+_COMMENTS = {".jsp": ("<%--", "--%>"), ".jspf": ("<%--", "--%>"), ".ftl": ("<#--", "-->"), ".ftlh": ("<#--", "-->"),
+             ".html": ("<!--", "-->"), ".htm": ("<!--", "-->"), ".xhtml": ("<!--", "-->")}
+
+
+def _uncommented(text: str, opening: str, closing: str) -> str:
+    """`text` with the comments blanked, line numbers kept. `<!--/*/` is Thymeleaf code, not a comment."""
+    out, at = [], 0
+    while True:
+        start = text.find(opening, at)
+        end = text.find(closing, start + len(opening)) if start >= 0 else -1
+        if end < 0:
+            out.append(text[at:])
+            return "".join(out)
+        end += len(closing)
+        out.append(text[at:start])
+        out.append(text[start:end] if text.startswith("<!--/*/", start) else "\n" * text.count("\n", start, end))
+        at = end
+
+
+def _jsp_tag(text: str, at: int) -> str:
+    """The tag library tag whose attributes hold position `at`, or ""."""
+    window = _EL.sub("", text[max(0, at - 500):at])
+    start = window.rfind("<")
+    if start < 0 or ">" in window[start:]:
+        return ""
+    found = _TAG_NAME.match(window, start)
+    return found.group(1).lower() if found else ""
+
+
 _PUTS = frozenset({"addAttribute", "addObject", "setAttribute", "put"})
 _HOLDERS = ("Model", "ModelMap", "ModelAndView", "HttpServletRequest", "ServletRequest", "HttpSession", "Map")
 
@@ -566,23 +703,28 @@ def _xss(model, templates: list, tainted: dict) -> list:
         else:
             pattern, engine = _THYMELEAF, "Thymeleaf"
         review: list[tuple[int, str]] = []
+        verdicts: dict[str, str] = {}
+        offset = 0
         for number, line in enumerate(text.split("\n"), 1):
+            begin, offset = offset, offset + len(line) + 1
             if len(line) > 2000:
                 continue
             for m in pattern.finditer(line):
                 expr = next((g for g in m.groups() if g is not None), m.group(0)).strip()
-                if _FIXED.match(expr) or engine == "JSP" and m.group(0).startswith("${") \
-                        and "<c:out" in line[max(0, m.start() - 80):m.start()] and 'escapeXml="false"' not in line:
+                tag = _jsp_tag(text, begin + m.start()) if engine == "JSP" and m.group(0).startswith("${") else ""
+                if _FIXED.match(expr) or tag in _QUIET_TAGS:
                     continue
                 if engine == "Velocity" and (expr.startswith(("esc", "foreach")) or "$esc." in line):
                     continue
-                if engine == "JSP" and re.search(r"request\.getParameter|\bparam\.|\bparam\[|\bheader\.", expr):
-                    verdict = "certain"
+                if engine == "JSP" and re.search(r"request\.getParameter|(?<![.\w])(?:param\.|param\[|header\.)", expr):
+                    verdict = "review" if tag or _CHANGED.search(expr) else "certain"
                 else:
                     name = _ROOT_NAME.search(m.group(0) if engine == "JSP" else expr)
                     root = name.group(1) if name else expr if engine == "Velocity" else \
                         re.split(r"\W", expr)[0]
-                    verdict = _verdict(model, linked.get(root, []), tainted)
+                    if root not in verdicts:
+                        verdicts[root] = _verdict(model, linked.get(root, []), tainted)
+                    verdict = verdicts[root]
                 if verdict == "certain":
                     out.append(_finding(
                         "JAVA-XSS-002", "high", f"Unescaped {engine} output of request input",
@@ -611,6 +753,7 @@ _DYNAMIC = re.compile(r"(?i)^(?:https?:)?//(?:fonts\.googleapis|fonts\.gstatic|w
 def _sri(templates: list) -> list:
     out = []
     for path, text in templates:
+        text = _uncommented(text, "<!--", "-->")        # a browser loads nothing from a comment
         found: list[tuple[int, str]] = []
         for m in _TAG.finditer(text):
             tag = m.group(0)

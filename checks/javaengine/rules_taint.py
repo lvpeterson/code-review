@@ -161,6 +161,21 @@ def _file_imports(model, file: str) -> list[str]:
     return f.imports if f is not None else []
 
 
+_CONTEXTS = ("SimpleEvaluationContext", "StandardEvaluationContext")
+
+
+def _contexts(model, file: str, line: int) -> set[str]:
+    """The evaluation context types the method holding `line` names."""
+    found = model.cache.get("spel_contexts")
+    if found is None:
+        found = model.cache["spel_contexts"] = {}
+        for body in sites.bodies(model):
+            words = {w for n in sites.walk(body.m.body) for v in n.values() if isinstance(v, str)
+                     for w in _CONTEXTS if v.endswith(w)}
+            found.setdefault(body.f.path, []).append((body.m.line, body.m.end_line, words))
+    return set().union(*(w for first, last, w in found.get(file, ()) if first <= line <= last))
+
+
 def _uses_thymeleaf(model, file: str) -> bool:
     return any("thymeleaf" in artifact for _, artifact, _ in model.module_of(file).effective_dependencies)
 
@@ -169,12 +184,12 @@ def _adjust(model, hit):
     """What only the whole project can tell about a hit."""
     sink = hit.sink
     if sink.rule == "JAVA-INJ-004":
-        imports = _file_imports(model, hit.file)
-        if any(i.endswith(".SimpleEvaluationContext") for i in imports) \
-                and not any(i.endswith(".StandardEvaluationContext") for i in imports):
+        used = _contexts(model, hit.file, hit.line) \
+            or {i.rsplit(".", 1)[-1] for i in _file_imports(model, hit.file) if i.endswith(_CONTEXTS)}
+        if used == {"SimpleEvaluationContext"}:
             return replace(hit, sink=replace(sink, severity="medium", review=(
-                "this file uses SimpleEvaluationContext, which stops most code execution; check that it is "
-                "the context used here")))
+                "SimpleEvaluationContext is used here, which stops most code execution; check that this "
+                "expression is only evaluated with it")))
     if sink.rule == "JAVA-INJ-005" and sink.cls == "view" and not sink.review \
             and not _uses_thymeleaf(model, hit.file):
         return replace(hit, sink=replace(sink, review=(

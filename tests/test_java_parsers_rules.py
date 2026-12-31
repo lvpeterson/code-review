@@ -211,3 +211,86 @@ def test_cdn_tags(tmp_path):
     got = [f for f in found if f.check_id == "JAVA-INT-001"]
     assert [(f.line, f.confidence) for f in got] == [(1, None)]
     assert "c.css" in got[0].description and "b.js" not in got[0].description
+
+
+def xss_rows(found):
+    return sorted((f.file.rsplit("/", 1)[-1], f.line, f.confidence or "") for f in found
+                  if f.check_id in ("JAVA-XSS-002", "JAVA-INT-001"))
+
+
+def test_jsp_certain_only_where_the_request_value_itself_is_written(tmp_path):
+    jsp = ('<c:if test="${param.q == \'x\'}">y</c:if>\n'
+           '<c:set var="a" value="${a > 1 ? param.q : 0}"/>\n'
+           '<c:out value="1"/> <input value="${param.q}">\n'
+           '${param.q == "1" ? "checked" : ""}\n'
+           '<%= StringEscapeUtils.escapeHtml4(request.getParameter("a")) %>\n'
+           '<%-- ${param.q} --%>\n'
+           '<my:tag v="${param.q}"/>\n'
+           '${row.param.name}\n'
+           '<c:out value="${param.q}"/> <c:out value="${a}" default="${param.d}"/>\n')
+    found = run(tmp_path, {"src/main/webapp/a.jsp": jsp})
+    assert xss_rows(found) == [("a.jsp", 3, ""), ("a.jsp", 4, "REVIEW")]      # one REVIEW per file
+    review = next(f for f in found if f.confidence).description
+    assert all(f"line {n}:" in review for n in (4, 5, 7, 8)) and "line 1:" not in review and "line 6:" not in review
+
+
+def test_commented_out_page_parts_are_not_read(tmp_path):
+    page = ('<!-- <p th:utext="${x}"></p> -->\n<!--\n<script src="https://cdn.example.com/a.js"></script>\n-->\n'
+            '<!--/*/ <p th:utext="${y}"></p> /*/-->\n')
+    found = run(tmp_path, {TPL + "b.html": page, TPL + "f.ftlh": "<#-- ${a?no_esc} -->\n",
+                           "src/main/webapp/c.jsp": '<!-- <script src="https://cdn.example.com/a.js"></script> -->\n'})
+    assert xss_rows(found) == [("b.html", 5, "REVIEW")]
+
+
+def test_object_stream_over_a_local_file_is_review_even_when_input_names_it(tmp_path):
+    text = java('''
+  @GetMapping("/a") void a(@RequestParam String n) throws Exception {
+    new ObjectInputStream(new FileInputStream("/data/" + n)).readObject(); }
+  @GetMapping("/b") void b(@RequestParam String n) throws Exception {
+    InputStream s = Files.newInputStream(Path.of("/data", n));
+    ObjectInputStream o = new ObjectInputStream(s);
+    o.readObject(); }
+''', imports="import java.io.*;\nimport java.nio.file.*;\n")
+    found = run(tmp_path, {SRC + "C.java": text})
+    assert rules(found, "JAVA-DESER-001") == at(text, [
+        ('"/data/" + n', "medium", "REVIEW"), ("o.readObject", "medium", "REVIEW")])
+
+
+def test_an_older_finding_goes_only_when_the_new_one_says_as_much(tmp_path):
+    from core.models import Finding
+    from languages.java import spring_combined as S
+
+    def one(check_id, severity, text, line=3, confidence=None):
+        return Finding(check_id=check_id, severity=severity, title="t", description=text, file="C.java",
+                       line=line, route=None, confidence=confidence)
+
+    def kept(old, new):
+        return [f.check_id for f in S._carry([old], None, [new])]
+
+    old = one("REDIRECT-001", "low", "")
+    assert kept(old, one("JAVA-REDIR-001", "medium", "")) == []
+    assert kept(old, one("JAVA-REDIR-001", "medium", "", line=4)) == ["REDIRECT-001"]
+    assert kept(old, one("JAVA-REDIR-001", "medium", "", confidence="REVIEW")) == ["REDIRECT-001"]
+    assert kept(one("DESER-001", "high", ""), one("JAVA-DESER-001", "medium", "")) == ["DESER-001"]
+    both = one("VALID-002", "medium", "")
+    both.title = "@RequestBody param(s) a, b missing @Valid -- can't cascade into field constraints"
+    assert kept(both, one("JAVA-VALID-001", "medium", "a (Dto) declares constraints, but the parameter has no @Valid")) \
+        == ["VALID-002"]
+    assert kept(both, one("JAVA-VALID-001", "medium", "a (Dto), b (Dto) declares constraints, but the parameter has "
+                                                      "no @Valid")) == []
+    params = one("VALID-001", "medium", "")
+    params.title = "Constraint annotation(s) on body, id are not enforced -- controller isn't @Validated"
+    assert kept(params, one("JAVA-VALID-001", "medium", "Constraints on id need @Validated on the class")) \
+        == ["VALID-001"]
+    assert kept(params, one("JAVA-VALID-001", "medium", "Constraints on body, id need @Validated on the class")) == []
+
+
+def test_a_project_subclass_of_object_input_stream_is_review(tmp_path):
+    safe = HEAD + "import java.io.*;\npublic class Safe extends ObjectInputStream { Safe(InputStream s) {} }\n"
+    text = java("""
+  void a(InputStream s) throws Exception {
+    Safe in = new Safe(s);
+    in.readObject(); }
+""", imports="import java.io.*;\n")
+    found = run(tmp_path, {SRC + "C.java": text, SRC + "Safe.java": safe})
+    assert rules(found, "JAVA-DESER-001") == at(text, [("in.readObject", "medium", "REVIEW")])

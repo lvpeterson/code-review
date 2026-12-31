@@ -37,7 +37,8 @@ older checks run without a web layer too. Each route is listed by one analyzer.
 - **Replaced**: AUTH-001 by `JAVA-AUTHZ-001` and AUTH-002 by `JAVA-AUTHZ-003`.
   CMD-001, PATH-001, SSRF-001 and SQLI-001 only where the engine reports the
   same kind of flaw on the same line. REDIRECT-001, DESER-001 and VALID-001/002
-  only where the engine finding on that line is also as certain and severe.
+  only where the engine finding on that line is also as certain and severe
+  (VALID: and names every parameter the older one names).
 - **Unreadable files**: the older parser does not know newer syntax (`switch`
   expressions, text blocks and so on). Each such file gets one
   `JAVA-PARSE-002` REVIEW finding naming the checks that did not run on it. If
@@ -340,7 +341,7 @@ high may be right.
 |---|---|---|---|
 | `JAVA-REDIR-001` | `sendRedirect`, `redirect:` view names, `RedirectView`, `Location` headers, `ResponseEntity.status(3xx).location`, JAX-RS `seeOther` | a condition in the method tests the value; a configured base comes first; the flow is partly unread | a target that starts with constant text naming a host or a path (`/x...`) is taken as safe, also when the constant sits in a helper's caller |
 | `JAVA-INJ-002` | `JpaSort.unsafe`, PageHelper and MyBatis-Plus order calls, a `Sort`/`Pageable` handed to a native query | the sort object comes from a caller other than the handler | column names passed to other query builders |
-| `JAVA-INJ-004` | SpEL, OGNL, MVEL, JEXL, EL, `ScriptEngine`, Groovy | `SimpleEvaluationContext` is the only context in the file | expression libraries not listed |
+| `JAVA-INJ-004` | SpEL, OGNL, MVEL, JEXL, EL, `ScriptEngine`, Groovy | `SimpleEvaluationContext` is the only context in the method (else in the imports) | expression libraries not listed |
 | `JAVA-INJ-005` | templates built from input (FreeMarker, Velocity, Handlebars, Pebble) and view names from input | `TemplateEngine.process` (name or template); no Thymeleaf in the module; a helper builds the name | a view name returned by a method outside the controller |
 | `JAVA-INJ-006/007` | LDAP base and filter, XPath text, JNDI names | a condition tests the value | a JNDI name after a constant `java:` or host prefix is taken as safe |
 | `JAVA-INJ-008` | request input in a response header (low) | always: containers reject CR and LF | |
@@ -349,6 +350,9 @@ high may be right.
 A condition on another variable or in another method than the sink does not lower
 these to REVIEW. `ALLOWED.contains(value)` on a constant collection settles
 redirects, view names, templates and JNDI names.
+
+Not checked: cookie values handed to `addCookie`, `ResponseEntity` headers other than `Location`, and a
+returned `ResponseEntity<?>` or `ResponseEntity<Object>` body (XSS).
 
 ## Parsers, templates, validation and page tags
 
@@ -362,7 +366,8 @@ redirects, view names, templates and JNDI names.
 - **`JAVA-DESER-001`**: Java serialization, `XMLDecoder`, Hessian, SnakeYAML
   before 2.0, XStream before 1.4.18 or open to all types, Kryo without
   registration, Jackson default typing and `@JsonTypeInfo` class names, Spring
-  remoting exporters. REVIEW: the input is not followed to request data, a
+  remoting exporters. REVIEW: the input is not followed to request data or is
+  a local file, a
   filter is set, the library version cannot be read. Missed: deserializers
   inside other libraries (caches, queues, remoting).
 - **`JAVA-XSS-002`**: unescaped output in Thymeleaf, JSP, FreeMarker and
@@ -370,7 +375,10 @@ redirects, view names, templates and JNDI names.
   handler that renders it puts request input under that name; values that are
   constants or message keys are not reported; the rest is one REVIEW per file.
   Missed: names built at run time, fragments given another view's model,
-  Velocity templates no handler names, `th:attr` with `javascript:`.
+  Velocity templates no handler names, `th:attr` or `th:href` with
+  `javascript:`, plain `${...}` in FreeMarker when auto-escaping is off (the
+  `.ftl` default unless configured). A JSP tag library attribute is REVIEW at
+  most; commented-out parts are not read.
 - **`JAVA-VALID-001`**: a request body whose class declares constraints, without
   `@Valid`; before Spring 6.1, constraints on simple parameters without
   `@Validated`. REVIEW: no validation library in the build, or the Spring

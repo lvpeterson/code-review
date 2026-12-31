@@ -2,6 +2,8 @@
 plus every finding of the older `SpringAnalyzer` that the engine does not replace or repeat."""
 from __future__ import annotations
 
+import re
+
 from pathlib import Path
 
 from checks.javaengine.findings import java_finding
@@ -89,9 +91,21 @@ def _place(check_id: str, f: Finding) -> tuple[str, str, int]:
     return check_id, f.file.replace("\\", "/"), f.line
 
 
+# The older validation titles name every parameter; the engine finding must name each of them.
+_NAMED = re.compile(r"(?:annotation\(s\) on|param\(s\)) (.+?) (?:are not enforced|missing @Valid)")
+
+
+def _names_all(f: Finding, old: Finding, words: str) -> bool:
+    found = _NAMED.search(old.title)
+    if found is None:
+        return True
+    part = next((p for p in f.description.split(". Review:")[0].split("; ") if words in p), "").lower()
+    return all(re.search(rf"(?<![\w.]){re.escape(name.lower())}(?!\w)", part) for name in found.group(1).split(", "))
+
+
 def _covered(old: Finding, engine: list[Finding]) -> bool:
     rule, words = SAME_FLAW_AS_STRONG.get(old.check_id, ("", ""))
-    return any(_place(f.check_id, f) == _place(rule, old) and words in f.description
+    return any(_place(f.check_id, f) == _place(rule, old) and words in f.description and _names_all(f, old, words)
                and (not f.confidence or bool(old.confidence))
                and _RANK.get(f.severity, 0) >= _RANK.get(old.severity, 0) for f in engine)
 

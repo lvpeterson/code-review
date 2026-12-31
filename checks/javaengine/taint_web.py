@@ -77,25 +77,55 @@ def _content(words: list[str]) -> str | None:
     return None
 
 
+def _facts(walk):
+    """What one walk over the method tells: each local's names, the names a condition tests with something like
+    an allow list, what each variable starts with and the calls that can set a content type."""
+    found = getattr(walk.m, "web_facts", None)
+    if found is None:
+        locals_, tested, inits, typing = [], set(), {}, []
+        for node in _walk_in_order(walk.m.body):
+            if node.get("init") is not None and node.get("name") is not None:
+                inits.setdefault(node["name"], node["init"])
+            if node.get("k") == "local":
+                locals_.append((node.get("name"), {n.get("id") for n in _walk(node.get("init"))
+                                                   if n.get("k") == "name"}))
+            elif node.get("k") in ("if", "cond"):
+                for call in _walk(node.get("c")):
+                    if call.get("k") == "call" and _CHECK.search(call.get("name") or ""):
+                        used = [call.get("obj"), *(call.get("args") or [])]
+                        tested.update(n.get("id") for n in _walk(used) if n.get("k") == "name")
+            elif node.get("k") == "call" and node.get("name") in ("setContentType", "setHeader", "addHeader"):
+                typing.append(node)
+        found = walk.m.web_facts = (locals_, tested, inits, typing)
+    return found
+
+
+def _walk_in_order(node):
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, dict):
+            yield n
+            stack.extend(reversed(list(n.values())))
+        elif isinstance(n, list):
+            stack.extend(reversed(n))
+
+
 def checked(walk, exprs: list) -> bool:
     """A condition in this method tests one of the names in `exprs` with something like an allow list."""
     names = {n["id"] for n in _walk(exprs) if n.get("k") == "name" and walk.state.get(n.get("id"))}
     if not names:
         return False
+    locals_, tested, _, _ = _facts(walk)
+    if names & tested:
+        return True
+    if not tested:
+        return False
     for _ in range(2):      # `u = new URL(url); host = u.getHost();` then a test of `host`
-        for node in _walk(walk.m.body):
-            if node.get("k") == "local" and any(n.get("k") == "name" and n.get("id") in names
-                                                for n in _walk(node.get("init"))):
-                names.add(node.get("name"))
-    for node in _walk(walk.m.body):
-        if node.get("k") not in ("if", "cond"):
-            continue
-        for call in _walk(node.get("c")):
-            if call.get("k") == "call" and _CHECK.search(call.get("name") or ""):
-                used = [call.get("obj"), *(call.get("args") or [])]
-                if any(n.get("k") == "name" and n.get("id") in names for n in _walk(used)):
-                    return True
-    return False
+        for name, used in locals_:
+            if not used.isdisjoint(names):
+                names.add(name)
+    return bool(names & tested)
 
 
 _CHECKED = "a condition in this method tests the value first; read whether it limits it enough"
@@ -241,18 +271,13 @@ def _writer(walk, e) -> bool | None:
         return _response(walk, e)
     if e.get("k") != "name" or not walk.declared(e.get("id") or ""):
         return None
-    for node in _walk(walk.m.body):
-        if node.get("name") == e["id"] and node.get("init") is not None:
-            return _response(walk, node["init"])
-    return None
+    return _response(walk, _facts(walk)[2].get(e["id"]))
 
 
 def _response_type(walk) -> str | None:
     """"html", "safe", "unreadable" or None (not set), from the whole method."""
     found = None
-    for node in _walk(walk.m.body):
-        if node.get("k") != "call":
-            continue
+    for node in _facts(walk)[3]:
         name, args = node.get("name"), node.get("args") or []
         if name == "setContentType" and args:
             value = args[0]

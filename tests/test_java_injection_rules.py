@@ -210,3 +210,19 @@ def test_jpa_sort_unsafe(tmp_path):
   @GetMapping("/a") Object a(@RequestParam String s) {
     return org.springframework.data.jpa.domain.JpaSort.unsafe(s); }
 ''', [("JpaSort.unsafe", "JAVA-INJ-002", None)])
+
+
+def test_a_method_that_evaluates_with_the_simple_context_is_review(tmp_path):
+    text = web("""
+  @GetMapping("/a") Object a(@RequestParam String q) {
+    var context = new StandardEvaluationContext();
+    return new SpelExpressionParser().parseExpression(q).getValue(context); } // standard
+  @GetMapping("/b") Object b(@RequestParam String q) {
+    var context = SimpleEvaluationContext.forReadOnlyDataBinding().build();
+    return new SpelExpressionParser().parseExpression(q).getValue(context); } // simple
+""", imports="import org.springframework.expression.spel.standard.SpelExpressionParser;\n"
+             "import org.springframework.expression.spel.support.SimpleEvaluationContext;\n"
+             "import org.springframework.expression.spel.support.StandardEvaluationContext;\n")
+    found = [r for r in rules(run(tmp_path, text)) if r[1] == "JAVA-INJ-004"]
+    assert found == [(line_of(text, "// standard"), "JAVA-INJ-004", None),
+                     (line_of(text, "// simple"), "JAVA-INJ-004", "REVIEW")]
