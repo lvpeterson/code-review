@@ -275,7 +275,9 @@ is not judged.
   included with `include`, a denial branch that does more than redirect, print
   and call harmless PHP functions (so an included login form, too), and every
   include, call or
-  class that is not one piece of the project's code.
+  class that is not one piece of the project's code. The reason says which login
+  check was seen on the way, or that a test of the session was seen that is not
+  known as a login; neither proves anything.
 - **Unprotected** only when nothing on the way could be a check: the session, a
   cookie, a header, `session_id()` or a password or key taken from the request
   is at most printed or written, never tested, kept or handed on; no call that
