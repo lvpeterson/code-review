@@ -92,8 +92,9 @@ care. The findings are those of the version before the fixes that came out of it
   not be followed or that may not end in `/`. A string check (`strpos`,
   `str_starts_with`, `basename($x) != $x`) counts only for paths, addresses and
   uploads, and only when its failing way leaves. A function of the project
-  counts as a check of a value only where the branch that depends on that
-  value stops the request or answers no. A value that could not be
+  that tests a value and can stop the request, or can answer no, counts as a
+  check of it, also when the two do not hang together: such a finding is REVIEW.
+  A value that could not be
   followed is REVIEW where it is part of a built text, and as a whole for
   `unserialize`, templates and XML with dangerous flags; otherwise a scan note
   counts it, as it does for log messages and `phar://` paths.
