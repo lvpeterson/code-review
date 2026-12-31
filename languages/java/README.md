@@ -361,10 +361,19 @@ older rules (SQL, command, path, SSRF) do not use this.
 names, templates and JNDI names.
 
 A URI builder is safe for a redirect only as one unbroken chain: from
-`fromPath("/...")` or `ServletUriComponentsBuilder.fromCurrent...`, through
-calls that add query parameters, a fragment, path segments or a constant path,
-to `toUriString`, `toUri` or `toString`. Anything else, such as a builder kept
-in a variable or a call that takes the printed URL apart, is reported.
+`fromPath("/...")`, a constant `fromUriString` or `fromHttpUrl` with a host or a
+path, or `ServletUriComponentsBuilder.fromCurrent...`, through calls that add
+query parameters, a fragment or a path, to `toUriString`, `toUri` or
+`toString`. A variable path (`path`, `pathSegment`) counts only behind a named
+host, the current host, or a constant path of `/` and at least one more
+character; behind an empty start, `/` alone or a start with no leading slash it
+is REVIEW. Anything else, such as a builder kept in a variable or a call that
+takes the printed URL apart, is reported.
+
+Two cases are silent in the Java rules: a builder kept in a variable whose path
+is replaced afterwards (`b.replacePath(value)`; `sendRedirect` still has the
+older redirect finding), and a method of the project that cuts the printed URL
+it is handed.
 
 Not checked: cookie values handed to `addCookie`, `ResponseEntity` headers other than `Location`, and a
 returned `ResponseEntity<?>` or `ResponseEntity<Object>` body (XSS).

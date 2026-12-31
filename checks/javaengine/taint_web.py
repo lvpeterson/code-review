@@ -37,6 +37,10 @@ _ADDS = frozenset({"queryParam", "queryParams", "queryParamIfPresent", "replaceQ
                    "replaceQueryParams", "query", "fragment", "pathSegment", "uriVariables", "build",
                    "buildAndExpand", "expand", "encode", "toUri"})
 _PRINTS = frozenset({"toUriString", "toUri", "toString", "toASCIIString", "toURL"})
+# A path added later cannot move the host behind these: a named host, or "/" and at least one more character.
+_HOST_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}\\\s]+(?:[/?#]|$)")
+_DEEP_PATH = re.compile(r"/[^/\\{}]")
+_URL_STARTS = frozenset({"fromUriString", "fromHttpUrl"})
 # Calls on a printed URL that leave it whole.
 _WHOLE = _PRINTS | {"valueOf", "create", "trim", "concat", "format", "formatted", "requireNonNull", "of", "just"}
 # In `Taint.cleansed`: "redirect" came from such a chain, and is lost when the text is taken apart.
@@ -65,20 +69,64 @@ def _fixed_start(walk, e: dict) -> bool:
     return start is not None and re.match(r"/?[A-Za-z0-9_]", start) is not None
 
 
+def _url_start(walk, e: dict) -> bool:
+    """A builder that starts at a constant URL with its host, or at a constant path below the root."""
+    args = e.get("args") or []
+    if e.get("name") not in _URL_STARTS or "UriComponentsBuilder" not in _words(e.get("obj")) or len(args) != 1:
+        return False
+    start = walk.constant(args[0])
+    return start is not None and (_HOST_URL.match(start) or _DEEP_PATH.match(start)) is not None
+
+
+def _added(walk, e: dict) -> list[str] | None:
+    """The constant text a `path` or `pathSegment` call appends; None when any of it is not constant."""
+    texts = [walk.constant(a) for a in e.get("args") or []]
+    if None in texts:
+        return None
+    return texts if e.get("name") == "path" else ["/" + t for t in texts]
+
+
+def _path_start(walk, e: dict) -> str | None:
+    """What stands before a variable path: "fixed" when the target cannot move any more, "open" when a
+    constant start leaves it open, None when the chain cannot be read down to such a start."""
+    text = ""
+    while isinstance(e, dict) and e.get("k") == "call":
+        name, args = e.get("name"), e.get("args") or []
+        if name in _CURRENT and "ServletUriComponentsBuilder" in _words(e.get("obj")):
+            return "fixed"
+        if name == "fromPath" or name in _URL_STARTS:
+            start = walk.constant(args[0]) if len(args) == 1 else None
+            if start is None or "UriComponentsBuilder" not in _words(e.get("obj")):
+                return None
+            if name != "fromPath" and _HOST_URL.match(start):
+                return "fixed"
+            return "fixed" if _DEEP_PATH.match(start + text) else "open"
+        if name in ("path", "pathSegment"):
+            added = _added(walk, e)
+            text = "" if added is None else "".join(added) + text
+        elif name not in _ADDS:
+            return None
+        e = e.get("obj")
+    return None
+
+
 def fixed_builder(walk, e: dict) -> bool:
     """One unbroken chain that prints a URL: from a fixed start, through calls that can only add to the
     query, the fragment or the path. A list of what is safe: any other call, or a builder held in a
-    variable, settles nothing."""
+    variable, settles nothing. A variable path counts only behind a target it cannot move."""
     if e.get("name") not in _PRINTS:
         return False
     while True:
         e = e.get("obj")
         if not isinstance(e, dict) or e.get("k") != "call":
             return False
-        if _fixed_start(walk, e):
+        if _fixed_start(walk, e) or _url_start(walk, e):
             return True
-        name, args = e.get("name"), e.get("args") or []
-        if not (name in _ADDS or name == "path" and len(args) == 1 and walk.constant(args[0]) is not None):
+        name = e.get("name")
+        if name in ("path", "pathSegment"):
+            if _added(walk, e) is None:
+                return _path_start(walk, e.get("obj")) == "fixed"
+        elif name not in _ADDS:
             return False
 
 
@@ -101,8 +149,14 @@ def held_builder(walk, e: dict) -> bool:
     return False
 
 
-def built(walk, e: dict, value):
+def built(walk, e: dict, recv, value):
     """`value` after a call, with what a fixed builder chain says about its host."""
+    if e.get("name") in ("path", "pathSegment") and _added(walk, e) is None:
+        # A variable path behind a start that does not fix the target, or behind one that cannot be read
+        # (then only when nothing before it came from the request): for the reader to check.
+        start = _path_start(walk, e.get("obj"))
+        if start == "open" or start is None and recv is None:
+            value = replace(value, doubted=value.doubted | value.origins)
     if _BUILT in value.cleansed and e.get("name") not in _WHOLE \
             and not walk.index.resolve_call(walk.f, walk.t, walk.m, e):
         value = replace(value, cleansed=value.cleansed - {_BUILT, "redirect"})

@@ -450,7 +450,6 @@ BUILDERS = ("import org.springframework.web.util.UriComponentsBuilder;\n"
     'UriComponentsBuilder b = UriComponentsBuilder.fromPath("/cb"); b.host(v); r.sendRedirect(b.toUriString());',
     'var b = UriComponentsBuilder.fromPath("/cb"); b.queryParam("u", v); r.sendRedirect(b.toUriString());',
     'r.sendRedirect(UriComponentsBuilder.fromPath("/cb").replacePath(v).toUriString());',
-    'r.sendRedirect(UriComponentsBuilder.fromPath("/cb").path(v).toUriString());',
     'r.sendRedirect(UriComponentsBuilder.fromPath("/cb").queryParam("u", v).build().getQueryParams().getFirst("u"));',
     'r.sendRedirect(UriComponentsBuilder.fromPath("/cb").queryParam("u", v).toUriString().substring(6));',
     'String s = UriComponentsBuilder.fromPath("/cb").queryParam("u", v).toUriString(); r.sendRedirect(s.substring(6));',
@@ -478,3 +477,45 @@ def test_builder_chains_that_only_add_stay_quiet(tmp_path):
     r.sendRedirect(home(v)); }
   private String home(String v) { return UriComponentsBuilder.fromPath("/h").queryParam("q", v).toUriString(); }
 ''', [], annotation="@Controller", imports=BUILDERS)
+
+
+@pytest.mark.parametrize("chain", [
+    'UriComponentsBuilder.fromPath("/orders/").path(v)',
+    'UriComponentsBuilder.fromPath("/orders").path("/" + v).build()',
+    'UriComponentsBuilder.fromPath("/cb").pathSegment(v)',
+    'UriComponentsBuilder.fromPath("/").path("orders/").path(v)',
+    'UriComponentsBuilder.fromUriString("/orders/").path(v)',
+    'UriComponentsBuilder.fromUriString("https://a.example").path(v)',
+    'UriComponentsBuilder.fromHttpUrl("https://a.example/cb").pathSegment(v)',
+    'ServletUriComponentsBuilder.fromCurrentContextPath().path("/orders/" + v)',
+    'ServletUriComponentsBuilder.fromCurrentRequest().pathSegment(v).build()',
+])
+def test_a_path_added_after_a_fixed_target_stays_quiet(tmp_path, chain):
+    expect(tmp_path, f'''
+  @GetMapping("/a") String a(@RequestParam String v) {{
+    return "redirect:" + {chain}.toUriString(); }}
+  @GetMapping("/b") void b(@RequestParam String v, HttpServletResponse r) throws Exception {{
+    r.sendRedirect({chain}.toUriString()); }}
+''', [], annotation="@Controller", imports=BUILDERS)
+
+
+@pytest.mark.parametrize("pre,chain,confidence", [
+    ("", 'UriComponentsBuilder.fromPath("").path(v)', "REVIEW"),
+    ("", 'UriComponentsBuilder.fromPath("/").path(v)', "REVIEW"),
+    ("", 'UriComponentsBuilder.fromPath("/").pathSegment(v)', "REVIEW"),
+    ("", 'UriComponentsBuilder.fromPath("orders/").path(v)', "REVIEW"),
+    ("", 'UriComponentsBuilder.fromUriString("https:").path(v)', "REVIEW"),
+    ("", 'UriComponentsBuilder.fromUriString(base).path(v)', "REVIEW"),
+    ('UriComponentsBuilder b = UriComponentsBuilder.fromPath("/orders/"); b.path(v); ', "b", "REVIEW"),
+    ("", 'UriComponentsBuilder.fromPath("/cb").host(v).path(v)', "REVIEW"),
+    ("", 'UriComponentsBuilder.fromPath("/").host(v).path("/x/" + v)', "REVIEW"),
+    ("", 'UriComponentsBuilder.fromUriString(v).path(v)', None),
+    ("", 'UriComponentsBuilder.fromPath(v).path("x")', None),
+])
+def test_a_path_added_to_an_open_target(tmp_path, pre, chain, confidence):
+    found = run(tmp_path, web(f'''
+  String base;
+  @GetMapping("/a") String a(@RequestParam String v) {{
+    {pre}return "redirect:" + {chain}.toUriString(); }}
+''', annotation="@Controller", imports=BUILDERS))
+    assert [(f.check_id, f.confidence) for f in found] == [("JAVA-REDIR-001", confidence)]
