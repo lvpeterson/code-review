@@ -84,3 +84,11 @@ def test_a_nestjs_route_outside_a_controller_is_a_gap(tmp_path, js_mode):
                    "  app.getHttpAdapter().get('/h', (q, s) => s.end());\n  await app.listen(1);\n}\nstart();\n",
         "app.module.ts": "import { Module } from '@nestjs/common';\n@Module({})\nexport class AppModule {}\n"}
     assert [(f, n) for f, n, _ in _gaps(_scan(tmp_path, files, js_mode))] == [("main.ts", 5)]
+
+
+def test_a_file_neither_parser_can_read_in_full_is_a_gap(tmp_path, ts_helper):
+    flow = ("// @flow\nimport { client } from './c';\nexport class Store {\n"
+            "  constructor({ uri }: any) { this.c = client(uri); }\n"
+            "  run(q: string, conn: ?any) { return (conn: any).any(q); }\n  ttl: ?number;\n  +x: {| a: ?string |};\n}\n")
+    results = _scan(tmp_path, {"app.js": E, "store.js": flow, "fine.js": "module.exports = 1;\n"}, "helper")
+    assert [f for f, _, why in _gaps(results) if "could not be read" in why] == ["store.js"]

@@ -902,3 +902,84 @@ def test_returns_of_other_frameworks(tmp_path, js_mode, discover, name, code, sy
     files = {name: code, "package.json": '{"dependencies":{"next":"15.0.0"}}'}
     found = _returned(tmp_path, files, discover)
     assert {s for s, _ in found} == {symbol}, found
+
+
+def _constraints(cases, sink=""):
+    """A loop around a large `switch` that fills one object from many parts of another, with calls to itself."""
+    body = "".join(
+        f"      case '$c{i}': {{\n        const s = constraint[key];\n        if (s && s.p{i}) {{ answer[key] = s.p{i}.q; "
+        f"answer.k{i} = {{ a: s.p{i}, b: [s.x, answer.k{i - 1}] }}; }} else {{ answer.j{i} = conv(s, field); }}\n"
+        f"        break;\n      }}\n" for i in range(1, cases))
+    return HEAD + ("function conv(constraint, field) {\n  const answer = {};\n  for (const key in constraint) {\n"
+                   "    switch (key) {\n" + body + "    }\n  }\n" + sink + "  return answer;\n}\n"
+                   "app.post('/a', (req, res) => { const r = conv(req.body, req.query.f); exec(r.k3.a); });\n")
+
+
+def test_a_large_switch_that_fills_one_object_is_read_quickly(tmp_path, js_mode):
+    start = time.process_time()
+    found = _flows(tmp_path, _constraints(60))
+    assert time.process_time() - start < 15
+    assert _verdict(found) == "review"
+
+
+def test_merged_values_keep_what_reaches_a_sink(tmp_path, js_mode):
+    assert _verdict(_flows(tmp_path / "in", _constraints(40, "  exec(answer.k7.b);\n"))) in ("certain", "review")
+    # what is stored beside the many values can still be used
+    kept = "const h = { run: exec, n: 1 };\n" + "".join(f"h.v{i} = req.body.a{i}.b{i};\n" for i in range(200))
+    assert _verdict(_flows(tmp_path / "beside", _app(kept + "if (req.query.z) { h.v1 = req.query.y; }\nh.run(h.v1);"))) != "none"
+
+
+def test_too_much_joining_leaves_a_gap(tmp_path, js_mode, monkeypatch):
+    monkeypatch.setattr(taint, "JOIN_BUDGET", 50)
+    model = _model(tmp_path, {"app.js": _constraints(20)})
+    taint.flows(model, routes_express.discover(model)[0], SINKS, sanitizers=SANITIZERS, models=MODELS)
+    assert taint.gaps(model)
+
+
+def test_merging_again_gives_the_same_value():
+    from checks.jsengine import taint_values as V
+
+    def val(*doubts):
+        return V.traced(V.Trace(("p", "f", 0), doubts=frozenset(doubts)))
+    old = V.coarser(val("a"))
+    for other in (val("b", "c"), val("b", "c", "d"), val("b")):
+        for joined in (V.join(old, other), V.join(other, old)):
+            assert V.signature(joined) == V.signature(old)
+    assert V.better(*(next(iter(v.traces.values())) for v in (old, val()))).doubts == frozenset()
+
+
+def test_parameters_of_unrelated_functions_do_not_wake_the_readers(tmp_path, js_mode, monkeypatch):
+    callers = "".join(f"function c{i}(a, b) {{ keep(a.x{i}); keep(b); }}\n" for i in range(60))
+    code = _app("exec(kept);", "let kept;\nfunction keep(v) { kept = v; }\nfunction show() { exec(kept); }\n" + callers)
+    walks = []
+    walk = taint.Solver.walk
+    monkeypatch.setattr(taint.Solver, "walk", lambda self, fid: (walks.append(fid), walk(self, fid)))
+    found = _flows(tmp_path, code)
+    assert len(walks) < 4 * 66
+    assert _verdict(found) == "untraced"  # still said to be unknown, not a constant
+
+
+def test_recursion_into_a_nested_argument_settles(tmp_path, js_mode, monkeypatch):
+    code = _app("const o = { list: [{}] };\nfill(o, req.body.u);\nexec(o.a.b.c.d.e.url);\nexec(o.url);",
+                "function fill(node, v) {\n  node.url = v;\n  fill(node.a, v);\n  fill(node.b, v);\n  fill(node[v], v);\n}\n")
+    code = code.replace("exec(o.url)", "exec(\n  o.url)")
+    walks = []
+    walk = taint.Solver.walk
+    monkeypatch.setattr(taint.Solver, "walk", lambda self, fid: (walks.append(fid), walk(self, fid)))
+    model = _model(tmp_path, {"app.js": code})
+    found = taint.flows(model, routes_express.discover(model)[0], SINKS, sanitizers=SANITIZERS, models=MODELS)
+    assert not [g for g in taint.gaps(model) if "settle" in g[2]] and len(walks) < 40
+    assert len({f.line for f in found if f.source}) == 2  # the deep one and the one at the top
+
+
+def test_a_package_object_kept_in_a_map_is_not_called_with_the_key(tmp_path, js_mode):
+    sinks = SINKS + (Sink("node:vm#Script", (0,), "code", "T-VM"), Sink("node:vm#runInContext", (0,), "code", "T-VM"))
+
+    def rules(name, text):
+        model = _model(tmp_path / name, {"app.js": HEAD + "const vm = require('vm');\nconst cache = new Map();\n" + text})
+        return {f.line for f in taint.flows(model, routes_express.discover(model)[0], sinks)}
+    use = ("app.post('/a', (req, res) => {\n  let s = cache.get(req.body.k);\n"
+           "  if (!s) { s = new vm.Script(%s); cache.set(req.body.k, s); }\n  s.runInContext({ p: req.body.p });\n});\n")
+    assert rules("constant", use % "'1 + 1'") == set()
+    assert rules("request", use % "req.body.code") == {8}
+    assert rules("direct", "app.post('/a', (req, res) => { vm.runInContext(req.body.code, {}); });\n") == {6}
