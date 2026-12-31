@@ -18,7 +18,8 @@ REPLACED = {"AUTH-001", "AUTH-002"}
 # The older presence checks and the engine rule that follows the flow. An older finding is dropped only
 # where the engine reports the same kind of flaw on the same line; every other one stays.
 SAME_FLAW = {"CMD-001": "JAVA-INJ-003", "PATH-001": "JAVA-PATH-001", "SSRF-001": "JAVA-SSRF-001",
-             "SQLI-001": "JAVA-INJ-001"}
+             "SQLI-001": "JAVA-INJ-001",
+             "IDOR-001": "JAVA-AUTHZ-004", "MASS-001": "JAVA-AUTHZ-009"}
 
 _PARSER_CHECKS = (
     "IDOR (IDOR-001), request validation (VALID-001/002), mass assignment (MASS-001), sort field "
