@@ -1,0 +1,305 @@
+"""JS-PROTO-001, JS-RES-004, JS-DESER-001 and JS-XXE-001 from the source text. Both frontends; the
+degraded one gives REVIEW only."""
+import json
+
+import pytest
+
+from checks.jsengine import project, routes_express, rules_objects
+
+_EXPRESS = ("const express = require('express');\nconst _ = require('lodash');\nconst yaml = require('js-yaml');\n"
+            "const app = express();\nconst store = {};\n")
+_LODASH_OLD = {"package.json": '{"dependencies": {"lodash": "4.17.4", "js-yaml": "3.13.0"}}'}
+_NEW = {"package.json": '{"dependencies": {"lodash": "^4.17.21", "js-yaml": "^4.1.0"}}'}
+
+
+def _scan(tmp_path, files):
+    for rel, text in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    model = project.get_model(tmp_path)
+    routes, _ = routes_express.discover(model)
+    return rules_objects.check(model, routes)
+
+
+def _handler(tmp_path, body, head="", files=_LODASH_OLD):
+    code = _EXPRESS + head + "app.post('/a/:id', (req, res) => {\n" + body + "\n});\n"
+    return _scan(tmp_path, {**files, "server.js": code})
+
+
+def _expect(findings, rule, expected, js_mode):
+    """expected: None (quiet), "certain" or "review"."""
+    found = [f for f in findings if f.check_id == rule]
+    if expected is None:
+        assert not found, [f.description for f in found]
+        return
+    assert found, [(f.check_id, f.description) for f in findings]
+    review = expected == "review" or js_mode == "degraded"
+    assert (found[0].confidence == "REVIEW") == review, found[0].description
+
+
+# -- prototype pollution: nested writes ------------------------------------------
+
+_STOP = "if (k === '__proto__' || k === 'constructor' || k === 'prototype') return res.end();\n"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("store[req.body.a][req.body.b] = req.body.v;", "certain"),
+    ("const { a, b, v } = req.body;\nstore[a][b] = v;", "certain"),
+    ("store[req.params.id][req.body.b] = 1;", "certain"),
+    ("store[req.body.a] = store[req.body.a] || {};\nstore[req.body.a][req.body.b] = req.body.v;", "certain"),
+    ("store[req.params.id].name = req.body.name;", "review"),
+    ("const u = store[req.body.a];\nu[req.body.b] = req.body.v;", "certain"),
+    ("const u = store[req.body.a];\nu.name = req.body.v;", "review"),
+    ("let cur = store;\nfor (const k of req.body.path.split('.')) {\n  cur[k] = cur[k] || {};\n  cur = cur[k];\n}\n"
+     "cur[req.body.last] = req.body.v;", "certain"),
+    ("store[req.body.a] = req.body.v;", None),
+    ("store.users[req.body.a] = req.body.v;", None),
+    ("store['x'][req.body.b] = req.body.v;", None),
+    ("store[0][req.body.b] = req.body.v;", None),
+    ("store[Number(req.body.a)][req.body.b] = 1;", None),
+    ("store['user_' + req.body.a].name = 1;", None),
+    ("const m = new Map();\nm.get(req.body.a).x = 1;", None),
+    ("const o = Object.create(null);\no[req.body.a][req.body.b] = 1;", None),
+    ("const k = req.body.a;\n" + _STOP + "store[k][req.body.b] = 1;", None),
+    ("const k = req.body.a;\nif (k === '__proto__') return res.end();\nstore[k][req.body.b] = 1;", None),
+    ("const k = req.body.a;\nif (['__proto__', 'constructor'].includes(k)) return res.end();\nstore[k][req.body.b] = 1;",
+     None),
+    ("const k = req.body.a;\nif (k !== '__proto__') {\n  store[k][req.body.b] = 1;\n}", None),
+    ("const k = req.body.a;\nif (!Object.prototype.hasOwnProperty.call(store, k)) return res.end();\n"
+     "store[k][req.body.b] = 1;", "review"),
+    ("const k = req.body.a;\nif (k === '__proto__') console.log(k);\nstore[k][req.body.b] = 1;", "review"),
+    ("const k = req.body.a;\nstore[k][req.body.b] = 1;\n" + _STOP, "review"),
+])
+def test_nested_writes(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body), "JS-PROTO-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("body", [
+    "for (const k in req.body) {\n  for (const j in req.body[k]) store[k][j] = req.body[k][j];\n}",
+    "Object.entries(req.body).forEach(([k, v]) => {\n  for (const j in v) store[k][j] = v[j];\n});",
+    "require('lodash').mergeWith(store, req.body, () => undefined);",
+])
+def test_other_ways_to_write(tmp_path, js_mode, body):
+    assert [f for f in _handler(tmp_path, body) if f.check_id == "JS-PROTO-001"]
+
+
+@pytest.mark.parametrize("head", [
+    "import _ from 'lodash';\n_.merge(store, req.body);",
+    "import { merge } from 'lodash';\nmerge(store, req.body);",
+    "import merge from 'lodash/merge';\nmerge(store, req.body);",
+])
+def test_imported_merges(tmp_path, js_mode, head):
+    imported, call = head.split("\n")
+    code = (f"import express from 'express';\n{imported}\nconst app = express();\nconst store = {{}};\n"
+            f"app.post('/a', (req, res) => {{\n  {call}\n}});\n")
+    _expect(_scan(tmp_path, {**_LODASH_OLD, "server.js": code}), "JS-PROTO-001", "certain", js_mode)
+
+
+def test_a_merge_method_and_a_name_used_twice(tmp_path, js_mode):
+    head = ("class Tools {\n  merge(to, from) {\n    for (const k of Object.keys(from)) {\n"
+            "      if (typeof from[k] === 'object') this.merge(to[k], from[k]);\n      else to[k] = from[k];\n"
+            "    }\n  }\n}\nconst tools = new Tools();\n"
+            "function other() { const re = /a/; return re; }\n")
+    _expect(_handler(tmp_path, "tools.merge(store, req.body);", head), "JS-PROTO-001", "certain", js_mode)
+    found = _handler(tmp_path / "again", "const re = /^(a+)+$/;\nre.test(req.query.q);", head)
+    _expect(found, "JS-RES-004", "certain", js_mode)
+
+
+def test_a_key_passed_to_a_helper(tmp_path, js_mode):
+    head = "function put(a, b, v) { store[a][b] = v; }\n"
+    _expect(_handler(tmp_path, "put(req.body.a, req.body.b, req.body.v);", head), "JS-PROTO-001", "certain", js_mode)
+
+
+def test_a_key_given_a_prefix_on_the_way(tmp_path, js_mode):
+    head = "function put(a, b) { store[a][b] = 1; }\n"
+    _expect(_handler(tmp_path, "put('u_' + req.body.a, req.body.b);", head), "JS-PROTO-001", "review", js_mode)
+
+
+def test_a_frozen_prototype_leaves_doubt(tmp_path, js_mode):
+    head = "Object.freeze(Object.prototype);\n"
+    _expect(_handler(tmp_path, "store[req.body.a][req.body.b] = 1;", head), "JS-PROTO-001", "review", js_mode)
+
+
+# -- prototype pollution: merges ----------------------------------------------------
+
+@pytest.mark.parametrize("body,expected", [
+    ("_.merge(store, req.body);", "certain"),
+    ("_.merge({}, store, req.body.settings);", "certain"),
+    ("_.defaultsDeep(store, JSON.parse(req.query.j));", "certain"),
+    ("_.merge(store, { s: req.body.s });", "certain"),
+    ("_.set(store, req.body.path, req.body.v);", "certain"),
+    ("require('lodash/merge')(store, req.body);", "certain"),
+    ("_.merge(store, { name: String(req.body.name) });", None),
+    ("_.merge(req.body, store);", None),
+    ("Object.assign(store, req.body);\nconst o = { ...req.body };", None),
+    ("_.merge(Object.create(null), req.body);", "review"),
+])
+def test_library_merges(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body), "JS-PROTO-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("files,expected", [
+    (_NEW, None),
+    ({"package.json": '{"dependencies": {"lodash": "^4.17.4"}}'}, "review"),
+    ({}, "review"),
+    ({"package.json": '{"dependencies": {"lodash": "^4.0.0"}}',
+      "package-lock.json": json.dumps({"lockfileVersion": 3, "packages": {
+          "node_modules/lodash": {"version": "4.17.4"}}})}, "certain"),
+    ({"package.json": '{"dependencies": {"lodash": "^4.0.0"}}',
+      "package-lock.json": json.dumps({"lockfileVersion": 3, "packages": {
+          "node_modules/lodash": {"version": "4.17.21"}}})}, None),
+    ({"package.json": '{"dependencies": {"lodash": "^4.0.0"}}',
+      "yarn.lock": 'lodash@^4.0.0:\n  version "4.17.4"\n'}, "certain"),
+    ({"package.json": '{"dependencies": {"lodash": "^4.0.0"}}',
+      "pnpm-lock.yaml": "lockfileVersion: '9.0'\npackages:\n  lodash@4.17.21:\n    resolution: {}\n"}, None),
+])
+def test_lodash_versions(tmp_path, js_mode, files, expected):
+    found = _handler(tmp_path, "_.merge(store, req.body);", files=files)
+    _expect(found, "JS-PROTO-001", expected, js_mode)
+
+
+def test_a_package_with_no_fix(tmp_path, js_mode):
+    head = "const set = require('lodash.set');\n"
+    _expect(_handler(tmp_path, "set(store, req.body.p, 1);", head, _NEW), "JS-PROTO-001", "certain", js_mode)
+
+
+_MERGE = ("function merge(target, source) {\n  for (const key in source) {\n"
+          "    if (typeof source[key] === 'object') {\n      if (!target[key]) target[key] = {};\n"
+          "      merge(target[key], source[key]);\n    } else {\n      target[key] = source[key];\n    }\n  }\n"
+          "  return target;\n}\n")
+_KEYS = ("function merge(target, source) {\n  Object.keys(source).forEach(key => {\n"
+         "    if (isObject(source[key])) target[key] = merge(target[key] || {}, source[key]);\n"
+         "    else target[key] = source[key];\n  });\n  return target;\n}\n")
+_SPREAD = ("function deep(target, ...sources) {\n  const source = sources.shift();\n  for (const key in source) {\n"
+           "    deep(target[key], source[key]);\n    target[key] = source[key];\n  }\n}\n")
+
+
+@pytest.mark.parametrize("head,body,expected", [
+    (_MERGE, "merge(store, req.body);", "certain"),
+    (_KEYS, "merge(store, req.body);", "certain"),
+    (_SPREAD, "deep(store, req.body);", "certain"),
+    (_MERGE, "merge(req.body, store);", None),
+    (_MERGE, "merge(store, { a: 'x' });", None),
+    (_MERGE.replace("{\n    if (typeof", "{\n    if (key === '__proto__' || key === 'constructor') continue;\n"
+                    "    if (typeof"), "merge(store, req.body);", None),
+    (_MERGE.replace("{\n    if (typeof", "{\n    if (key === '__proto__') continue;\n    if (typeof"),
+     "merge(store, req.body);", "review"),
+    # a copy into a new object pollutes nothing
+    ("function clone(o) {\n  const out = {};\n  for (const k in o) out[k] = typeof o[k] === 'object' ? clone(o[k]) : o[k];\n"
+     "  return out;\n}\n", "clone(req.body);", None),
+])
+def test_merges_written_in_the_code(tmp_path, js_mode, head, body, expected):
+    _expect(_handler(tmp_path, body, head), "JS-PROTO-001", expected, js_mode)
+
+
+# -- regular expressions ----------------------------------------------------------
+
+@pytest.mark.parametrize("pattern,expected", [
+    (r"/^(a+)+$/", "certain"),
+    (r"/(\w*)*$/", "certain"),
+    (r"/^(\d+\s*)+$/", "certain"),
+    (r"/^([a-zA-Z0-9]+([._-]?[a-zA-Z0-9]+)*)@x$/", "certain"),
+    (r"/^(\w+\.?)+$/", "certain"),
+    (r'/^"(?:[^"\\]+|\\.)*"$/', "certain"),
+    (r"/(?:a+)+b/i", "certain"),
+    (r"/^(a|a)*$/", "suspect"),
+    (r"/^(\w|\d)+$/", "suspect"),
+    (r"/^(a+a)+$/", "suspect"),
+    (r"/(a+)+/", "suspect"),
+    (r"/^(a+)\1+(b*)*$/", "suspect"),
+    (r"/^[^\s@]+@[^\s@]+\.[^\s@]+$/", None),
+    (r"/^(a+b)+$/", None),
+    (r"/^([a-z0-9]+\.)+[a-z]{2,}$/", None),
+    (r"/^[a-z]+(\.[a-z]+)*$/", None),
+    (r"/^\d+(,\d+)*$/", None),
+    (r"/^(?:\s*,\s*\w+)*$/", None),
+    (r"/^([a-zA-Z0-9_.-])+@(([a-zA-Z0-9-])+\.)+([a-zA-Z0-9]{2,4})+$/", "suspect"),
+    (r"/^\s*(.*?)\s*$/", None),
+    (r'/^(\\.|[^"\\])*$/', None),
+    (r"/(\/[\w-]+)+\/?$/", None),
+    (r"/^(https?):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/", None),
+    (r"/(a{1,3})+$/", "suspect"),
+    (r"/^(\d{3})+$/", None),
+    (r"/^\d{1,3}(\.\d{1,3}){3}$/", None),
+    (r"/^([a-z]{2,4}-)+$/", None),
+])
+def test_pattern_shapes(pattern, expected):
+    assert rules_objects.backtracking(pattern) == expected
+
+
+def test_the_recogniser_is_quick_on_long_patterns():
+    for pattern in ("/" + "a*" * 400 + "$/", "/(" + "a?" * 400 + ")+$/", "/" + "(" * 300 + ")" * 300 + "/",
+                    "/" + "a" * 100000 + "/"):
+        rules_objects.backtracking(pattern)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("new RegExp(req.query.q);", "certain"),
+    ("RegExp(req.query.q, 'i').test('x');", "certain"),
+    ("new RegExp('^' + req.query.q);", "certain"),
+    ("new RegExp(_.escapeRegExp(req.query.q));", None),
+    ("new RegExp(require('escape-string-regexp')(req.query.q));", None),
+    ("new RegExp(req.query.q.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&'));", None),
+    ("new RegExp(req.query.q.replace(/a/g, 'b'));", "review"),
+    ("new RegExp('^a+$').test(req.query.q);", None),
+    ("/^(a+)+$/.test(req.query.q);", "certain"),
+    ("req.query.q.match(/^(\\d+\\s*)+$/);", "certain"),
+    ("BAD.exec(req.body.name);", "certain"),
+    ("new RegExp('^(a+)+$').test(req.query.q);", "certain"),
+    ("/^(a|a)*$/.test(req.query.q);", "review"),
+    ("if (req.query.q.length > 20) return res.end();\n/^(a+)+$/.test(req.query.q);", "review"),
+    ("/^(a+)+$/.test(store.name);", None),
+    ("/^[a-z]+$/.test(req.query.q);", None),
+])
+def test_regular_expressions(tmp_path, js_mode, body, expected):
+    found = _handler(tmp_path, body, "const BAD = /^(a+)+$/;\n")
+    _expect(found, "JS-RES-004", expected, js_mode)
+
+
+# -- deserialization ---------------------------------------------------------------
+
+_DESER = ("const serialize = require('node-serialize');\nconst v8 = require('v8');\nconst YAML = require('yaml');\n"
+          "const funcster = require('funcster');\n")
+
+
+@pytest.mark.parametrize("body,files,expected", [
+    ("serialize.unserialize(req.body.data);", _NEW, "certain"),
+    ("serialize.unserialize(Buffer.from(req.cookies.p, 'base64').toString());", _NEW, "certain"),
+    ("funcster.deepDeserialize(req.body);", _NEW, "certain"),
+    ("require('serialize-to-js').deserialize(req.body.data);", _NEW, "certain"),
+    ("v8.deserialize(Buffer.from(req.body.data, 'base64'));", _NEW, "certain"),
+    ("yaml.load(req.body.data);", _LODASH_OLD, "certain"),
+    ("yaml.load(req.body.data);", _NEW, None),
+    ("yaml.load(req.body.data);", {}, "review"),
+    ("yaml.safeLoad(req.body.data);", _LODASH_OLD, None),
+    ("yaml.load(req.body.data, { schema: yaml.JSON_SCHEMA });", _LODASH_OLD, None),
+    ("yaml.load(req.body.data, req.app.locals.opts);", _LODASH_OLD, "review"),
+    ("JSON.parse(req.body.data);", _NEW, None),
+    ("YAML.parse(req.body.data);", _NEW, None),
+    ("YAML.parse(req.body.data, { customTags: tags });", _NEW, "review"),
+    ("serialize.unserialize('{}');", _NEW, None),
+])
+def test_deserialization(tmp_path, js_mode, body, files, expected):
+    _expect(_handler(tmp_path, body, _DESER, files), "JS-DESER-001", expected, js_mode)
+
+
+# -- XML -------------------------------------------------------------------------------
+
+_XML = ("const libxml = require('libxmljs2');\nconst { XMLParser } = require('fast-xml-parser');\n"
+        "const xml2js = require('xml2js');\n")
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("libxml.parseXml(req.body.xml, { noent: true });", "certain"),
+    ("libxml.parseXmlString(req.body.xml, { noent: true, noblanks: true });", "certain"),
+    ("const o = { noent: true };\nlibxml.parseXml(req.body.xml, o);", "certain"),
+    ("libxml.parseXml(req.body.xml);", None),
+    ("libxml.parseXml(req.body.xml, { noent: false });", None),
+    ("new XMLParser({ processEntities: true }).parse(req.body.xml);", "review"),
+    ("const p = new XMLParser({ processEntities: true });\np.parse(req.body.xml);", "review"),
+    ("new XMLParser().parse(req.body.xml);", None),
+    ("xml2js.parseString(req.body.xml, () => {});", None),
+])
+def test_xml(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body, _XML), "JS-XXE-001", expected, js_mode)
