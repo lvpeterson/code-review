@@ -259,3 +259,22 @@ def test_exposure_uncertain_shapes(tmp_path):
    return org.springframework.http.ResponseEntity.ok(accounts.findById(1L).get()); }""",
                                                            "AccountRepo accounts;")}), "JAVA-AUTHZ-010")
     assert [f.confidence for f in found] == ["REVIEW", "REVIEW"]
+
+
+def test_a_role_id_on_a_link_row_is_no_role_decision(tmp_path):
+    found = of(scan(tmp_path, {"Link": "public class Link { public void setRoleId(Long r) {} }",
+                               "Dto": "public class Dto { Long roleId; public Long getRoleId() { return roleId; } }",
+                               "C": controller("""
+ @PostMapping("/a") public void a(@RequestBody Dto dto) { Link l = new Link(); l.setRoleId(dto.getRoleId()); }""")}),
+        "JAVA-AUTHZ-006")
+    assert found == []
+
+
+def test_idor_helpers_are_not_objects_and_a_user_name_is_no_owner(tmp_path):
+    found = of(scan(tmp_path, {"Util": """public class Util {
+ static boolean a(Object o) { return b(o); } static boolean b(Object o) { return c(o); }
+ static boolean c(Object o) { return d(o); } static boolean d(Object o) { return isNull(o); }
+ static boolean isNull(Object o) { return o == null; } }""",
+                               "C": controller("""
+ @PostMapping("/a/{id}") public void a(@PathVariable Long id) { Util.a(id); }""")}), "JAVA-AUTHZ-004")
+    assert found == []

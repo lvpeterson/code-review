@@ -206,7 +206,10 @@ class _Project:
         """The sensitive fields a request can set on `t`."""
         out = []
         for name, (fld, owner) in self.fields(t).items():
-            if _flat(name) not in _SENSITIVE or "final" in fld.modifiers or _ann(fld.annotations, "Id"):
+            key = _flat(name)
+            if key not in _SENSITIVE or "final" in fld.modifiers or _ann(fld.annotations, "Id") or \
+                    (len(key) > 2 and key.endswith("id") and t.name.lower().endswith(key[:-2])
+                     and key[:-2] != "user") or (key == "userid" and t.name.lower().endswith("user")):
                 continue
             settable = ("public" in fld.modifiers or self.accessor(t, ("set",), name)
                         or self.lombok(t, fld, "Data", "Setter")
@@ -583,8 +586,10 @@ class _Walk:
             if t[0] == "req":
                 self.env[(t[1], prop)] = value
                 self.out.sets.setdefault(t[1], {})[prop] = not self.branch
-        if _flat(prop) in ("role", "roles", "admin", "roleid", "roleids", "authorities", "superuser") \
-                and any(t[0] == "in" for t in value):
+        role = _flat(prop) in ("role", "roles", "admin", "authorities", "superuser")
+        if not role and _flat(prop) in ("roleid", "roleids"):    # elsewhere a plain reference to a role
+            role = any(w in _simple(self.body.type_of(obj)) for w in ("User", "Account", "Member"))
+        if role and any(t[0] == "in" for t in value):
             self.out.roles.setdefault(
                 (self.body.f.path, e.get("line") or self.body.m.line),
                 f"{e['name']}() takes a value sent by the client")
@@ -687,8 +692,9 @@ class _Walk:
         if not any(values):
             values = [_NONE] * len(values)
         if self.depth >= _MAX_DEPTH:
-            if labels:
-                kind = "delete" if _DELETE.match(name) else "write" if _WRITE.match(name) else "read"
+            kind = "delete" if _DELETE.match(name) else "write" if _WRITE.match(name) else \
+                "read" if _READ.match(name) else ""
+            if labels and kind:
                 self.sink(labels, kind, f"{name}() ({self.where(e)}), more than {_MAX_DEPTH} calls deep "
                                         "and not followed", None)
             return frozenset().union(_NONE, *values)
@@ -971,8 +977,14 @@ def _verbs(route) -> str:
 # -- AUTHZ-004 ----------------------------------------------------------------
 
 def _owner_field(p: _Project, t) -> bool:
-    return t is not None and any(w in name.replace("_", "").lower() for name in p.fields(t)
-                                 for w in _OWNER_WORDS)
+    if t is None:
+        return False
+    for name in p.fields(t):
+        words = _words(name)
+        if words[-1:] != ["name"] and (name.replace("_", "").lower() in ("createdby", "createby")
+                                       or any(w.rstrip("s") in _OWNER_WORDS for w in words)):
+            return True
+    return False
 
 
 def _idor(p: _Project, handlers: list) -> list:
@@ -990,6 +1002,9 @@ def _idor(p: _Project, handlers: list) -> list:
         state = (h.route.meta.get("auth") or {}).get("state", "unknown")
         owned = any(_owner_field(p, s.entity) for s in open_) or any(
             _flat(str(x).rsplit(".", 1)[-1]) in _OWNER_IDS for s in open_ for x in s.labels)
+        if state in ("public", "unprotected") and \
+                any(a.name.rsplit(".", 1)[-1].startswith("Requires") for a in [*h.m.annotations, *h.t.annotations]):
+            state = "unknown"      # a Shiro annotation, which the auth rules do not judge
         public_read = verbs <= {"GET", "HEAD"} and state in ("public", "unprotected") and worst.kind == "read"
         severity = "low" if public_read else "medium" if worst.kind != "read" or owned else "low"
         labels = ", ".join(f"`{x}`" for x in sorted(
