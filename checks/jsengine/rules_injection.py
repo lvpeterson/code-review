@@ -157,6 +157,8 @@ def _judge_arguments(model, flow, call) -> Optional[list]:
     """The arguments of a program that is run without a shell: they matter when the program reads
     one of them as code."""
     args = call.get("args") or []
+    if args and args[0].get("k") == "spread":
+        return ["which argument is the program is not written here"]
     if len(args) < 2 or args[1].get("k") in ("obj", "func"):
         return None  # the second argument is the options
     program = _program_of(model, flow.file, args[0])

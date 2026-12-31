@@ -37,9 +37,18 @@ _NUMERIC = {"Number", "parseInt", "parseFloat", "Boolean", "BigInt", "isNaN", "i
 _SAME = {"Object", "Array", "decodeURIComponent", "decodeURI", "atob", "btoa", "structuredClone", "Set", "Map",
          "URL", "URLSearchParams", "Error", "Buffer", "unescape", "FormData", "Headers"}
 _PRISMA_CLIENT = re.compile(r"generated/(.*/)?prisma|prisma/(.*/)?client", re.I)
+# a folder any generator may write to: Prisma's when its client is imported from it by name
+_GENERATED_CLIENT = re.compile(r"generated/(.*/)?client", re.I)
+# lodash functions that only copy: each value stays under its own name
+_COPIES = {"clone", "cloneDeep", "pick", "omit", "merge", "assign", "defaults", "defaultsDeep"}
 # methods whose name alone says that they take SQL text: reported on an object that is not traced, too
 _TELLING = {"$queryRawUnsafe", "$executeRawUnsafe", "whereRaw", "andWhereRaw", "orWhereRaw", "orderByRaw",
             "groupByRaw", "havingRaw", "orHavingRaw", "joinRaw", "fromRaw"}
+# how many arguments a rest parameter that is spread again is followed for
+_SPREAD = 8
+# methods that move the elements of a list to other positions
+_MOVES = {"shift", "unshift", "splice", "reverse", "sort", "toSorted", "toReversed", "toSpliced"}
+_UNPLACED = "which argument the spread hands on is not followed"
 _ENCODERS = {"encodeURIComponent", "encodeURI", "escape"}
 # Node functions that only build a new value from their arguments
 _PURE = {("path", "join"), ("path", "resolve"), ("path", "relative"), ("path", "dirname"), ("path", "extname"),
@@ -166,7 +175,9 @@ class Calls:
 
     def imported(self, frame, imp, name) -> V.Val:
         if imp.resolved not in self.model.ir and (
-                name == "PrismaClient" or name in ("Prisma", "default", "*") and _PRISMA_CLIENT.search(imp.spec)):
+                name == "PrismaClient" or name in ("Prisma", "default", "*") and (
+                    _PRISMA_CLIENT.search(imp.spec) or _GENERATED_CLIENT.search(imp.spec)
+                    and any(n.get("imported") in ("PrismaClient", "Prisma") for n in imp.names))):
             # Prisma writes its client into a folder of the app, which is not kept with the code
             return V.Val(syms=frozenset([("@prisma/client", _path((name,)))]))
         if imp.resolved is None:
@@ -326,14 +337,40 @@ class Calls:
                     solver.keep_write(frame, cell, value)
         return V.Val(funcs=frozenset([ref]))
 
-    def arguments(self, frame, state, e) -> list:
-        out = []
-        for a in e.get("args") or []:
-            if a.get("k") == "spread":
-                out.append(V.elements(self.solver.eval(frame, state, a.get("e"))))
-            else:
+    def arguments(self, frame, state, e) -> tuple[list, int | None]:
+        """(the values passed, the position from which a spread leaves it open which one is where)."""
+        out, at = [], None
+        given = e.get("args") or []
+        for i, a in enumerate(given):
+            if a.get("k") != "spread":
                 out.append(self.solver.eval(frame, state, a))
-        return [self.solver.poisoned(state, v) for v in out]
+                continue
+            value = self.solver.eval(frame, state, a.get("e"))
+            placed = self.positions(frame, a.get("e") or {}, value) if i == len(given) - 1 else None
+            if placed is None:
+                at = len(out) if at is None else at
+                out.append(V.elements(value))
+            else:
+                out += placed
+        return [self.solver.poisoned(state, v) for v in out], at
+
+    def positions(self, frame, node, v: V.Val) -> list | None:
+        """The arguments `...node` hands on, by position, when `node` is a rest parameter that still
+        holds what it was given."""
+        if node.get("k") != "name" or v.obj is not None or v.unk or "*" in (v.fields or ()):
+            return None
+        held = {(t.src, t.path) for t in v.traces.values()}
+        if len(held) != 1:
+            return None
+        src, path = held.pop()
+        if path or src[0] != "p" or src[1] not in self.program.scope(frame.fn.id):
+            return None
+        params = self.program.functions[src[1]][1].params
+        param = params[src[2]] if src[2] < len(params) else None
+        if param is None or not param.rest or param.name != node.get("id") \
+                or self.program.writes(src[1], param.name) > 1:
+            return None
+        return [V.member(v, str(k)) for k in range(_SPREAD)]
 
     def call(self, frame, state, e) -> V.Val:
         solver = self.solver
@@ -370,14 +407,21 @@ class Calls:
             recv = solver.poisoned(state, recv)
         else:
             fnv = solver.eval(frame, state, callee)
-        args = self.arguments(frame, state, e)
+        args, at = self.arguments(frame, state, e)
         name = render(callee)
         if recv is not None and recv.obj is not None and prop and (sym := recv.obj.receiver(prop)):
             fnv = fnv.with_(syms=fnv.syms | {sym})
 
         if prop in ("call", "apply") and recv is not None and recv.funcs | recv.syms \
                 and ("global", ("Reflect",)) not in recv.syms:
-            rest = args[1:] if prop == "call" else ([V.elements(args[1])] * 6 if len(args) > 1 else [])
+            if prop == "call":
+                rest, at = args[1:], None if at is None else max(at - 1, 0)
+            else:
+                rest, at = [], None
+                if len(args) > 1:
+                    rest = self.positions(frame, args_in[1], args[1])
+                    if rest is None:  # the list is made of anything: its parameters are not told apart
+                        rest = [_unplaced(V.elements(args[1]))] * 6
             fnv, args, recv, prop = recv, rest, None, None
         elif prop == "bind" and recv is not None and recv.funcs | recv.syms:
             return recv
@@ -388,17 +432,16 @@ class Calls:
         for fid in (f for a in args if handed for f in a.funcs):
             solver.hand_on(fid, handed)
 
-        self.check_sinks(frame, state, e, fnv, recv, prop, args, name)
+        self.check_sinks(frame, state, e, fnv, recv, prop, args, name, at)
         self.check_handed(frame, e, recv, args)
         self.uploads(frame, state, e, fnv, recv, prop, args, name, line)
 
-        at = next((i for i, a in enumerate(args_in) if a.get("k") == "spread"), None)
         for i, a in enumerate(args):
             answers = frozenset(s for s in a.syms if s[1] in _ANSWERS)
             for fid in fnv.funcs if answers else ():
                 solver.hand_on((fid, i), answers)
         if fnv.funcs:
-            out = V.join_all(self.apply(frame, state, fid, self.spread(args, at, fid), line, name, e)
+            out = V.join_all(self.apply(frame, state, fid, self.spread(args, at, fid), line, name, e, at)
                              for fid in sorted(fnv.funcs))
             if len(fnv.funcs) + len(fnv.syms) > 1:
                 out = V.doubt(out, f"`{name}` may be more than one function")
@@ -406,7 +449,7 @@ class Calls:
         if fnv.cls and (e["k"] == "new" or callee.get("k") == "name" and callee.get("id") == "super"):
             for cls in fnv.cls:
                 for fid in self.program.constructors(cls):
-                    self.apply(frame, state, fid, self.spread(args, at, fid), line, name, e)
+                    self.apply(frame, state, fid, self.spread(args, at, fid), line, name, e, at)
             return V.Val(cls=fnv.cls)
         if recv is not None and recv.obj is not None and prop:
             if prop == "on" and len(args) > 1 and args[1].funcs:
@@ -469,6 +512,9 @@ class Calls:
                 else:
                     values = [recv if i == -1 else args[i] for i in m.passes
                               if (i == -1 and recv is not None) or 0 <= i < len(args)]
+                if wanted[0].startswith("lodash") and wanted[1][-1] in _COPIES:
+                    copied = args if m.passes is None else values
+                    return V.join_all(copied).with_(syms=fnv.syms)
                 out = V.flat(V.join_all(V.flat(v) for v in values))
                 return out.with_(syms=fnv.syms)
         return None
@@ -503,6 +549,14 @@ class Calls:
             return V.reshape(everything, V.STRMAP)
         if head == "Object" and tail == "create":
             return V.CONST
+        if head == "structuredClone":
+            return first
+        if head == "Object" and tail == "entries" and first.closed and first.fields is not None:
+            values = list(first.fields.values()) + ([V.Val(first.traces)] if first.traces else [])
+            # the names of a literal are written in the code, unless some were computed
+            key = V.flat(first) if "*" in first.fields else V.CONST
+            pairs = {str(i): V.Val(fields={"0": key, "1": v}, closed=True) for i, v in enumerate(values)}
+            return V.Val(unk=first.unk, fields=pairs, closed=True)
         if head in _SAME:
             if head in ("Set", "Map", "Array", "Object") and first.closed:
                 return first
@@ -516,6 +570,8 @@ class Calls:
         """A method of a string, array, collection or promise."""
         first = args[0] if args else V.CONST
         holder = (e.get("callee") or {}).get("obj")
+        if prop in _MOVES and holder and not recv.cls and self.positions(frame, holder, recv) is not None:
+            self.write_back(frame, state, holder, _shifted(recv))
         if prop in _PICKS:
             for fid in first.funcs:
                 if fid in self.program.functions:
@@ -526,7 +582,8 @@ class Calls:
             if prop in ("map", "flatMap"):
                 return V.Val(fields={"*": got}, closed=True)
             if prop in ("filter", "find", "findLast", "sort"):
-                return V.doubt(recv, f"it is picked by a function given to `{prop}` on line {line}")
+                got = _shifted(recv) if prop in ("filter", "sort") else recv
+                return V.doubt(got, f"it is picked by a function given to `{prop}` on line {line}")
             return V.CONST
         if prop in ("reduce", "reduceRight") and first.funcs:
             start = args[1] if len(args) > 1 else V.CONST
@@ -539,6 +596,18 @@ class Calls:
                 given = recv if prop == "then" and i == 0 else V.unknown("an error")
                 out += [self.apply(frame, state, f, [given], line, name, e) for f in a.funcs]
             return V.join_all(out)
+        if prop == "concat" and (recv.fields is not None or not args):  # of a list: its elements stay as they are
+            return _concatenated([recv, *args]) if args else recv
+        if prop == "slice" and recv.obj is None:
+            if not args:
+                return recv
+            if recv.fields is None:
+                return _shifted(recv.with_(lit=V.NOT_LITERAL))
+            # the positions shift
+            return V.Val(recv.traces, recv.unk, fields={"*": V.join_all(recv.fields.values())})
+        if prop in ("reverse", "sort", "toSorted", "toReversed", "toSpliced") and recv.obj is None:
+            if any(t.src[0] == "p" for t in recv.traces.values()):
+                return _shifted(recv)
         if prop in ("join", "concat"):
             joined = V.join_all([V.flat(recv)] + [V.flat(a) for a in args])
             return V.as_text(joined) if prop == "join" or recv.fields is None else joined
@@ -593,7 +662,7 @@ class Calls:
                 return name
         return None
 
-    def apply(self, frame, state, fid, args, line, name, e) -> V.Val:
+    def apply(self, frame, state, fid, args, line, name, e, at=None) -> V.Val:
         """What calling the first-party function `fid` does to its caller."""
         if fid not in self.program.functions:
             return V.CONST
@@ -609,7 +678,12 @@ class Calls:
         for i, p in enumerate(fn.params):
             if p.rest:
                 rest = given[i:]
-                given[i:] = [V.Val(fields={"*": V.join_all(rest)}, closed=True)] if rest else []
+                # each value at its position, up to the first spread that leaves it open
+                placed = min(len(rest) if at is None else max(at - i, 0), V.MAX_FIELDS)
+                fields = {str(j): v for j, v in enumerate(rest[:placed])}
+                if rest[placed:]:
+                    fields["*"] = V.join_all(rest[placed:])
+                given[i:] = [V.Val(fields=fields, closed=True)] if rest else []
         for key, record in list(summary.records.items()):
             value = V.substitute(record[3], fid, given, pick=partial(self.picked, record[0]))
             self.handle(frame, key, *record[:3], value, *record[4:])
@@ -636,7 +710,9 @@ class Calls:
             return args
         params = len(self.program.functions[fid][1].params)
         pool = V.join_all(args[at:])
-        if params - at > 1 or len(args) - at > 1:
+        # of a helper's own parameter, the values are not told apart at all
+        rest = at < params and self.program.functions[fid][1].params[at].rest
+        if params - at > 1 or len(args) - at > 1 or rest or _from_parameters(pool):
             pool = V.doubt(pool, "the arguments are spread, so which parameter holds the value is not followed")
         return args[:at] + [pool] * max(1, params - at)
 
@@ -748,7 +824,7 @@ class Calls:
                     self.handle(frame, key, sink, frame.rel, e.get("line", 0),
                                 self.sink_value(sink, V.join_all(rest)), frozenset([why]), report=False)
 
-    def check_sinks(self, frame, state, e, fnv, recv, prop, args, name) -> None:
+    def check_sinks(self, frame, state, e, fnv, recv, prop, args, name, at=None) -> None:
         hits = []
         for spec, path in fnv.syms:
             last = _path(path)[-1] if _path(path) else ""
@@ -797,7 +873,7 @@ class Calls:
         for sink, doubts, sure in hits:
             if sink not in seen:
                 seen.add(sink)
-                self.check_args(frame, state, e, sink, doubts, sure, args)
+                self.check_args(frame, state, e, sink, doubts, sure, args, at)
 
     def check_return(self, frame, value: V.Val, line: int) -> None:
         """The `return:` sinks: what a route handler returns, or a property inside it."""
@@ -838,7 +914,7 @@ class Calls:
                         self.solver.unknown_sites[key[:6]] = (sink, frame.rel, line)
                 return
 
-    def check_args(self, frame, state, e, sink, doubts, sure, args) -> None:
+    def check_args(self, frame, state, e, sink, doubts, sure, args, at) -> None:
         if sink.when is not None:
             option, wanted = sink.when
             found = None
@@ -861,22 +937,23 @@ class Calls:
                 return
             if found == "doubt":
                 doubts = doubts | {f"whether the option `{option}` is set here cannot be read"}
-        spread = next((i for i, a in enumerate(e.get("args") or []) if a.get("k") == "spread"), None)
+        written = e.get("args") or []
         positions = sink.args or range(len(args))
         rel, line = frame.rel, e.get("line", 0)
         for pos in positions:
-            if spread is not None and pos >= spread:
-                pos = spread
+            if at is not None and pos >= at:
+                pos = at
             if pos >= len(args):
                 continue
             value = self.sink_value(sink, args[pos])
-            expr = (e.get("args") or [])[pos]
+            expr = written[pos] if pos < len(written) else {}
+            unsure = {_UNPLACED} if at is not None and pos >= at and _from_parameters(value) else set()
             report = sure
             if parse_symbol(sink.symbol) in (("global", ("setTimeout",)), ("global", ("setInterval",))) \
                     and expr.get("k") not in ("tpl", "bin"):
                 report = False  # it is almost always a function
             key = (rel, line, e.get("col"), sink.rule, sink.kind, sink, pos)
-            self.handle(frame, key, sink, rel, line, value, frozenset(doubts), report)
+            self.handle(frame, key, sink, rel, line, value, frozenset(doubts | unsure), report)
 
     def picked(self, sink, a: V.Val, whole: bool) -> V.Val:
         """What counts of the argument `a` of a function that has `sink` in it."""
@@ -890,12 +967,14 @@ class Calls:
     def sink_value(self, sink, v: V.Val) -> V.Val:
         if sink.kind == "options":  # the object itself, not the values written into one
             if v.fields is not None:
-                return v.fields.get("*", V.CONST) if v.closed else V.Val(v.traces, v.unk)
+                unnamed = V.flat(v.fields.get("*", V.CONST))
+                return unnamed if v.closed else V.join(V.Val(v.traces, v.unk), unnamed)
             return V.Val(*V.everything_in(v))
         if sink.kind == "sql" and v.fields is not None:
             texts = [V.member(v, key) for key in ("text", "sql", "query") if key in v.fields]
             if texts:  # `{ text, values }`; what is not a literal may also be the text itself
-                return V.Val(*V.everything_in(V.join_all(texts + ([] if v.closed else [V.Val(v.traces, v.unk)]))))
+                rest = [] if v.closed else [V.Val(v.traces, v.unk)]
+                return V.Val(*V.everything_in(V.join_all([V.flat(t) for t in texts] + rest)))
         if sink.kind == "nosql":
             return _operators(v)
         return V.Val(*V.everything_in(v))
@@ -979,6 +1058,41 @@ def _state():
     from checks.jsengine.taint import State
 
     return State()
+
+
+def _from_parameters(v: V.Val) -> bool:
+    return any(t.src[0] == "p" for t in V.everything_in(v)[0].values())
+
+
+def _unplaced(v: V.Val) -> V.Val:
+    """`v`, taken from a helper's own list without knowing which of its elements it is."""
+    return V.map_traces(v, lambda t: t._replace(doubts=t.doubts | {_UNPLACED})
+                        if t.src[0] == "p" and _UNPLACED not in t.doubts else t)
+
+
+def _shifted(v: V.Val) -> V.Val:
+    """`v`, a list whose elements moved: each position may hold any of them."""
+    if v.obj is not None or not any(t.src[0] == "p" for t in v.traces.values()):
+        return v
+    fields = dict(v.fields or {})
+    fields["*"] = V.join(fields.get("*", V.CONST), V.elements(v))
+    return v.with_(fields=fields)
+
+
+def _concatenated(values) -> V.Val:
+    """The list of the elements of `values`, lists or single values."""
+    traces, unk, items = {}, None, []
+    for v in values:
+        if v.obj is not None:
+            v = V.flat(v)
+        if v.fields is not None and not all(k == "*" or k.isdigit() for k in v.fields):
+            items.append(v)  # an object, which is one element
+            continue
+        for t in v.traces.values():
+            V.add(traces, t)
+        unk = unk or v.unk
+        items += (v.fields or {}).values()
+    return V.Val(traces, unk, fields={"*": V.join_all(items)} if items else {}, closed=not traces)
 
 
 def _packaged(v: V.Val) -> bool:
