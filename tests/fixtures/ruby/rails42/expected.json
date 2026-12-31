@@ -1,6 +1,18 @@
 {
   "findings": [
     [
+      "RB-SCA-001",
+      "Gemfile.lock",
+      4,
+      null
+    ],
+    [
+      "RB-SCA-002",
+      "Gemfile.lock",
+      5,
+      null
+    ],
+    [
       "RB-CSRF-001",
       "app/controllers/reports_controller.rb",
       1,

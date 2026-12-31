@@ -86,10 +86,14 @@ def _keep_default(m: re.Match) -> bool:
     return _keep_name(m) and _is_default_cred(m)
 
 
+# Endings of a name that describes a secret and does not hold one.
+DESCRIBING_ENDINGS = (r"ttl|length|len|min|max|policy|name|id|arn|path|file|type|prefix|version|header|param|field|"
+                      r"rotation|expir\w*|count|enabled|required|regex")
+
+
 def _keep_name(m: re.Match) -> bool:
     name = m.group("name").lower()
-    return not re.search(r"(?:_|-|\b)(?:ttl|length|len|min|max|policy|name|id|arn|path|file|type|prefix|"
-                         r"version|header|param|field|rotation|expir\w*|count|enabled|required|regex)$", name)
+    return not re.search(rf"(?:_|-|\b)(?:{DESCRIBING_ENDINGS})$", name)
 
 
 _KNOWN_TOKEN = re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}|glpat-|gh[pousr]_|xox[baprs]-")

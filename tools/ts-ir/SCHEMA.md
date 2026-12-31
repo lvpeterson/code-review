@@ -77,6 +77,8 @@ unknown and lets the class prove nothing. A field name is given unquoted, with e
 
 Rules both frontends follow: `require('x')` and dynamic `import('x')` with a literal spec produce an `Import`; a destructured require (`const {Router} = require('express')`) produces names `Router -> Router`. Member access on an npm namespace keeps the namespace sym on the object (`express.Router` is `member(obj=name(sym="npm:express#default"), prop="Router")`). Declaration ids use the line of the declaring identifier.
 
+An alias that the tsconfigs including the file give to different files has one `Import` record per file, with the same spec, line and names. `Export.via` (helper only) is the local name of an import that the export hands on, else null.
+
 Re-exports: `export { a as b } from './x'` is `{"imported":"a","local":null,"exported":"b"}`, `export * as ns from` is `{"imported":"*","local":null,"exported":"ns"}` and `export * from` is `{"imported":"*","local":null,"exported":"*"}`. Type-only re-exports have no entry.
 
 `Export.value` is the expression of a default export that is not a plain identifier (`export default withAuth(h)`, an anonymous function or class), else null. `Export.local` is the name on the left of an `export {a as b}` clause without `from` (`a`), and the declared name of an `export import a = ..`, else null or absent.
