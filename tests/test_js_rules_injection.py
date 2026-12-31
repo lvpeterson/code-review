@@ -601,3 +601,175 @@ def test_spread_arguments(tmp_path, js_mode, setup, body, want):
         assert _scan(tmp_path, _HELPED + setup, body)
     else:
         _judged(tmp_path, js_mode, setup, body, want)
+
+
+# -- a helper that unpacks the arguments it was given -------------------------
+
+_UNPACKS = {
+    "destructured": "const run = (...args) => { const [text, params] = args; db.query(text, params); };",
+    "with_a_default": "const run = (...args) => { const [sql, values = []] = args; db.query(sql, values); };",
+    "in_the_parameter": "const run = (...[text, params]) => db.query(text, params);",
+    "shifted": "const run = (...args) => { const text = args.shift(); db.query(text, ...args); };",
+    "shifted_twice": "function run(...args) { const text = args.shift(); const p = args.shift(); db.query(text, p); }",
+    "at": "const run = (...args) => db.query(args.at(0), args.at(1));",
+    "sliced": "const run = (...args) => db.query(args.slice(0, 1)[0], ...args.slice(1));",
+}
+_SHIFTS = ("shifted", "shifted_twice")
+
+
+@pytest.mark.parametrize("kind", _UNPACKS)
+def test_bound_values_are_not_certain_when_a_helper_unpacks_them(tmp_path, js_mode, kind):
+    found = _scan(tmp_path, _HELPED + _UNPACKS[kind], f"run({_BOUND});")
+    assert all(f.confidence == "REVIEW" for f in found), [(f.line, f.description) for f in found]
+
+
+@pytest.mark.parametrize("kind", _UNPACKS)
+def test_built_text_is_reported_when_a_helper_unpacks_it(tmp_path, js_mode, kind):
+    # alone, there is only one argument it can be
+    _judged(tmp_path / "alone", js_mode, _UNPACKS[kind], f"run({_BUILT});", "JS-INJ-001")
+    # which one `shift` takes of several is not followed
+    _judged(tmp_path / "first", js_mode, _UNPACKS[kind], f"run({_BUILT}, [1]);",
+            "REVIEW" if kind in _SHIFTS else "JS-INJ-001")
+
+
+@pytest.mark.parametrize("run", [
+    "function run(list) { const [text, params] = list; db.query(text, params); }",
+    "function run(list) { const text = list.shift(); db.query(text, ...list); }",
+    "function run(list) { db.query(list.pop(), list); }",
+    "function inner(list) { db.query(list.shift(), list); }\nfunction run(list) { inner(list); }",
+])
+def test_a_list_parameter_that_is_unpacked(tmp_path, js_mode, run):
+    found = _scan(tmp_path / "bound", _HELPED + run, f"run([{_BOUND}]);")
+    assert all(f.confidence == "REVIEW" for f in found), [(f.line, f.description) for f in found]
+    _judged(tmp_path / "text", js_mode, run, f"run([{_BUILT}]);", "JS-INJ-001")
+    # request data taken from a list of its own is as certain as before
+    _judged(tmp_path / "request", js_mode, run, "run(req.body.list);", "JS-INJ-001")
+
+
+_NINE = "'log', '--oneline', '--graph', '--all', '--stat', '-n', '5', '--', req.query.path"
+_EIGHT = "'log', '--oneline', '--graph', '--all', '--stat', '-n', '--', req.query.path"
+_GIT = {
+    "rest": "const git = (...a) => run('git', ...a);",
+    "apply": "function git(...a) { return run.apply(null, a); }",
+    "call": "function git(...a) { return run.call(null, ...a); }",
+    "twice": "const mid = (...m) => run('git', ...m);\nconst git = (...a) => mid('-C', ...a);",
+}
+
+
+@pytest.mark.parametrize("kind", _GIT)
+def test_arguments_after_the_eighth_are_handed_on(tmp_path, js_mode, kind):
+    setup = "function run(...p) { exec(p.join(' ')); }\n" + _GIT[kind]
+    _judged(tmp_path / "nine", js_mode, setup, f"git({_NINE});", "REVIEW")
+    f = _scan(tmp_path / "eight", _HELPED + setup, f"git({_EIGHT});")
+    assert f and all("request data" in x.title for x in f)
+    assert not _scan(tmp_path / "fixed", _HELPED + setup,
+                     "git('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j');")
+
+
+@pytest.mark.parametrize("last", ["j", "k"])
+def test_a_named_parameter_after_the_eighth(tmp_path, js_mode, last):
+    setup = ("function run(a, b, c, d, e, f, g, h, i, j, k) { exec(" + last + "); }\n"
+             "const git = (...all) => run(...all);")
+    given = "'1', '2', '3', '4', '5', '6', '7', '8', '9', req.query.p, req.query.q"
+    _judged(tmp_path, js_mode, setup, f"git({given});", "REVIEW")
+
+
+@pytest.mark.parametrize("run", [
+    "const run = (...args) => send(...args);",
+    "const run = (...args) => send.apply(null, args);",
+])
+def test_bound_values_stay_quiet_behind_a_spread_of_a_spread(tmp_path, js_mode, run):
+    setup = "function send(...a) { db.query(a[0], a[1]); }\n" + run
+    _judged(tmp_path, js_mode, setup, f"run({_BOUND});", None)
+
+
+@pytest.mark.parametrize("run", [
+    "const run = (...a) => hi.apply(...a);",
+    "function run(a) { return hi.apply(...a); }",
+])
+def test_apply_with_spread_arguments_does_not_stop_the_analysis(tmp_path, js_mode, run):
+    setup = "function hi(x) { return x; }\n" + run
+    _judged(tmp_path, js_mode, setup, "run(null, [req.body.a]); exec(req.body.b);", "JS-INJ-003")
+
+
+@pytest.mark.parametrize("run,around", [
+    ("const run = (...a) => sh.apply(...a);", "run(%s);"),
+    ("function run(a) { return sh.apply(...a); }", "run([%s]);"),
+    ("function run(...a) { return sh.apply(...a.slice(0)); }", "run(%s);"),
+])
+def test_apply_with_spread_arguments_hands_on_the_list(tmp_path, js_mode, run, around):
+    setup = "function sh(x) { exec(x); }\n" + run
+    _judged(tmp_path / "request", js_mode, setup, around % "null, [req.body.a]", "REVIEW")
+    assert not _scan(tmp_path / "fixed", _HELPED + setup, around % "null, ['ls']")
+
+
+_LISTED = "function sh(r) { exec(r.body.c); }\nfunction other(r) {}\n"
+
+
+@pytest.mark.parametrize("call", [
+    "mws.slice(1).forEach((h) => h(req));",
+    "mws.slice(1).map((h) => h(req));",
+    "mws.slice(1).reduce((x, h) => h(req), 1);",
+    "mws.slice().forEach((h) => h(req));",
+    "mws.slice(1).slice(0).forEach((h) => h(req));",
+    "[other, sh].slice(1).forEach((h) => h(req));",
+    "mws.push(other); mws.slice(1).forEach((h) => h(req));",
+    "for (const h of mws.slice(1)) h(req);",
+    "mws.slice(1)[0](req);",
+])
+def test_a_slice_of_a_list_of_handlers_is_not_quiet(tmp_path, js_mode, call):
+    found = _scan(tmp_path, _HELPED + _LISTED + "const mws = [other, sh];", call)
+    assert [f.check_id for f in found] == ["JS-INJ-003"]
+
+
+@pytest.mark.parametrize("body,want", [
+    ("const l = ['a']; l.push(req.body.a); exec(l.slice(1).join(' '));", "JS-INJ-003"),
+    ("[req.body.a, 'b'].slice(0).forEach((x) => exec(x));", "JS-INJ-003"),
+    ("['a', 'b'].slice(1).forEach((x) => exec(x));", None),
+])
+def test_a_slice_of_a_list_of_data(tmp_path, js_mode, body, want):
+    _judged(tmp_path, js_mode, "", body, want)
+
+
+@pytest.mark.parametrize("run", [
+    "function run(o) { for (const [k, v] of Object.entries(o)) exec(v.join(' ')); }",
+    "function run(o) { Object.entries(o).forEach(([k, v]) => exec(v.join(' '))); }",
+])
+def test_unpacking_what_was_made_of_a_parameter_stays_certain(tmp_path, js_mode, run):
+    _judged(tmp_path, js_mode, run, "run({ c: [req.query.a, 'now'] });", "JS-INJ-003")
+
+
+# -- which element of a list it is -------------------------------------------
+
+_SPREAD = "'select * from t where id = $1', [req.query.a]"
+
+
+@pytest.mark.parametrize("setup,body", [
+    ("function run(...args) { args.shift(); db.query(args[0]); }", "run(req.query.a, 'select 1');"),
+    ("function run(list) { list.shift(); db.query(list[0]); }", "run([req.query.a, 'select 1']);"),
+    ("function run(...args) { args.reverse(); db.query(args[0], args[1]); }", "run([req.query.a], 'select $1');"),
+    ("function run(...args) { db.query(args.reverse()[0]); }", "run(req.query.a, 'select 1');"),
+    ("", "const q = [[req.query.a], 'select $1'];\nq.reverse();\ndb.query(q[0], q[1]);"),
+    ("", "const q = [req.query.a, 'select 1'];\nq.shift();\ndb.query(q[0]);"),
+    ("", f"db.query(...[{_SPREAD}]);"),
+    ("", f"const q = [{_SPREAD}];\ndb.query(...q);"),
+    ("const build = x => ['select * from t where id = $1', [x]];", "db.query(...build(req.query.a));"),
+])
+def test_a_value_at_another_position_is_not_certain(tmp_path, js_mode, setup, body):
+    found = _scan(tmp_path, _HELPED + setup, body)
+    assert all(f.confidence == "REVIEW" for f in found), [(f.line, f.description) for f in found]
+
+
+@pytest.mark.parametrize("setup,body,want", [
+    ("function run(...args) { args.shift(); db.query(args[0]); }", "run('tag', 'select ' + req.query.a);", "REVIEW"),
+    ("function run(...args) { args.reverse(); db.query(args[0]); }", "run([1], 'select ' + req.query.a);", "REVIEW"),
+    ("function run(...args) { args.reverse(); db.query(args[0]); }", "run('select ' + req.query.a);", "JS-INJ-001"),
+    ("", "db.query(...['select ' + req.query.a, [1]]);", "REVIEW"),
+    ("", "db.query(...['select ' + req.query.a]);", "JS-INJ-001"),
+    ("", "const l = req.body.list;\nl.shift();\ndb.query(l[0]);", "JS-INJ-001"),
+    ("", "const parts = ['select ', req.query.a];\ndb.query(parts.join(''));", "JS-INJ-001"),
+    ("", "const parts = ['select '];\nparts.push(...['x', req.query.a]);\ndb.query(parts.join(''));", "JS-INJ-001"),
+    ("", "const todo = [req.query.a];\nwhile (todo.length) { db.query('select ' + todo.shift()); }", "JS-INJ-001"),
+])
+def test_built_text_at_another_position_is_reported(tmp_path, js_mode, setup, body, want):
+    _judged(tmp_path, js_mode, setup, body, want)

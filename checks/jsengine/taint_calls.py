@@ -30,6 +30,7 @@ _PASS = {"valueOf", "slice", "at", "get", "getAll", "entries", "values", "keys",
 # methods whose callback decides which elements count
 _PICKS = {"find", "findLast", "findIndex", "findLastIndex", "some", "every", "filter"}
 _TESTS = {"includes", "indexOf", "lastIndexOf", "startsWith", "endsWith", "test", "search", "has", "localeCompare"}
+_FOLDS = {"reduce", "reduceRight"}
 _STORES = {"push", "unshift", "add", "set", "append", "splice", "fill"}
 _EACH = {"map", "flatMap", "forEach", "filter", "find", "findLast", "some", "every", "findIndex", "sort"}
 _NUMERIC = {"Number", "parseInt", "parseFloat", "Boolean", "BigInt", "isNaN", "isFinite", "Symbol",
@@ -44,11 +45,11 @@ _COPIES = {"clone", "cloneDeep", "pick", "omit", "merge", "assign", "defaults", 
 # methods whose name alone says that they take SQL text: reported on an object that is not traced, too
 _TELLING = {"$queryRawUnsafe", "$executeRawUnsafe", "whereRaw", "andWhereRaw", "orWhereRaw", "orderByRaw",
             "groupByRaw", "havingRaw", "orHavingRaw", "joinRaw", "fromRaw"}
-# how many arguments a rest parameter that is spread again is followed for
-_SPREAD = 8
 # methods that move the elements of a list to other positions
 _MOVES = {"shift", "unshift", "splice", "reverse", "sort", "toSorted", "toReversed", "toSpliced"}
-_UNPLACED = "which argument the spread hands on is not followed"
+# of these, the ones after which it is open what stands at which position of the list itself
+_REORDERS = {"shift", "splice", "reverse", "sort"}
+_UNPLACED = V.UNPLACED
 _ENCODERS = {"encodeURIComponent", "encodeURI", "escape"}
 # Node functions that only build a new value from their arguments
 _PURE = {("path", "join"), ("path", "resolve"), ("path", "relative"), ("path", "dirname"), ("path", "extname"),
@@ -351,6 +352,8 @@ class Calls:
                 at = len(out) if at is None else at
                 out.append(V.elements(value))
             else:
+                if at is None:
+                    at = len(out) + V.SPREAD  # from here on the positions are not told apart
                 out += placed
         return [self.solver.poisoned(state, v) for v in out], at
 
@@ -370,7 +373,8 @@ class Calls:
         if param is None or not param.rest or param.name != node.get("id") \
                 or self.program.writes(src[1], param.name) > 1:
             return None
-        return [V.member(v, str(k)) for k in range(_SPREAD)]
+        # and, last, whatever there is after them
+        return [V.member(v, str(k)) for k in range(V.SPREAD)] + [_unplaced(V.after_spread(v))]
 
     def call(self, frame, state, e) -> V.Val:
         solver = self.solver
@@ -400,10 +404,13 @@ class Calls:
             else:
                 fnv = self.member(frame, recv, prop)
                 stored = recv.fields or {}
-                if prop in _STORES | _EACH | _PASS and "*" in stored and prop not in stored:
+                if prop in _STORES | _EACH | _PASS | _FOLDS and "*" in stored and prop not in stored:
                     # `cache.get(k)` calls the Map, not the package object that is kept in it
-                    own = recv.with_(fields={k: v for k, v in stored.items() if k != "*"})
-                    fnv = fnv.with_(syms=self.member(frame, own, prop).syms)
+                    own = self.member(frame, recv.with_(fields={k: v for k, v in stored.items() if k != "*"}), prop)
+                    fnv = fnv.with_(syms=own.syms)
+                    if recv.closed and all(k == "*" or k.isdigit() for k in stored):
+                        # and on a list, not one of the functions kept in it
+                        fnv = fnv.with_(funcs=own.funcs)
             recv = solver.poisoned(state, recv)
         else:
             fnv = solver.eval(frame, state, callee)
@@ -417,11 +424,17 @@ class Calls:
             if prop == "call":
                 rest, at = args[1:], None if at is None else max(at - 1, 0)
             else:
+                # the list is the second argument, or comes out of a spread that stands for both
+                listed = args[1] if len(args) > 1 else None
+                if at is not None and at <= 1:
+                    listed = V.join_all(args[at:])
                 rest, at = [], None
-                if len(args) > 1:
-                    rest = self.positions(frame, args_in[1], args[1])
+                if listed is not None:
+                    rest = self.positions(frame, args_in[1], listed) if len(args_in) > 1 else None
                     if rest is None:  # the list is made of anything: its parameters are not told apart
-                        rest = [_unplaced(V.elements(args[1]))] * 6
+                        rest = [_unplaced(V.elements(listed))] * 6
+                    else:
+                        at = V.SPREAD
             fnv, args, recv, prop = recv, rest, None, None
         elif prop == "bind" and recv is not None and recv.funcs | recv.syms:
             return recv
@@ -570,7 +583,9 @@ class Calls:
         """A method of a string, array, collection or promise."""
         first = args[0] if args else V.CONST
         holder = (e.get("callee") or {}).get("obj")
-        if prop in _MOVES and holder and not recv.cls and self.positions(frame, holder, recv) is not None:
+        if prop in _REORDERS and holder and _is_list(recv):
+            self.write_back(frame, state, holder, _reordered(recv))
+        elif prop in _MOVES and holder and not recv.cls and self.positions(frame, holder, recv) is not None:
             self.write_back(frame, state, holder, _shifted(recv))
         if prop in _PICKS:
             for fid in first.funcs:
@@ -585,7 +600,7 @@ class Calls:
                 got = _shifted(recv) if prop in ("filter", "sort") else recv
                 return V.doubt(got, f"it is picked by a function given to `{prop}` on line {line}")
             return V.CONST
-        if prop in ("reduce", "reduceRight") and first.funcs:
+        if prop in _FOLDS and first.funcs:
             start = args[1] if len(args) > 1 else V.CONST
             return V.join(start, V.join_all(
                 self.apply(frame, state, f, [start, V.elements(recv)], line, name, e) for f in first.funcs))
@@ -604,8 +619,10 @@ class Calls:
             if recv.fields is None:
                 return _shifted(recv.with_(lit=V.NOT_LITERAL))
             # the positions shift
-            return V.Val(recv.traces, recv.unk, fields={"*": V.join_all(recv.fields.values())})
+            return recv.with_(fields={"*": V.join_all(recv.fields.values())}, lit=V.NOT_LITERAL)
         if prop in ("reverse", "sort", "toSorted", "toReversed", "toSpliced") and recv.obj is None:
+            if _is_list(recv):
+                return _reordered(recv)
             if any(t.src[0] == "p" for t in recv.traces.values()):
                 return _shifted(recv)
         if prop in ("join", "concat"):
@@ -628,7 +645,13 @@ class Calls:
         if prop in _PASS:
             if recv.obj is not None:
                 return None
-            out = V.elements(recv) if prop in ("get", "pop", "shift", "at") else V.flat(recv)
+            if prop in ("pop", "shift", "at") and _from_parameters(recv):
+                # which of a helper's arguments it is, is not followed; `at(0)` also names its position
+                out, n = V.any_one(recv), first.lit
+                if prop == "at" and type(n) in (int, float) and n >= 0 and n == int(n):
+                    out = V.join(V.member(recv, str(int(n))), out)
+            else:
+                out = V.elements(recv) if prop in ("get", "pop", "shift", "at") else V.flat(recv)
             if prop in ("get", "getAll") and args:
                 out = out.with_(unk=recv.unk)
             return out
@@ -938,6 +961,9 @@ class Calls:
         written = e.get("args") or []
         positions = sink.args or range(len(args))
         rel, line = frame.rel, e.get("line", 0)
+        spread = written[at] if at is not None and at < len(written) else {}
+        # `query(...[text, values])`: the list is handed on as one value
+        mixed = spread.get("k") == "spread" and _several(self.solver.eval(frame, state, spread.get("e")))
         for pos in positions:
             if at is not None and pos >= at:
                 pos = at
@@ -945,7 +971,8 @@ class Calls:
                 continue
             value = self.sink_value(sink, args[pos])
             expr = written[pos] if pos < len(written) else {}
-            unsure = {_UNPLACED} if at is not None and pos >= at and _from_parameters(value) else set()
+            unsure = {_UNPLACED} if at is not None and pos >= at \
+                and (mixed or _from_parameters(value)) else set()
             report = sure
             if parse_symbol(sink.symbol) in (("global", ("setTimeout",)), ("global", ("setInterval",))) \
                     and expr.get("k") not in ("tpl", "bin"):
@@ -1030,7 +1057,7 @@ class Calls:
                         continue
                     name = fn.params[t.src[2]].name if t.src[2] < len(fn.params) else None
                     if name in _REQUEST_NAMES and t.path and t.path[0] in _REQUEST_PARTS:
-                        text = ".".join((name,) + t.path)
+                        text = ".".join((name,) + t.path).replace("?", "*").replace("+", "*")
                         why = f"this function is not known to handle a route; `{name}` is taken as a request from its name"
                         got = t._replace(src=("s", text), source=(rel, fn.line, text), path=(),
                                          doubts=t.doubts | {why},
@@ -1068,12 +1095,31 @@ def _unplaced(v: V.Val) -> V.Val:
                         if t.src[0] == "p" and _UNPLACED not in t.doubts else t)
 
 
+def _several(v: V.Val) -> bool:
+    """A list with more than one position."""
+    return v.obj is None and sum(k == "*" or k.isdigit() for k in v.fields or ()) > 1
+
+
+def _is_list(v: V.Val) -> bool:
+    """A list with several positions, or one of a caller, who knows how many it has."""
+    if v.obj is not None or v.cls:
+        return False
+    if v.fields:
+        return all(k == "*" or k.isdigit() for k in v.fields) and (_several(v) or not v.closed and _from_parameters(v))
+    return any(t.src[0] == "p" and t.shape not in (V.TEXT, V.STRMAP) for t in v.traces.values())
+
+
+def _reordered(v: V.Val) -> V.Val:
+    """`v`, a list of which it is no longer followed what stands where."""
+    return V.Val(unk=v.unk, fields={"*": V.any_one(v)}, closed=True)
+
+
 def _shifted(v: V.Val) -> V.Val:
     """`v`, a list whose elements moved: each position may hold any of them."""
     if v.obj is not None or not any(t.src[0] == "p" for t in v.traces.values()):
         return v
     fields = dict(v.fields or {})
-    fields["*"] = V.join(fields.get("*", V.CONST), V.elements(v))
+    fields["*"] = V.join(fields.get("*", V.CONST), V.any_one(v))
     return v.with_(fields=fields)
 
 
