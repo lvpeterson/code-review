@@ -579,3 +579,36 @@ def test_regex_query_built_by_a_helper(tmp_path, js_mode):
     head = _MONGO + "const byName = q => ({ name: { $regex: q } });\n"
     body = "User.find({ $and: [{ $or: [byName(req.query.q)] }] });"
     _expect(_handler(tmp_path, body, head), "JS-RES-004", "certain", js_mode)
+
+
+# -- a recursive merge whose target is chosen first -------------------------------------
+
+_CHOSEN = ("const isObj = v => v && typeof v === 'object';\n"
+           "function merge(dst, src) {\n  DECL\n  for (const k in src) {\n"
+           "    if (isObj(src[k])) out[k] = merge(FROM[k], src[k]);\n    else out[k] = src[k];\n  }\n"
+           "  return out;\n}\n")
+
+
+@pytest.mark.parametrize("declared", [
+    "const out = isObj(dst) ? dst : {};",
+    "const out = !isObj(dst) ? {} : dst;",
+    "const out = dst || {};",
+    "const out = dst ?? {};",
+    "const out = isObj(dst) && dst || {};",
+    "let out;\n  out = dst;",
+    "let out;\n  out = isObj(dst) ? dst : {};",
+    "let out = dst;\n  if (!isObj(out)) out = {};",
+    "const base = dst || {};\n  const out = isObj(base) ? base : {};",
+])
+@pytest.mark.parametrize("read", ["dst", "out"])
+def test_a_merge_into_a_chosen_target(tmp_path, js_mode, declared, read):
+    head = _CHOSEN.replace("DECL", declared).replace("FROM", read)
+    _expect(_handler(tmp_path, "merge(store, req.body);", head), "JS-PROTO-001", "certain", js_mode)
+
+
+@pytest.mark.parametrize("declared", [
+    "const out = {};", "const out = { ...dst };", "const out = Object.assign({}, dst);",
+])
+def test_a_merge_into_a_new_object(tmp_path, js_mode, declared):
+    head = _CHOSEN.replace("DECL", declared).replace("FROM", "dst")
+    _expect(_handler(tmp_path, "merge(store, req.body);", head), "JS-PROTO-001", None, js_mode)

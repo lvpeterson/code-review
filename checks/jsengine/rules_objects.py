@@ -850,14 +850,44 @@ _WRITERS = re.compile(r"set|assign|define|copy|put|write|add|extend|merge|clone"
 _WRITING = ("Object.assign", "Object.defineProperty", "Reflect.set", "Reflect.defineProperty", "_.set", "_.assign")
 
 
-def _writes_by_key(nodes: list, targets: set, keys: set, own: str) -> Optional[str]:
-    """Does the recursion put something into a target under the key it walks: "yes", "maybe" when a
-    function that is not followed is handed the target and the key, else None."""
-    maybe = None
-    holds = set(targets)
+def _either(value) -> set:
+    """The names whose object `value` may be: `x`, `x || {}`, `ok ? x : {}`. A copy of `x` is not `x`."""
+    out, stack = set(), [value]
+    while stack:
+        e = stack.pop()
+        if not isinstance(e, dict):
+            continue
+        k = e.get("k")
+        if k == "name":
+            out.add(e.get("id"))
+        elif k == "bin" and e.get("op") in ("||", "??", "&&"):
+            stack += [e.get("r")] if e["op"] == "&&" else [e.get("l"), e.get("r")]
+        elif k == "cond":
+            stack += [e.get("then"), e.get("else")]
+        elif k == "assignx":
+            stack += [e.get("target"), e.get("value")]
+    return out
+
+
+def _holding(nodes: list, targets: set) -> set:
+    """`targets` and the names that may hold one of them."""
+    given = []
     for n in nodes:
-        if n.get("k") == "var" and n.get("name") and _unwrapped(n.get("init")).get("id") in targets:
-            holds.add(n["name"])
+        if n.get("k") == "var" and n.get("name"):
+            given.append((n["name"], _either(n.get("init"))))
+        elif n.get("k") in ("assign", "assignx") and n.get("op", "=") in ("=", "||=", "??=") \
+                and (n.get("target") or {}).get("k") == "name":
+            given.append((n["target"].get("id"), _either(n.get("value"))))
+    holds = set(targets)
+    while more := {name for name, of in given if of & holds} - holds:
+        holds |= more
+    return holds
+
+
+def _writes_by_key(nodes: list, holds: set, keys: set, own: str) -> Optional[str]:
+    """Does the recursion put something into one of `holds` under the key it walks: "yes", "maybe" when a
+    function that is not followed is handed the object and the key, else None."""
+    maybe = None
     for n in nodes:
         target = _assigned_to(n)
         if target and target.get("k") == "member":
@@ -931,13 +961,14 @@ def _merge_of(model, rel: str, fn, functions: list) -> Optional[_Merge]:
         if not keys:
             continue
         targets = {p.name for i, p in enumerate(fn.params) if i != index and p.name} - sources
+        holds = _holding(nodes, targets) - sources
         # the next turn writes into what the target has under the key
         into = {n["name"] for n in nodes if n.get("k") == "var" and n.get("name")
-                and any((r.get("obj") or {}).get("id") in targets for r in _reads_of(n.get("init")))}
-        down = any((d.get("obj") or {}).get("id") in targets and (_computed(d) or {}).get("id") in keys
+                and any((r.get("obj") or {}).get("id") in holds for r in _reads_of(n.get("init")))}
+        down = any((d.get("obj") or {}).get("id") in holds and (_computed(d) or {}).get("id") in keys
                    or d.get("k") == "name" and d.get("id") in into
                    for c in calls for a in c.get("args") or [] for d in _walk(a))
-        written = down and _writes_by_key(nodes, targets, keys, fn.name)
+        written = down and _writes_by_key(nodes, holds, keys, fn.name)
         if not written:
             continue
         checks = [_key_check(model, rel, [fn, *inner], key, fn.end_line or fn.line, True) for key in keys]
