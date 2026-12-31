@@ -1473,6 +1473,11 @@ _FAST_DIGESTS = {"md5Hex", "sha1Hex", "sha256Hex", "sha512Hex", "md5DigestAsHex"
 
 
 _BYTE_DIGESTS = {"md5", "sha", "sha1", "sha256", "sha384", "sha512", "md5Digest"}
+# calls that only write bytes as text, on these classes
+_TEXT_FORMS = {"encode", "encodeToString", "encodeAsString", "encodeBase64String", "encodeBase64URLSafeString",
+               "encodeBase64", "encodeHex", "encodeHexString", "toHexString", "formatHex", "printHexBinary",
+               "printBase64Binary"}
+_TEXT_CLASSES = {"Base64", "Base64Utils", "Hex", "HexFormat", "HexUtils", "DatatypeConverter"}
 _BCRYPTS = ("org.springframework.security.crypto.bcrypt.BCrypt", "org.mindrot.jbcrypt.BCrypt")
 
 
@@ -1487,9 +1492,21 @@ def _stored(expr):
         elif expr.get("k") == "call" and expr["name"] in (_STRING_OPS - {"valueOf"}) | {"toUpperCase", "toLowerCase"} \
                 and isinstance(expr.get("obj"), dict) and not _class_name(expr["obj"]):
             expr = expr["obj"]
+        elif expr.get("k") == "new" and simple(expr.get("type")) == "String" and expr.get("args"):
+            expr = expr["args"][0]
+        elif expr.get("k") == "call" and expr["name"] in _TEXT_FORMS and len(expr.get("args") or []) == 1 \
+                and _text_class(expr.get("obj")):
+            expr = expr["args"][0]
         else:
             break
     return expr
+
+
+def _text_class(obj) -> bool:
+    """`Base64.getEncoder()`, `java.util.HexFormat.of()`, `Hex`: written on a known class that only encodes."""
+    while isinstance(obj, dict) and obj.get("k") == "call" and obj.get("obj"):
+        obj = obj["obj"]
+    return simple(_dotted(obj)) in _TEXT_CLASSES
 
 
 def _slow_hash(body, call) -> bool:
@@ -1561,7 +1578,7 @@ def _custom_encoders(model, r: _Report) -> None:
         if _source(expr) == {raw}:
             how = "returns the password unchanged, so it is stored as plain text"
         elif digests := [s.node for s in body.calls
-                         if s.name in _FAST_DIGESTS and raw in _names(s.node.get("args") or [])
+                         if s.name in _FAST_DIGESTS | _BYTE_DIGESTS and raw in _names(s.node.get("args") or [])
                          and s.on("org.apache.commons.codec.digest.DigestUtils",
                                   "org.springframework.util.DigestUtils")]:
             stored = _stored(expr)
