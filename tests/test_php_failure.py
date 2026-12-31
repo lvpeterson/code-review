@@ -3,7 +3,7 @@ of its own, the scan ends with exit code 3, and nothing gets safer because of it
 import pytest
 
 from checks.php import coverage, credentials, flow, login_seen, parse, plain_login, rules_taint, rules_uses, session_writes
-from checks.php import project as php_project
+from checks.php import pages, project as php_project
 from core import failures
 from enumerator import enumerate_target
 from tests.test_php_login import ADMIN, CHECK, DB, LOGIN
@@ -213,3 +213,53 @@ def test_reading_that_ends_for_code_too_deep_is_a_failed_part(site, monkeypatch)
     monkeypatch.setattr(php_project.Project, "_globals_written", boom(RecursionError))
     code, failed = parts(site)
     assert len(failed) == 1 and "RecursionError" in failed[0]
+
+
+# ------------------------------------------------------------------ the list of pages survives
+
+BROKEN = {
+    "an error": lambda monkeypatch: fails_when(monkeypatch, php_project, "parse", lambda t: t == SITE["bad.php"]),
+    "an error in its names": lambda monkeypatch: fails_when(
+        monkeypatch, php_project.Project, "_name_file",
+        lambda self, path, rel, text, tree: rel == "bad.php" and tree._from != -1),
+    "too long to parse": lambda monkeypatch: monkeypatch.setattr(
+        php_project, "parse", lambda t, real=php_project.parse: parse._not_parsed(t.encode(), "too long")
+        if t == SITE["bad.php"] else real(t)),
+}
+
+
+@pytest.mark.parametrize("how", BROKEN)
+def test_a_file_that_was_not_read_stays_a_page(site, monkeypatch, how):
+    (site / "defs.php").write_text("<?php\nfunction help() {}\n", encoding="utf-8")
+    (site / "entry.php").write_text("<?php\nrequire __DIR__ . '/bad.php';\n", encoding="utf-8")
+    BROKEN[how](monkeypatch)
+    code, failed = parts(site)
+    assert states(code)["/bad.php"] == "unknown" and states(code)["/entry.php"] == "unknown"
+    assert "/defs.php" not in states(code) and states(code)["/admin.php"] == "protected"
+    assert len(failed) == (how != "too long to parse")
+    reason = next(r for r in code.routes if r.path == "/bad.php").meta["auth_unresolved"]
+    assert "was not read" in reason and SECRET not in reason
+    text = next(f.description for f in code.findings if f.check_id == "AUTH-001" and f.file == "bad.php")
+    assert "No login check found" not in text
+
+
+ALL_PAGES = {"/login.php", "/db.php", "/admin.php", "/bad.php", "/good.php", "/f.php"}
+LOSES_THE_JUDGES = {
+    "the judges": (session_writes.SessionWrites, "__init__"), "judged": (plain_login, "judged"),
+    "the pages": (pages, "_top"), "the check's name": (login_seen.LoginSeen, "__init__"),
+    "routes": (plain_login, "routes"), "why unknown": (plain_login, "_why_unknown"),
+}
+
+
+@pytest.mark.parametrize("name", LOSES_THE_JUDGES)
+def test_the_list_of_pages_is_never_lost(site, monkeypatch, name):
+    before = set(states(parts(site)[0]))
+    owner, what = LOSES_THE_JUDGES[name]
+    if name == "why unknown":
+        (site / "x.php").write_text("<?php\nsession_start();\ninclude $x;\necho 'a';\n", encoding="utf-8")
+        before = set(states(parts(site)[0]))
+    monkeypatch.setattr(owner, what, boom())
+    code, failed = parts(site)
+    assert set(states(code)) >= before and set(states(code)) <= ALL_PAGES | {"/x.php"}
+    assert set(states(code).values()) == {"unknown"}
+    assert len(failed) == 1 and SECRET not in failed[0]
