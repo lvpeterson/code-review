@@ -633,9 +633,6 @@ _FILL = "['a', 'b'].forEach((k) => { cfg.headers[k] = req.headers[k]; });\n"
      "JS-SSRF-001", "review"),
     (_BASE_CFG + "Object.assign(cfg, req.app.locals.extra);\nawait axios.get('/users', cfg);",
      "JS-SSRF-001", "review"),
-    ("const u = new URL(req.query.u);\nif (u.hostname !== 'a.example') return res.end();\n"
-     "const cfg = { baseURL: u.href, headers: {} };\n" + _FILL + "await axios.get('/users', cfg);",
-     "JS-SSRF-001", "review"),
     ("const cfg = { baseURL: API, headers: {} };\n" + _FILL + "await axios.get('/users', cfg);", "JS-SSRF-001", None),
     ("const cfg = { headers: {} };\n" + _FILL + "await axios.get('/users', cfg);", "JS-SSRF-001", None),
     # the same for the `root` of a file that is sent

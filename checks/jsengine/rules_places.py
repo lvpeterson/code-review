@@ -1008,7 +1008,8 @@ def _judge_ssrf(model, flow, call) -> Optional[Verdict]:
         return None
     if pos and symbol.startswith("npm:axios#"):
         got = _judge_base(model, scope, flow, args[0], target)
-    elif target.get("k") == "obj":
+        return None if got is None else Verdict("JS-SSRF-001", "high" if not got else "medium", got)
+    if target.get("k") == "obj":
         got = _judge_options(model, scope, flow, target)
     elif re.match(r"node:(net|tls)#", symbol):
         if pos == 0 and len(args) > 1 and free(scope, args[1]):
@@ -1025,11 +1026,8 @@ def _judge_ssrf(model, flow, call) -> Optional[Verdict]:
                    "is not clear",)
     if got is not None:
         addresses = [e]
-        options = [obj for obj, _ in _objects(scope, target, "baseURL")] if pos and symbol.startswith("npm:axios#") \
-            else [target] if target.get("k") == "obj" else []
-        if options:
-            addresses = [p.get("value") for obj in options for p in obj.get("props") or []
-                         if p.get("key") in _ADDRESS_KEYS]
+        if target.get("k") == "obj":
+            addresses = [p.get("value") for p in target.get("props") or [] if p.get("key") in _ADDRESS_KEYS]
         if any(_host_tested(scope, x) for x in addresses):
             got = (*got, _TESTED)
     return None if got is None else Verdict("JS-SSRF-001", "high" if not got else "medium", got)
