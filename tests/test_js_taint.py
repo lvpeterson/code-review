@@ -885,3 +885,39 @@ def test_too_much_joining_leaves_a_gap(tmp_path, js_mode, monkeypatch):
     model = _model(tmp_path, {"app.js": _constraints(20)})
     taint.flows(model, routes_express.discover(model)[0], SINKS, sanitizers=SANITIZERS, models=MODELS)
     assert taint.gaps(model)
+
+
+def test_merging_again_gives_the_same_value():
+    from checks.jsengine import taint_values as V
+
+    def val(*doubts):
+        return V.traced(V.Trace(("p", "f", 0), doubts=frozenset(doubts)))
+    old = V.coarser(val("a"))
+    for other in (val("b", "c"), val("b", "c", "d"), val("b")):
+        for joined in (V.join(old, other), V.join(other, old)):
+            assert V.signature(joined) == V.signature(old)
+    assert V.better(*(next(iter(v.traces.values())) for v in (old, val()))).doubts == frozenset()
+
+
+def test_parameters_of_unrelated_functions_do_not_wake_the_readers(tmp_path, js_mode, monkeypatch):
+    callers = "".join(f"function c{i}(a, b) {{ keep(a.x{i}); keep(b); }}\n" for i in range(60))
+    code = _app("exec(kept);", "let kept;\nfunction keep(v) { kept = v; }\nfunction show() { exec(kept); }\n" + callers)
+    walks = []
+    walk = taint.Solver.walk
+    monkeypatch.setattr(taint.Solver, "walk", lambda self, fid: (walks.append(fid), walk(self, fid)))
+    found = _flows(tmp_path, code)
+    assert len(walks) < 4 * 66
+    assert _verdict(found) == "untraced"  # still said to be unknown, not a constant
+
+
+def test_recursion_into_a_nested_argument_settles(tmp_path, js_mode, monkeypatch):
+    code = _app("const o = { list: [{}] };\nfill(o, req.body.u);\nexec(o.a.b.c.d.e.url);\nexec(o.url);",
+                "function fill(node, v) {\n  node.url = v;\n  fill(node.a, v);\n  fill(node.b, v);\n  fill(node[v], v);\n}\n")
+    code = code.replace("exec(o.url)", "exec(\n  o.url)")
+    walks = []
+    walk = taint.Solver.walk
+    monkeypatch.setattr(taint.Solver, "walk", lambda self, fid: (walks.append(fid), walk(self, fid)))
+    model = _model(tmp_path, {"app.js": code})
+    found = taint.flows(model, routes_express.discover(model)[0], SINKS, sanitizers=SANITIZERS, models=MODELS)
+    assert not [g for g in taint.gaps(model) if "settle" in g[2]] and len(walks) < 40
+    assert len({f.line for f in found if f.source}) == 2  # the deep one and the one at the top

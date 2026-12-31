@@ -32,9 +32,18 @@ class Trace(NamedTuple):
         return self.src, self.path, self.clean, self.shape
 
 
+MERGED = "too many values come together here to follow each one"
+
+
+def _cost(t: Trace):
+    # without MERGED, which is put on again after each merge: counting it would let two traces take turns
+    merged = MERGED in t.doubts
+    return len(t.doubts) - merged, merged, len(t.steps)
+
+
 def better(a: Trace, b: Trace) -> Trace:
     """Of two traces of one thing, the one that is more proven."""
-    return b if (len(b.doubts), len(b.steps)) < (len(a.doubts), len(a.steps)) else a
+    return b if _cost(b) < _cost(a) else a
 
 
 def add(into: dict, t: Trace) -> None:
@@ -90,9 +99,6 @@ def weight(v: Val) -> int:
     if v.heavy is None:
         v.heavy = len(v.traces) + sum(1 + weight(f) for f in (v.fields or {}).values())
     return v.heavy
-
-
-MERGED = "too many values come together here to follow each one"
 
 
 def _merged(traces: dict) -> dict:

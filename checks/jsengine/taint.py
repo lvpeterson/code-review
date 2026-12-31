@@ -51,6 +51,14 @@ class Summary:
                 frozenset((k, V.signature(v)) for k, v in self.param_writes.items()), self.throws)
 
 
+def _own_parameters(v: V.Val, known) -> V.Val:
+    """`v` without the parameters of functions that are not `known`; that something was there stays visible."""
+    if all(t.src[0] != "p" or known(t.src[1]) for t in V.flatten(v)[0].values()):
+        return v
+    return V.join(V.map_traces(v, lambda t: t if t.src[0] != "p" or known(t.src[1]) else None),
+                  V.unknown("a parameter of another function was stored here"))
+
+
 class State:
     """The values of the local names on one path, and what is in doubt on it."""
 
@@ -182,16 +190,17 @@ class Solver:
         v = self.cells.get(key, V.CONST)
         scope = self.program.scope(frame.fn.id)
 
-        def foreign(t):
-            return t if t.src[0] != "p" or t.src[1] in scope else None
-
-        if any(t.src[0] == "p" and t.src[1] not in scope for t in V.flatten(v)[0].values()):
-            v = V.join(V.map_traces(v, foreign), V.unknown("a parameter of another function was stored here"))
+        v = _own_parameters(v, lambda f: f in scope)
         if key[0] == "this" and self.instances.get(key[1], 0) > 1:
             v = V.doubt(v, f"`{key[1][1]}` has more than one instance; which one holds this value is not followed")
         return v
 
     def write_cell(self, key, value: V.Val):
+        # parameters no reader of this cell can know: keeping them would wake the readers for nothing
+        if key[0] == "this":
+            value = _own_parameters(value, lambda f: self.program.class_of(f) == key[1])
+        elif key[0] in self.program.functions:
+            value = _own_parameters(value, lambda f: f in self.program.scope(key[0]) or key[0] in self.program.scope(f))
         old = self.cells.get(key)
         new = value if old is None else V.join(old, value)
         if old is None or V.signature(old) != V.signature(new):
@@ -216,7 +225,11 @@ class Solver:
         if old is not None:  # summaries only grow
             new.ret = V.join(old.ret, new.ret)
             for k, r in old.records.items():
-                new.records.setdefault(k, r)
+                now = new.records.get(k)
+                if now is None:
+                    new.records[k] = r
+                elif now[3] is not r[3]:
+                    new.records[k] = now[:3] + (V.join(r[3], now[3]),) + now[4:]
             for target, source in ((new.writes, old.writes), (new.param_writes, old.param_writes)):
                 for k, v in source.items():
                     target[k] = V.join(target[k], v) if k in target else v
@@ -464,6 +477,8 @@ class Solver:
 
     def keep_param_write(self, frame, index, path, value):
         key = (index, path)
+        if len(key[1]) > V.MAX_DEPTH:  # as deep as a value goes; recursion would lengthen it for ever
+            key, value = (key[0], key[1][:V.MAX_DEPTH - 1] + (None,)), V.flat(value)
         old = frame.summary.param_writes.get(key)
         frame.summary.param_writes[key] = value if old is None else V.join(old, value)
 
