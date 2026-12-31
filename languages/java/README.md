@@ -361,13 +361,23 @@ Request values are followed inside one method and one call away from a route han
 
 What can be missed or suppressed:
 
-- Limits at a proxy, gateway outside the project or WAF cannot be seen. Any type, method, annotation,
-  dependency or setting whose name suggests throttling or a CAPTCHA silences RES-002 and DES-001 for the
-  whole project, whether or not it covers that endpoint.
+- Limits at a proxy, gateway outside the project or WAF cannot be seen. A name silences RES-002 and DES-001
+  (for the whole project) only when its words say rate limit, throttle, bucket, CAPTCHA, login attempts or
+  lockout and it is in use: an annotation; a login or flow handler or one call away from it; a filter,
+  interceptor, aspect or authentication handler; web.xml; a gateway or bucket4j filter setting. Whether it
+  covers the endpoint is not checked. Other such names are listed in the finding. A limiter reached only
+  through two or more calls is listed, not trusted.
 - Login through web.xml form login or HTTP Basic alone is not counted as a login endpoint.
 - A page size changed by another method, or a value passed through two or more methods, is not followed.
 - Paging helpers other than PageRequest (PageHelper and similar), and URL reads through library calls
   such as ImageIO.read(url), are not checked.
+- RES-006 follows an upload copied or written to a file inside one method only. A file written by one
+  method and opened by another is not followed.
+- RES-004 does not report a value whose type is a number, id or enum. A restricted or unknown type is REVIEW.
+  split, replaceAll and matches on a receiver of unknown type (other than a lambda parameter) are not checked.
+- RES-005 does not report file and class path URLs. A JVM default timeout in a build or start file, or a
+  bounded wait anywhere in the project for HttpClient, makes it REVIEW.
+- CONSUME-001 follows a StringBuilder that took the value, not other containers.
 - Any comparison of a count or size silences RES-006, without proof that it stops the read.
 - Exponential patterns built from overlapping alternatives, such as (a|aa)+, are not detected.
 - Timeouts of WebClient, Feign, Apache HttpClient and OkHttp are not checked. A client with a connect

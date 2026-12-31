@@ -19,6 +19,61 @@ _BOUND = {"RequestParam", "PathVariable", "RequestBody", "RequestHeader", "Cooki
 _SIMPLE = {"String", "int", "Integer", "long", "Long"}
 _KEEP = {"trim", "strip", "toString", "toLowerCase", "toUpperCase", "intern", "substring", "orElse", "get"}
 _STATIC_KEEP = {"valueOf", "format", "join", "parseInt", "parseLong", "requireNonNull"}
+# what a regular expression can come in, and what cannot carry one
+_TEXT = {"String", "CharSequence", "StringBuilder", "StringBuffer"}
+_NUMBERS = {"int", "long", "short", "byte", "double", "float", "boolean", "char", "Integer", "Long", "Short", "Byte",
+            "Double", "Float", "Boolean", "Character", "BigInteger", "BigDecimal"}
+_INERT = _NUMBERS | {"UUID", "Instant", "LocalDate", "LocalDateTime", "LocalTime", "OffsetDateTime",
+                     "ZonedDateTime", "Date"}
+_CONTAINERS = {"List", "Set", "Collection", "Map", "Optional"}
+# parameter annotations that bind or mark a value without restricting what it may hold
+_UNRESTRICTING = _BOUND | {"NotNull", "NotBlank", "NotEmpty", "Nullable", "NonNull", "Nonnull", "Valid", "Validated",
+                           "Parameter", "ApiParam", "DefaultValue", "Encoded"}
+
+
+def _facts(model, body) -> dict:
+    """What several rules ask about one method, read once."""
+    cache = model.cache.setdefault("resources_facts", {})
+    facts = cache.get(id(body))
+    if facts is None:
+        facts = cache[id(body)] = {"inits": {}, "held": {}, "receivers": set(), "conditions": set(),
+                                   "checked": set(), "escaped": None, "lambdas": set()}
+        for n in sites.walk(body.m.body):
+            k = n.get("k")
+            if k == "local" and n.get("name") and n.get("init") is not None:
+                facts["inits"].setdefault(n["name"], n["init"])
+                facts["held"].setdefault(id(_strip_cast(n["init"])), n["name"])
+            elif k == "if":
+                facts["conditions"].update(x["id"] for x in sites.walk(n.get("c")) if x.get("k") == "name")
+            elif k == "call":
+                if n.get("obj") is not None:
+                    facts["receivers"].add(id(_strip_cast(n["obj"])))
+                if _CHECKING.search(n.get("name") or ""):
+                    facts["checked"].update(x["id"] for x in sites.walk(n.get("args")) if x.get("k") == "name")
+            elif k == "lambda":
+                facts["lambdas"].update(n.get("params") or [])
+    return facts
+
+
+def _kind_of_type(model, body, text: str) -> str:
+    """"text" (may hold a pattern), "inert" (a number, id or enum) or "unknown"."""
+    text = (text or "").strip()
+    base, _, rest = text.partition("<")
+    name = base.strip().rsplit(".", 1)[-1]
+    if rest:
+        inner = [a.strip().rsplit(".", 1)[-1] for a in rest.rstrip(">. []").split(",")]
+        if name in _CONTAINERS and all(a in _TEXT for a in inner):
+            return "text"
+        return "inert" if name in _CONTAINERS and all(a in _INERT for a in inner) else "unknown"
+    if name.endswith(("[]", "...")):
+        name = name.rstrip("[]. ")
+        return "text" if name in _TEXT or name == "char" else "unknown"
+    if name in _TEXT:
+        return "text"
+    if name in _INERT:
+        return "inert"
+    decl = model.index.resolve_type(base.strip(), body.f) if base else None
+    return "inert" if decl is not None and decl.kind == "enum" else "unknown"
 
 
 # -- where request values are -----------------------------------------------
@@ -37,9 +92,10 @@ def _from_request(body, call) -> bool:
         sites.is_type(body, body.type_of(call.get("obj")), *_REQUEST)
 
 
-def _flow(body, e, names):
+def _flow(body, e, names, text=False):
     """How a request value reaches `e`: "direct", "derived" (a getter or another method's parameter),
-    "wrapped" (through a call that may escape or bound it) or None."""
+    "wrapped" (through a call that may escape or bound it) or None. With `text`, a value that became a number is
+    dropped: it can no longer carry a pattern."""
     found = set()
     stack = [(e, None)]
     while stack:
@@ -64,6 +120,9 @@ def _flow(body, e, names):
                 found.add(how or "direct")
             elif name == "quote":
                 continue    # Pattern.quote: the value is literal text from here on
+            elif text and (name in ("parseInt", "parseLong", "hashCode", "length")
+                           or name == "valueOf" and (obj or {}).get("id") in _NUMBERS):
+                continue
             elif name in _STATIC_KEEP:
                 stack += [(a, how) for a in args] + [(obj, how)]
             elif name in _KEEP:
@@ -75,24 +134,31 @@ def _flow(body, e, names):
     return next((h for h in ("direct", "derived", "wrapped") if h in found), None)
 
 
-def _locals(body, names: dict) -> dict:
+def _locals(model, body, names: dict, text: bool) -> dict:
     for n in sites.walk(body.m.body):
         if n.get("k") == "local" and n.get("name"):
             name, value = n["name"], n.get("init")
+            if text and n.get("type") not in (None, "var") and _kind_of_type(model, body, n["type"]) == "inert":
+                continue
         elif n.get("k") == "assign" and (n.get("target") or {}).get("k") == "name":
             name, value = n["target"].get("id"), n.get("value")
         else:
             continue
-        how = _flow(body, value, names)
+        how = _flow(body, value, names, text)
         if how:
             names[name] = how
         elif any(x.get("k") == "call" and x.get("name") == "quote" for x in sites.walk(value)):
             names.pop(name, None)
+        elif text and n.get("k") == "assign" and name in names \
+                and any(x.get("k") == "name" and x.get("id") in names for x in sites.walk(value)) \
+                and any(x.get("k") == "call" for x in sites.walk(value)):
+            names[name] = "wrapped"     # q = TABLE.get(q): what it holds now is not what was sent
     return names
 
 
-def _request_names(model, routes, handlers) -> dict:
-    """id(Body) -> {variable: "direct" | "derived"}, including one call away from a handler."""
+def _request_names(model, routes, handlers, text=False) -> dict:
+    """id(Body) -> {variable: "direct" | "derived"}, including one call away from a handler. With `text`, only
+    values that can carry a pattern: "direct" then needs a string type and no restricting annotation."""
     out, by_method = {}, {id(b.m): b for b in sites.bodies(model)}
     for body in sites.bodies(model):
         names = {}
@@ -100,11 +166,16 @@ def _request_names(model, routes, handlers) -> dict:
         if route is not None:
             for p in body.m.params:
                 anns = {a.name.rsplit(".", 1)[-1] for a in p.annotations}
+                kind = _kind_of_type(model, body, p.type) if text else None
+                if kind == "inert":
+                    continue
                 if anns & _BOUND or (not anns and p.type in _SIMPLE):
                     names[p.name] = "direct"
+                    if text and (kind != "text" or anns - _UNRESTRICTING):
+                        names[p.name] = "derived"
                 elif not anns and p.type.endswith(("Request", "Form", "Dto", "DTO", "Query")):
                     names[p.name] = "derived"
-        out[id(body)] = _locals(body, names)
+        out[id(body)] = _locals(model, body, names, text)
     hops: dict[int, dict] = {}
     bounded: dict[tuple[int, str], bool] = {}
 
@@ -120,20 +191,21 @@ def _request_names(model, routes, handlers) -> dict:
             if site.node["k"] != "call" or not site.args:
                 continue
             passed = [(i, a) for i, a in enumerate(site.args)
-                      if _flow(body, a, out[id(body)]) in ("direct", "derived")
-                      and not (a.get("k") == "name" and is_bounded(body, a["id"]))]
+                      if _flow(body, a, out[id(body)], text) in ("direct", "derived")
+                      and not (not text and a.get("k") == "name" and is_bounded(body, a["id"]))]
             if not passed:
                 continue
             targets = model.index.resolve_call(body.f, body.t, body.m, site.node)
             if len(targets) != 1 or id(targets[0][1]) not in by_method:
                 continue
+            callee = by_method[id(targets[0][1])]
             params = targets[0][1].params
             for i, _a in passed:
-                if i < len(params):
-                    hops.setdefault(id(by_method[id(targets[0][1])]), {})[params[i].name] = "derived"
+                if i < len(params) and not (text and _kind_of_type(model, callee, params[i].type) == "inert"):
+                    hops.setdefault(id(callee), {})[params[i].name] = "derived"
     for body in sites.bodies(model):
         if id(body) in hops:
-            out[id(body)] = _locals(body, {**hops[id(body)], **out[id(body)]})
+            out[id(body)] = _locals(model, body, {**hops[id(body)], **out[id(body)]}, text)
     return out
 
 
@@ -144,24 +216,62 @@ def _mentions(expr, name: str) -> bool:
 _CHECKING = re.compile(r"(?i)valid|check|limit|clamp|cap|restrict|sanit|^min$|verify|assert")
 
 
-def _capped(body, name: str, skip=None) -> bool:
+def _comparisons(cond, name: str):
+    """"big" or "small" for each comparison in `cond` that, when true, says `name` is large or is small."""
+    stack = [(cond, False)]
+    while stack:
+        n, negated = stack.pop()
+        if not isinstance(n, dict):
+            continue
+        if n.get("k") == "unary" and n.get("op") == "!":
+            stack.append((n.get("e"), not negated))
+        elif n.get("k") == "bin" and n.get("op") in ("&&", "||"):
+            stack += [(n.get("l"), negated), (n.get("r"), negated)]
+        elif n.get("k") == "bin" and n.get("op") in ("<", "<=", ">", ">="):
+            big, small = (n.get("l"), n.get("r")) if n["op"].startswith(">") else (n.get("r"), n.get("l"))
+            for side, kind in ((big, "big"), (small, "small")):
+                if _mentions(side, name):
+                    yield ("small" if kind == "big" else "big") if negated else kind
+
+
+def _assigns(block, name: str) -> bool:
+    return any(n.get("k") == "assign" and (n.get("target") or {}).get("id") == name for n in sites.walk(block))
+
+
+def _rejects(block, name: str) -> bool:
+    """The block leaves without using the value."""
+    return any(n.get("k") in ("throw", "continue", "break")
+               or n.get("k") == "return" and not _mentions(n.get("e"), name) for n in sites.walk(block))
+
+
+def _bounds_above(node: dict, name: str) -> bool:
+    """This `if`, `?:` or loop keeps `name` from being larger than some value. A lower bound does not count."""
+    k = node.get("k")
+    if k == "if":
+        then, other = node.get("then"), node.get("else")
+        for kind in _comparisons(node.get("c"), name):
+            if kind == "big" and (_assigns(then, name) or _rejects(then, name)
+                                  or _mentions(other, name) and not _mentions(then, name)):
+                return True
+            if kind == "small" and (_rejects(other, name) or _assigns(other, name)
+                                    or _mentions(then, name) and not _assigns(then, name)):
+                return True
+    elif k == "cond":
+        a, b = _mentions(node.get("a"), name), _mentions(node.get("b"), name)
+        return any((b and not a) if kind == "big" else (a and not b) for kind in _comparisons(node.get("c"), name))
+    elif k in ("while", "do"):
+        return _assigns(node.get("body"), name) and "big" in _comparisons(node.get("c"), name)
+    return False
+
+
+def _capped(body, name: str) -> bool:
     """The variable has an upper bound, or is handed to something that looks like it gives one."""
     for p in body.m.params:
         if p.name == name and sites.annotation(p.annotations, "Max", "Range", "DecimalMax"):
             return True
     for n in sites.walk(body.m.body):
-        if n is skip:
-            continue
-        if n.get("k") == "bin" and n.get("op") in ("<", "<=", ">", ">="):
-            upper, other = (n.get("l"), n.get("r")) if n["op"].startswith(">") else (n.get("r"), n.get("l"))
-            lower = other
-            # `name > X` or `X < name` bounds it from above; so does `name <= X` unless X is 0 or 1
-            if upper and _mentions(upper, name) and sites.literal(lower) not in (0, 1, -1):
-                return True
-            if lower and _mentions(lower, name) and sites.literal(upper) not in (0, 1, -1, None):
-                return True
-            if lower and _mentions(lower, name) and (upper or {}).get("k") in ("name", "field"):
-                return True
+        if _bounds_above(n, name):
+            return True
         if n.get("k") == "call" and _CHECKING.search(n.get("name") or "") \
                 and any(_mentions(a, name) for a in n.get("args") or []):
             return True
@@ -214,44 +324,132 @@ def _config_body_limits(model) -> list:
 
 # -- throttling, RES-002 and DES-001 ------------------------------------------
 
-_RATE = re.compile(r"(?i)rate[_\-]?limit|throttl|bucket4j|captcha|turnstile|brute[_\-]?force|dosfilter|"
-                   r"qosfilter|flow[_\-]?control|sentinelresource|anti[_\-]?bot")
-_LOCKOUT = re.compile(r"(?i)lock[_\-]?out|lock(account|user)|account[_\-]?lock(?!ed)|failed[_\-]?(login|attempt)|"
-                      r"(login|signin|password|pwd|auth|otp)\w{0,12}?(attempt|retry|fail\w{0,8}count)")
-_RETRY = re.compile(r"(?i)max[_\-]?(retry|attempt)|retry[_\-]?(count|limit)")
+# matched against the words of a name joined with spaces, so only whole words count
+_RATE = re.compile(r"\b(rate ?limit(?:s|er|ers|ing|ed)?|throttl(?:e|es|ed|er|ers|ing)|bucket(?:s| 4j)?(?! name)|"
+                   r"(?:re|h)? ?captcha|turnstile|brute ?force|do ?s ?filter|qo ?s ?filter|anti ?bot|sentinel resource)\b")
+_LOCKOUT = re.compile(r"\b(lock ?outs?|(?:login|sign ?in|log in|password|pwd|auth|otp) (?:\w+ )?"
+                      r"(?:attempts?|retry|retries|fail(?:ed|ure)? count)|fail(?:ed|ure)? (?:login|sign ?in|attempt)s?|"
+                      r"(?:login|sign ?in) fail(?:ed)? count)\b")
+_RETRY = re.compile(r"\b(max (?:retry|retries|attempts?)|(?:retry|attempts?) (?:count|limit))\b")
+_NEARLY = re.compile(r"\b(lock (?:account|user)s?|account locked?)\b")     # worth naming, proves nothing
+_STORAGE = re.compile(r"\b(s|s3|gcs|oss|minio|storage) bucket")
 _AUTHISH = re.compile(r"(?i)login|auth|passw|user|account|security|otp")
+# types whose code runs around a request or a login: what they name is in use
+_AROUND = re.compile(r"(Filter|Interceptor|GatewayFilterFactory|UserDetailsService|AuthenticationProvider|"
+                     r"AuthenticationFailureHandler|AuthenticationSuccessHandler|UserDetailsChecker)(Adapter)?$")
+_REGISTERS = re.compile(r"^(addFilter\w*|addInterceptor\w*|setFilter|filters)$")
 
 
-def _signals(model) -> tuple[bool, bool]:
-    """(a rate limit or CAPTCHA, a lockout or retry counter) anywhere in the project."""
-    words: list[tuple[str, str]] = []       # (word, file it is in)
-    for f in model.files:
-        words += [(i, f.path) for i in f.imports]
-        for t in iter_types(f):
-            words += [(t.name, f.path)] + [(a.name, f.path) for a in t.annotations]
-            for m in t.methods:
-                words += [(m.name, f.path)] + [(a.name, f.path) for a in m.annotations]
-            words += [(x.name, f.path) for x in t.fields]
+def _says(text: str, pattern) -> bool:
+    joined = " ".join(_words(text))
+    return bool(pattern.search(_STORAGE.sub(" ", joined)))
+
+
+def _body_names(body) -> list[str]:
+    """The names one method uses: what it calls, reads, creates and declares."""
+    out = [a.name for a in body.m.annotations] + [a.name for a in body.t.annotations]
+    out += [p.type for p in body.m.params] + [p.name for p in body.m.params]
+    for s in body.calls:
+        out += [s.name, s.owner or ""]
+    for n in sites.walk(body.m.body):
+        k = n.get("k")
+        if k == "name":
+            out.append(n.get("id") or "")
+        elif k == "field":
+            out.append(n.get("name") or "")
+        elif k == "local":
+            out += [n.get("name") or "", n.get("type") or ""]
+    return out
+
+
+def _used_bodies(model, flow_bodies: list) -> dict:
+    """id -> Body for the flow handlers, the code around requests and logins, and one call away from them."""
+    used = {id(b): b for b in flow_bodies}
+    subtypes: dict[str, list] = {}
     for body in sites.bodies(model):
-        words += [(s.name, body.f.path) for s in body.calls]
+        parents = [p.split("<")[0].rsplit(".", 1)[-1] for p in body.t.extends + body.t.implements]
+        for parent in parents:
+            subtypes.setdefault(parent, []).append(body)
+        if any(_AROUND.search(p) for p in parents) \
+                or sites.annotation(body.t.annotations, "WebFilter", "Aspect", "Provider") \
+                or sites.annotation(body.m.annotations, "EventListener") \
+                and any("Authentication" in p.type for p in body.m.params) \
+                or any(s.node["k"] == "call" and _REGISTERS.match(s.name) or s.name == "FilterRegistrationBean"
+                       for s in body.calls):
+            used[id(body)] = body
+    by_method = {id(b.m): b for b in sites.bodies(model)}
+    for body in list(used.values()):
+        for site in body.calls:
+            if site.node["k"] != "call":
+                continue
+            for owner, method in model.index.resolve_call(body.f, body.t, body.m, site.node):
+                if id(method) in by_method:
+                    used[id(by_method[id(method)])] = by_method[id(method)]
+                if method.body is None:     # an interface: what implements it
+                    for other in subtypes.get(owner.name, ()):
+                        if other.m.name == method.name:
+                            used[id(other)] = other
+    return used
+
+
+def _signals(model, flow_bodies: list) -> tuple[bool, bool, list, list]:
+    """(a rate limit or CAPTCHA is in use, a lockout or retry counter is in use, names that suggest a rate
+    limit but are not seen in use, the same for a lockout)."""
+    used = _used_bodies(model, flow_bodies)
+    in_use: list[tuple[str, str]] = []      # (name, file it is in)
+    seen: list[tuple[str, str]] = []
+    for body in used.values():
+        names = _body_names(body)
+        if _AROUND.search(body.t.name) or any(_AROUND.search(p.split("<")[0])
+                                              for p in body.t.extends + body.t.implements):
+            names.append(body.t.name)
+        in_use += [(n, body.f.path) for n in names]
+    for f in model.files:
+        seen += [(i, f.path) for i in f.imports]
+        for t in iter_types(f):
+            seen.append((t.name, f.path))
+            annotations = list(t.annotations)
+            for m in t.methods:
+                seen.append((m.name, f.path))
+                annotations += m.annotations
+            for x in t.fields:
+                seen.append((x.name, f.path))
+                annotations += x.annotations
+            in_use += [(a.name, f.path) for a in annotations]
+            if any(_AROUND.search(p.split("<")[0]) for p in t.extends + t.implements) \
+                    or sites.annotation(t.annotations, "WebFilter", "Aspect"):
+                in_use.append((t.name, f.path))
+    for body in sites.bodies(model):
+        seen += [(s.name, body.f.path) for s in body.calls]
     for module in model.modules:
-        words += [(d[1], "") for d in module.effective_dependencies + module.uncertain_dependencies]
+        seen += [(d[1], "") for d in module.effective_dependencies + module.uncertain_dependencies]
         for cv in model.config_for(f"{module.dir}/_" if module.dir else "_").entries():
-            words += [(cv.raw_key, cv.file), (cv.value, cv.file)]
+            text = f"{cv.raw_key}={cv.value}"
+            filtering = "requestratelimiter" in text.lower() or cv.raw_key.startswith("bucket4j.filters")
+            (in_use if filtering else seen).append((cv.raw_key, cv.file))
+            if filtering:
+                in_use.append((cv.value, cv.file))
     for rel in model.all_files:
         if rel.endswith("web.xml"):
             try:
-                words.append(((model.root / rel).read_text("utf-8", "replace"), rel))
+                xml = (model.root / rel).read_text("utf-8", "replace")
             except OSError:
-                pass
-    rate = any(_RATE.search(w) for w, _ in words)
-    lockout = any(_LOCKOUT.search(w) or (_RETRY.search(w) and _AUTHISH.search(p.rsplit("/", 1)[-1]))
-                  for w, p in words if w != "isAccountNonLocked")
+                continue
+            xml = re.sub(r"(?s)<!--.*?-->", " ", xml)
+            in_use += [(w, rel) for w in re.findall(r"<(?:filter|listener)-(?:class|name)>\s*([^<\s]+)", xml)]
+    rate = any(_says(w, _RATE) for w, _ in in_use)
+    lockout = any(_says(w, _LOCKOUT) or (_says(w, _RETRY) and _AUTHISH.search(p.rsplit("/", 1)[-1]))
+                  for w, p in in_use)
     lockout = lockout or any(
-        s.name in ("increment", "incr") and re.search(r"Redis|ValueOperations|Jedis", s.owner or "")
+        s.name in ("increment", "incr") and id(s.body) in used
+        and re.search(r"Redis|ValueOperations|Jedis", s.owner or "")
         and _AUTHISH.search(f"{s.body.t.name} {s.body.m.name}")
         for s in sites.sites(model, "increment", "incr"))
-    return rate, lockout
+    every = seen + in_use
+    rate_like = sorted({w for w, _ in every if _says(w, _RATE)})
+    lock_like = sorted({w for w, _ in every if w != "isAccountNonLocked"
+                        and (_says(w, _LOCKOUT) or _says(w, _NEARLY))})
+    return rate, lockout, rate_like, lock_like
 
 
 def _words(text: str) -> list[str]:
@@ -297,6 +495,7 @@ _GUESSING = ("login", "password reset", "one-time code")
 
 def _throttling(model, routes, handlers) -> list:
     flows = [(r.file, r.line, _flow_kind(r), f"{'/'.join(r.methods) or 'any'} {r.path}") for r in routes]
+    form_logins = []
     for body in sites.bodies(model):
         route = handlers.get(id(body))
         if route is not None and any(
@@ -307,10 +506,14 @@ def _throttling(model, routes, handlers) -> list:
     for s in sites.sites(model, "formLogin"):
         if sites.simple(s.owner) in ("HttpSecurity", "ServerHttpSecurity"):
             flows.append((s.file, s.line, "login", "Spring Security form login"))
+            form_logins.append(s.body)
     flows = sorted({f for f in flows if f[2]})
     if not flows:
         return []
-    rate, lockout = _signals(model)
+    anchors = {f[:2] for f in flows}
+    flow_bodies = [b for b in sites.bodies(model) if (r := handlers.get(id(b))) is not None
+                   and ((r.meta.get("controller_file") or r.file, r.line) in anchors or (r.file, r.line) in anchors)]
+    rate, lockout, rate_like, lock_like = _signals(model, flow_bodies + form_logins)
     by_module: dict[str, list] = {}
     for f in flows:
         by_module.setdefault(model.module_of(f[0]).dir, []).append(f)
@@ -325,11 +528,15 @@ def _throttling(model, routes, handlers) -> list:
             chosen = [f for f in found if (f[2] in _GUESSING) is wanted]
             if skip or not chosen:
                 continue
+            like = sorted(set(rate_like + lock_like)) if wanted else rate_like
+            noted = "" if not like else (f" Names that suggest a limit exist ({', '.join(n[:60] for n in like[:5])}) "
+                                         "but none is seen in use by these handlers, a filter, an interceptor or an "
+                                         "annotation: check them.")
             listed = "; ".join(f"{kind}: {where}" for _f, _l, kind, where in chosen[:12])
             more = f"; and {len(chosen) - 12} more" if len(chosen) > 12 else ""
             out.append(java_finding(
                 check_id, "low", title,
-                f"{listed}{more} -- {what}. {unseen} Check whether these can be called without limit.",
+                f"{listed}{more} -- {what}. {unseen} Check whether these can be called without limit.{noted}",
                 chosen[0][0], chosen[0][1], confidence="REVIEW"))
     return out
 
@@ -348,6 +555,7 @@ def _page(check, description, file, line, severity="medium"):
 
 def _page_sizes(model, names) -> list:
     out = []
+    capped: dict[tuple[int, str], bool] = {}
     found = [s for s in sites.sites(model, "of", "ofSize") if sites.simple(s.owner) == "PageRequest"]
     for s in found + sites.news(model, "PageRequest"):
         args = s.args
@@ -355,7 +563,10 @@ def _page_sizes(model, names) -> list:
         if size is None or _flow(s.body, size, names[id(s.body)]) not in ("direct", "derived"):
             continue
         used = {n["id"] for n in sites.walk(size) if n.get("k") == "name" and n.get("id") in names[id(s.body)]}
-        if any(_capped(s.body, n, skip=s.node) for n in used):
+        for n in used:
+            if (id(s.body), n) not in capped:
+                capped[id(s.body), n] = _capped(s.body, n)
+        if any(capped[id(s.body), n] for n in used):
             continue
         out.append(_page("Page size taken from the request without a cap",
                          "The page size of this PageRequest comes from the request and no upper bound was found "
@@ -615,27 +826,39 @@ def _redos(model, names, handlers) -> list:
         out.append(java_finding("JAVA-RES-004", "medium", "Regular expression denial of service", text,
                                 site.file, site.line, confidence=confidence))
 
+    matched: dict[int, dict] = {}       # id(body) -> {id(node): the matcher() or matches() call chained on it}
+
+    def chained(body):
+        found = matched.get(id(body))
+        if found is None:
+            found = matched[id(body)] = {}
+            for x in body.calls:
+                if x.name == "matches" or x.name == "matcher" and x.args:
+                    obj = x.node.get("obj")
+                    while isinstance(obj, dict):
+                        found.setdefault((x.name, id(obj)), x)
+                        obj = obj.get("obj")
+        return found
     for s in sites.sites(model, "compile", "matches", "replaceAll", "replaceFirst", "split", "matcher"):
         body, mine, args = s.body, names[id(s.body)], s.args
+        # the parameter of a lambda has no declared type here: it may well be a String
+        untyped = s.owner is None and (s.node.get("obj") or {}).get("id") in _facts(model, body)["lambdas"]
         regex_class = s.on("java.util.regex.Pattern")
         string = s.owner == "java.lang.String"
         if regex_class and s.name in ("compile", "matches") and args:
             pattern, subject = args[0], args[1] if s.name == "matches" and len(args) > 1 else None
             if s.name == "compile" and any(x.get("name") == "LITERAL" for x in sites.walk(args[1:])):
                 continue
-        elif string and len(args) == _AS_PATTERN.get(s.name):
+        elif (string or untyped) and len(args) == _AS_PATTERN.get(s.name):
             pattern, subject = args[0], s.node.get("obj")
         else:
             continue
-        how = _flow(body, pattern, mine)
+        how = _flow(body, pattern, mine, True)
         if how:
             used = [n["id"] for n in sites.walk(pattern) if n.get("k") == "name" and n.get("id") in mine]
-            checked = any(n.get("k") == "if" and any(_mentions(n.get("c"), u) for u in used)
-                          for n in sites.walk(body.m.body)) \
-                or any(n is not s.node and n.get("k") == "call" and _CHECKING.search(n.get("name") or "")
-                       and any(_mentions(a, u) for a in n.get("args") or [] for u in used)
-                       for n in sites.walk(body.m.body))
-            sure = how == "direct" and not checked and id(body) in handlers
+            facts = _facts(model, body)
+            checked = any(u in facts["conditions"] or u in facts["checked"] for u in used)
+            sure = how == "direct" and not checked and not untyped and id(body) in handlers
             add(s, None if sure else "REVIEW",
                 "A value from the request is used as a regular expression: a chosen pattern can keep a thread "
                 "busy for a very long time. Use Pattern.quote for literal text."
@@ -645,14 +868,12 @@ def _redos(model, names, handlers) -> list:
             shape = exponential(value)
             if not shape:
                 continue
-            full = s.name == "matches" or value.endswith("$") or any(
-                x.name == "matches" and any(n is s.node for n in sites.walk(x.node.get("obj")))
-                for x in body.calls)
+            full = s.name == "matches" or value.endswith("$") or ("matches", id(s.node)) in chained(body)
             if regex_class and s.name == "compile":
-                users = [x for x in body.calls if x.name == "matcher" and x.args
-                         and any(n is s.node for n in sites.walk(x.node.get("obj")))]
-                subject = users[0].args[0] if users else None
-            sure = shape == "certain" and full and _flow(body, subject, mine) == "direct" and id(body) in handlers
+                user = chained(body).get(("matcher", id(s.node)))
+                subject = user.args[0] if user else None
+            sure = shape == "certain" and full and not untyped and _flow(body, subject, mine, True) == "direct" \
+                and id(body) in handlers
             add(s, None if sure else "REVIEW",
                 f"The pattern {value[:80]!r} has a repetition inside a repetition, which can backtrack "
                 "exponentially on a crafted input." + ("" if sure else " Check what input reaches it."))
@@ -679,16 +900,26 @@ def _type_calls(model, body) -> list:
 def _holder(model, body, node):
     """(name, calls that can see it, escapes, is a field) for the variable the client is kept in.
     Name "" for a client used where it is made; None when it goes somewhere else."""
-    for n in sites.walk(body.m.body):
-        if n.get("k") == "local" and n.get("init") is not None and _strip_cast(n["init"]) is node:
-            return n["name"], body.calls, _escapes(body.m.body, n["name"]), False
+    facts = _facts(model, body)
+    name = facts["held"].get(id(node))
+    if name is not None:
+        if facts["escaped"] is None:
+            facts["escaped"] = _escaped(body.m.body)
+        return name, body.calls, name in facts["escaped"], False
     if body.m.name.startswith("<field ") and body.m.body[0]["e"] is node:
         name = body.m.name[7:-1]
         calls = _type_calls(model, body)
-        others = [b for b in sites.bodies(model) if b.f is body.f]
+        by_file = model.cache.get("resources_files")
+        if by_file is None:
+            by_file = model.cache["resources_files"] = {}
+            for b in sites.bodies(model):
+                by_file.setdefault(b.f.path, []).append(b)
+        cache = model.cache.setdefault("resources_escaped", {})
+        if body.f.path not in cache:
+            cache[body.f.path] = set().union(*(_escaped(b.m.body) for b in by_file[body.f.path]))
         private = any(x.name == name and "private" in x.modifiers for x in body.t.fields)
-        return name, calls, not private or any(_escapes(b.m.body, name) for b in others), True
-    if any(x.get("k") == "call" and _strip_cast(x.get("obj")) is node for x in sites.walk(body.m.body)):
+        return name, calls, not private or name in cache[body.f.path], True
+    if id(node) in facts["receivers"]:
         return "", body.calls, False, False
     return None
 
@@ -707,26 +938,120 @@ def _is_var(e, name: str) -> bool:
 _STREAM_WRAPPERS = ("Reader", "Stream", "Writer", "Scanner")
 
 
-def _escapes(block, name: str) -> bool:
-    """The variable itself is passed on, returned or stored (calls on it do not count)."""
+def _escaped(block) -> set:
+    """The variables that are passed on, returned or stored (calls on them do not count)."""
+    out = set()
     for n in sites.walk(block):
         k = n.get("k")
+        values = []
         if k in ("call", "new") and not str(n.get("type", "")).endswith(_STREAM_WRAPPERS):
-            if any(_is_var(a, name) for a in n.get("args") or []):
-                return True
-        elif k == "return" and _is_var(n.get("e"), name):
-            return True
-        elif k == "assign" and _is_var(n.get("value"), name):
-            return True
-    return False
+            values = n.get("args") or []
+        elif k == "return":
+            values = [n.get("e")]
+        elif k == "assign":
+            values = [n.get("value")]
+        for value in values:
+            value = _strip_cast(value)
+            if isinstance(value, dict) and value.get("k") in ("name", "field"):
+                out.add(value.get("id") or value.get("name"))
+    return out
 
 
 def _used_in_handler(model, body, handlers, name: str, node) -> bool:
     if not name:
         return id(body) in handlers
-    scope = [body] if not body.m.name.startswith("<field ") else [b for b in sites.bodies(model) if b.f is body.f]
-    return any(id(b) in handlers and any(s.node["k"] == "call" and _is_var(s.node.get("obj"), name) for s in b.calls)
-               for b in scope)
+    if not body.m.name.startswith("<field "):
+        return id(body) in handlers and any(_is_var(s.node.get("obj"), name) for s in body.calls
+                                            if s.node["k"] == "call")
+    used = model.cache.get("resources_used")
+    if used is None:
+        used = model.cache["resources_used"] = set()
+        for b in sites.bodies(model):
+            if id(b) in handlers:
+                for s in b.calls:
+                    obj = _strip_cast(s.node.get("obj")) if s.node["k"] == "call" else None
+                    if isinstance(obj, dict) and obj.get("k") in ("name", "field"):
+                        used.add((b.f.path, obj.get("id") or obj.get("name")))
+    return (body.f.path, name) in used
+
+
+def _jvm_timeouts(model) -> bool:
+    """A build or start file sets the JVM's default timeouts: whether production runs with them is unknown."""
+    for rel in model.all_files:
+        if rel.endswith((".gradle", ".gradle.kts", "gradle.properties", "pom.xml", ".sh", "Dockerfile",
+                         "jvm.config", ".yml", ".yaml")):
+            try:
+                if "sun.net.client.default" in (model.root / rel).read_text("utf-8", "replace"):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+_FILE_MAKERS = {("get", "Paths"), ("of", "Path")}
+
+
+def _local_source(model, body, e) -> bool:
+    """The expression is a file or a class path resource."""
+    facts = _facts(model, body)
+    for _ in range(4):
+        e = _strip_cast(e)
+        if not isinstance(e, dict):
+            return False
+        if e.get("k") == "name" and e.get("id") in facts["inits"]:
+            e = facts["inits"][e["id"]]
+            continue
+        break
+    if sites.simple(body.type_of(e)) in ("File", "Path"):
+        return True
+    if e.get("k") == "new":
+        return sites.simple(e.get("type")) == "File"
+    name, obj = e.get("name"), e.get("obj") or {}
+    return (name, obj.get("id")) in _FILE_MAKERS or name in (
+        "toPath", "toFile", "getResource", "createTempFile", "createTempDirectory", "toAbsolutePath")
+
+
+def _url_origin(model, body, url) -> tuple[dict | None, str]:
+    """(the expression that made the URL, "local", "remote" or "unknown")."""
+    facts = _facts(model, body)
+    made = url
+    if isinstance(url, dict) and url.get("k") == "name" and url.get("id") in facts["inits"] \
+            and facts["inits"][url["id"]].get("t") != "null" and _assigns(body.m.body, url["id"]):
+        return url, "unknown"       # it may hold another URL by the time it is opened
+    for _ in range(4):
+        if isinstance(made, dict) and made.get("k") == "name" and made.get("id") in facts["inits"]:
+            made = _strip_cast(facts["inits"][made["id"]])
+    if not isinstance(made, dict):
+        return made, "remote"
+    if made.get("k") == "call" and made.get("name") == "toURL":
+        source = _strip_cast(made.get("obj"))
+        for _ in range(4):
+            if isinstance(source, dict) and source.get("k") == "name" and source.get("id") in facts["inits"]:
+                source = _strip_cast(facts["inits"][source["id"]])
+        if not isinstance(source, dict):
+            return made, "unknown"
+        if source.get("k") == "call" and source.get("name") in ("toURI", "toUri"):
+            return made, "local" if _local_source(model, body, source.get("obj")) else "unknown"
+        return made, "local" if _local_source(model, body, source) else "remote"
+    if made.get("k") == "call":
+        return made, "local"        # getResource and the like: not a server
+    if made.get("k") != "new":
+        return made, "remote"
+    args = made.get("args") or []
+    first = args[0] if args else None
+    while isinstance(first, dict) and first.get("k") == "bin":
+        first = first.get("l")
+    if isinstance(first, dict) and first.get("k") == "name" and first.get("id") in facts["inits"] \
+            and not _assigns(body.m.body, first["id"]):
+        first = facts["inits"][first["id"]]
+    texts = sites.strings(body, first, model)
+    if texts:
+        if all(t.lower() in ("file", "jar", "jrt", "classpath") or ":" in t and not t.lower().startswith("http")
+               for t in texts):
+            return made, "local"
+    elif len(args) > 1:
+        return made, "unknown"      # resolved against another URL, or the protocol is not known
+    return made, "remote"
 
 
 def _timeouts(model) -> list:
@@ -745,6 +1070,20 @@ def _timeouts(model) -> list:
             return []
     handlers = model.cache["resources_handlers"]
     factory_set = any(sites.sites(model, "setRequestFactory"))
+    jvm = _jvm_timeouts(model)
+    type_names: dict[int, set] = {}
+    factories: dict[int, set] = {}
+
+    def names_of(calls):
+        if id(calls) not in type_names:
+            type_names[id(calls)] = {c.name for c in calls}
+        return type_names[id(calls)]
+
+    def configured(calls):
+        if id(calls) not in factories:
+            factories[id(calls)] = {(_strip_cast(c.node.get("obj")) or {}).get(key) for c in calls
+                                    if c.name == "setRequestFactory" for key in ("id", "name")}
+        return factories[id(calls)]
     for s in sites.news(model, "RestTemplate"):
         if not s.on("org.springframework.web.client.RestTemplate") or s.args:
             continue
@@ -752,32 +1091,23 @@ def _timeouts(model) -> list:
         sure = False
         if held:
             name, calls, escapes, field = held
-            if name and any(c.name == "setRequestFactory" and _is_var(c.node.get("obj"), name) for c in calls):
-                if any(c.name in ("setReadTimeout", "setConnectTimeout") for c in _type_calls(model, s.body)):
+            if name and name in configured(calls):
+                if names_of(_type_calls(model, s.body)) & {"setReadTimeout", "setConnectTimeout"}:
                     continue
             else:
                 sure = not escapes and not (field and factory_set) \
-                    and _used_in_handler(model, s.body, handlers, name, s.node)
+                    and _used_in_handler(model, s.body, handlers, name, s.node) and not jvm
         add(s, sure, "This RestTemplate uses the default request factory, which waits without limit.")
 
     for s in sites.sites(model, "openConnection", "openStream"):
         if not s.on("java.net.URL"):
             continue
-        url = _strip_cast(s.node.get("obj"))
-        made = url
-        if url and url.get("k") == "name":
-            made = next((n.get("init") for n in sites.walk(s.body.m.body)
-                         if n.get("k") == "local" and n.get("name") == url.get("id")), None) or url
-        if made.get("k") == "call" and made.get("name") != "toURL":
-            continue        # getResource and the like: a local file, not a server
-        built = made.get("k") == "new" or made.get("name") == "toURL"
-        first = (made.get("args") or [None])[0] if made.get("k") == "new" else None
-        while isinstance(first, dict) and first.get("k") == "bin":
-            first = first.get("l")
-        text = sites.literal(first)
-        if isinstance(text, str) and ":" in text and not text.lower().startswith("http"):
+        made, origin = _url_origin(model, s.body, _strip_cast(s.node.get("obj")))
+        if origin == "local":
             continue
-        set_ = {c.name for c in _type_calls(model, s.body)} & {"setConnectTimeout", "setReadTimeout"}
+        built = origin == "remote" and isinstance(made, dict) \
+            and (made.get("k") == "new" or made.get("name") == "toURL") and not jvm
+        set_ = names_of(_type_calls(model, s.body)) & {"setConnectTimeout", "setReadTimeout"}
         if s.name == "openStream":
             sure = built and id(s.body) in handlers
             add(s, sure, "URL.openStream() cannot be given a timeout.")
@@ -790,18 +1120,23 @@ def _timeouts(model) -> list:
             "one of setConnectTimeout and setReadTimeout." if set_ else "setConnectTimeout or setReadTimeout."))
 
     request_timeout = any(sites.sites(model, "timeout"))
+    # a wait that gives up: the request thread is freed even without a timeout on the client
+    gives_up = any(sites.sites(model, "orTimeout", "completeOnTimeout")) or any(
+        len(s.args) == 2 and (re.search(r"SECONDS|MINUTES|TimeUnit", str(s.args[1]))
+                              or sites.simple(s.body.type_of(s.args[1])) == "TimeUnit")
+        for s in sites.sites(model, "get"))
     for s in sites.sites(model, "newHttpClient", "newBuilder"):
         if not s.on("java.net.http.HttpClient"):
             continue
         outer = [s.node] + [n for n in s.inside if n.get("k") == "call"]
         chain = {n.get("name") for n in outer}
-        calls = {c.name for c in _type_calls(model, s.body)}
+        calls = names_of(_type_calls(model, s.body))
         if "connectTimeout" in chain or "timeout" in calls \
                 or (s.name == "newBuilder" and "build" not in chain and "connectTimeout" in calls):
             continue
         built = next((n for n in outer if n.get("name") in ("build", "newHttpClient")), None)
         held = _holder(model, s.body, built) if built else None
-        sure = bool(held) and not held[2] and not request_timeout \
+        sure = bool(held) and not held[2] and not request_timeout and not gives_up \
             and _used_in_handler(model, s.body, handlers, held[0], built)
         add(s, sure, "This java.net.http.HttpClient has no connectTimeout and its requests set no timeout.")
     return out
@@ -826,20 +1161,53 @@ def _counts(body) -> bool:
     return any(s.name in ("BoundedInputStream", "LimitInputStream", "LimitedInputStream") for s in body.calls)
 
 
-def _decompression(model, names) -> list:
-    out, seen = [], set()
+_COPIES = {"copy", "copyInputStreamToFile", "copyToFile", "write", "writeByteArrayToFile", "transferTo"}
+_TO_FILE = {"FileOutputStream", "newOutputStream"}
+
+
+def _tainted(body, tainted: set) -> set:
+    """The variables that hold the upload, or a file it was written to."""
+    behind: dict[str, set] = {}     # an output stream -> the names of its file
+    for n in sites.walk(body.m.body):
+        k = n.get("k")
+        if k == "local" and n.get("init") is not None:
+            init = _strip_cast(n["init"])
+            if sites.simple(init.get("type")) in _TO_FILE or init.get("name") in _TO_FILE:
+                behind[n["name"]] = {x["id"] for x in sites.walk(init.get("args")) if x.get("k") == "name"}
+            if _reads_upload(body, init, tainted):
+                tainted.add(n["name"])
+        elif k == "call" and n.get("name") in _COPIES:
+            args, obj = n.get("args") or [], _strip_cast(n.get("obj"))
+            source = next((i for i, a in enumerate(args) if _reads_upload(body, a, tainted)), None)
+            targets = []
+            if n["name"] == "transferTo" and _reads_upload(body, obj, tainted):
+                targets = args
+            elif source is not None:
+                targets = args[:source] + args[source + 1:]
+                if n["name"] == "write" and obj:
+                    targets = targets + [obj] if (obj.get("id") or "") not in ("Files", "FileUtils") else targets
+            for x in (x for t in targets for x in sites.walk(t) if x.get("k") == "name"):
+                tainted.add(x["id"])
+                tainted.update(behind.get(x["id"], ()))
+    return tainted
+
+
+def _decompression(model, names, handlers) -> list:
+    out, seen, tainted_in = [], set(), {}
     for s in sites.news(model, *_UNZIP):
         body = s.body
         if not s.args or id(body) in seen:
             continue
         upload = {p.name for p in body.m.params
                   if sites.simple(p.type) in ("MultipartFile", "Part", "FilePart", "HttpServletRequest")}
-        tainted = set(names[id(body)]) | upload
-        for n in sites.walk(body.m.body):
-            if n.get("k") == "local" and n.get("init") is not None and _reads_upload(body, n["init"], tainted):
-                tainted.add(n["name"])
-            elif n.get("k") == "call" and n.get("name") == "transferTo" and _reads_upload(body, n.get("obj"), tainted):
-                tainted.update(x["id"] for x in sites.walk(n.get("args")) if x.get("k") == "name")
+        if id(body) in handlers:       # the raw request body: a stream or an entity
+            upload |= {p.name for p in body.m.params
+                       if sites.simple(p.type.split("<")[0]) in ("InputStream", "ServletInputStream", "HttpEntity",
+                                                                 "RequestEntity")
+                       and not sites.annotation(p.annotations, "Context")}
+        if id(body) not in tainted_in:
+            tainted_in[id(body)] = _tainted(body, set(names[id(body)]) | upload)
+        tainted = tainted_in[id(body)]
         if not _reads_upload(body, s.args[0], tainted) or _counts(body):
             continue
         seen.add(id(body))
@@ -955,6 +1323,9 @@ def _consume(model) -> list:
                 names.add(n["target"]["id"])
             elif n.get("k") == "foreach" and _external(body, n.get("iter"), names):
                 names.add(n.get("name"))
+            elif n.get("k") == "call" and n.get("name") in ("append", "insert") and (n.get("obj") or {}).get("id") \
+                    and any(_external(body, a, names) for a in n.get("args") or []):
+                names.add(n["obj"]["id"])      # a StringBuilder that took the value
         html = any(n.get("k") == "lit" and "text/html" in str(n.get("v")) for n in sites.walk(body.m.body)) \
             or any(n.get("name") == "TEXT_HTML" for n in sites.walk(body.m.body))
         for s in body.calls:
@@ -994,8 +1365,21 @@ def _redirects(model) -> list:
                     "Redirect.ALWAYS follows every redirect, from https to http as well.")
         elif sites.literal(arg) is True:
             add(s, "REVIEW", "Redirect following is switched on explicitly. Check where the response goes.")
+    lax = "LaxRedirectStrategy follows redirects of POST requests too."
     for s in sites.news(model, "LaxRedirectStrategy"):
-        add(s, None if s.on(*_LAX) else "REVIEW", "LaxRedirectStrategy follows redirects of POST requests too.")
+        add(s, None if s.on(*_LAX) else "REVIEW", lax)
+    for body in sites.bodies(model):
+        for n in sites.walk(body.m.body):
+            obj = n.get("obj") if n.get("k") == "field" and n.get("name") == "INSTANCE" else None
+            if not obj or (obj.get("id") or obj.get("name")) != "LaxRedirectStrategy":
+                continue
+            parts, node = [], obj
+            while isinstance(node, dict):
+                parts.append(node.get("id") or node.get("name") or "")
+                node = node.get("obj")
+            proven = ".".join(reversed(parts)) in _LAX or any(i in _LAX for i in body.f.imports)
+            site = sites.Site(body, n, "INSTANCE", None, ())
+            add(site, None if proven else "REVIEW", lax)
     return out
 
 
@@ -1009,9 +1393,9 @@ def check(model, routes) -> list:
     out += _page_settings(model, routes, handlers)
     out += _find_all(model, handlers)
     out += _graphql(model)
-    out += _redos(model, names, handlers)
+    out += _redos(model, _request_names(model, routes, handlers, text=True), handlers)
     out += _timeouts(model)
-    out += _decompression(model, names)
+    out += _decompression(model, names, handlers)
     out += _consume(model)
     out += _redirects(model)
     seen, unique = set(), []

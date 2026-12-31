@@ -84,14 +84,15 @@ def test_res002_one_per_module_and_des001_lists_the_other_flows(tmp_path):
 
 @pytest.mark.parametrize("extra", [
     "@RateLimiter(name = \"x\") public void a() {}",
-    "private Object captchaService; void v(String c) { captchaService.hashCode(); }"])
+    'Object captchaService; @PostMapping("/signin") public void in(String c) { captchaService.hashCode(); }'])
 def test_res002_and_des001_suppressed_by_throttling(tmp_path, extra):
     assert not run(tmp_path, java(LOGIN + CHECKOUT + extra), "JAVA-RES-002", "JAVA-DES-001")
 
 
 def test_a_lockout_counter_covers_logins_only(tmp_path):
-    out = run(tmp_path, java(LOGIN + CHECKOUT + "int loginAttempts; void f() { registerLoginFailedCount(); }"),
-              "JAVA-RES-002", "JAVA-DES-001")
+    login = ('int loginAttempts; @PostMapping("/login") public void login(@RequestBody String b) '
+             '{ loginAttempts++; }')
+    out = run(tmp_path, java(login + CHECKOUT), "JAVA-RES-002", "JAVA-DES-001")
     assert got(out) == [("JAVA-DES-001", "REVIEW")]
 
 
@@ -277,3 +278,175 @@ def test_consume002_lax_redirect_strategy(tmp_path):
     files = java("Object s = new LaxRedirectStrategy();", ann="",
                  head="import org.apache.http.impl.client.LaxRedirectStrategy;")
     assert got(run(tmp_path, files, "JAVA-CONSUME-002")) == [("JAVA-CONSUME-002", None)]
+
+
+# -- review round 1
+
+AUTH = java('@PostMapping("/login") public String login(@RequestBody String b) { return b; }\n'
+            '@PostMapping("/register") public String register(@RequestBody String b) { return b; }', name="Auth")
+BOTH = [("JAVA-RES-002", "REVIEW"), ("JAVA-DES-001", "REVIEW")]
+
+
+def cls(name, body, extra=""):
+    return {f"src/main/java/app/{name}.java": f"package app;\npublic class {name} {extra} {{ {body} }}\n"}
+
+
+@pytest.mark.parametrize("extra", [
+    cls("WorkflowController", ""), cls("X", "void getWorkflowControls() {}"),
+    cls("X", "void generateLimitReport() {}"), cls("X", "int separateLimit;"), cls("X", "int moderateLimit;"),
+    cls("X", "void blockUser(long id) {}"), cls("X", "void blockAccount() {}"), cls("X", "void clockOut() {}"),
+    cls("X", "void lockUserRow() {}"), cls("X", "int scrollThrottleMs;"), cls("X", "int githubRateLimitRemaining;"),
+    {"src/main/resources/application.properties": "app.workflow.control.enabled=true\n"},
+    {"pom.xml": "<project><dependencies><dependency><groupId>com.bucket4j</groupId><artifactId>bucket4j-core"
+                "</artifactId></dependency></dependencies></project>"}])
+def test_unrelated_or_unused_names_do_not_silence(tmp_path, extra):
+    out = run(tmp_path, {**AUTH, **extra}, "JAVA-RES-002", "JAVA-DES-001")
+    assert sorted(got(out), reverse=True) == BOTH
+
+
+def test_an_unused_throttling_name_is_mentioned(tmp_path):
+    out = run(tmp_path, {**AUTH, **cls("RateLimiterHelper", "")}, "JAVA-RES-002")
+    assert "RateLimiterHelper" in out[0].description
+
+
+@pytest.mark.parametrize("extra", [
+    cls("RateLimitFilter", "", "implements jakarta.servlet.Filter"),
+    cls("CaptchaInterceptor", "", "implements org.springframework.web.servlet.HandlerInterceptor"),
+    {"src/main/webapp/WEB-INF/web.xml": "<web-app><filter><filter-name>d</filter-name><filter-class>"
+                                        "org.eclipse.jetty.servlets.DoSFilter</filter-class></filter></web-app>"}])
+def test_a_throttling_filter_silences(tmp_path, extra):
+    assert not run(tmp_path, {**AUTH, **extra}, "JAVA-RES-002", "JAVA-DES-001")
+
+
+def test_a_lockout_one_call_from_the_login_handler(tmp_path):
+    files = java('Svc svc; @PostMapping("/login") public void login(@RequestBody String b) { svc.in(b); }')
+    files.update(cls("Svc", "Object loginAttemptService; void in(String b) { loginAttemptService.hashCode(); }"))
+    assert not run(tmp_path, files, "JAVA-RES-002")
+
+
+@pytest.mark.parametrize("params", [
+    "@PathVariable Long id", "@RequestParam int id", "@RequestParam char id", "@RequestParam boolean id",
+    "@PathVariable java.util.UUID id", "@RequestParam Kind id"])
+def test_res004_a_typed_value_cannot_carry_a_pattern(tmp_path, params):
+    files = handler('String t = String.valueOf(id); t.split(t); return "x".replaceAll("a" + id, "v");', params)
+    files.update({"src/main/java/app/Kind.java": "package app;\npublic enum Kind { A }\n"})
+    assert not run(tmp_path, files, "JAVA-RES-004")
+
+
+@pytest.mark.parametrize("body,params", [
+    ('q = SEPS.get(q); return "a".split(q);', "@RequestParam String q"),
+    ('return "a".split(q);', '@RequestParam @jakarta.validation.constraints.Pattern(regexp="[,;|]") String q'),
+    ('return "a".split(q);', "@RequestParam Custom q"),
+    ('return names.stream().filter(n -> n.matches(q)).count();',
+     "@RequestParam String q, @RequestParam java.util.List<String> names")])
+def test_res004_restricted_or_unknown_is_review(tmp_path, body, params):
+    assert got(run(tmp_path, handler(body, params), "JAVA-RES-004")) == [("JAVA-RES-004", "REVIEW")]
+
+
+def test_res004_map_lookup_is_not_the_request_value(tmp_path):
+    assert not run(tmp_path, handler('return "a".split(SEPS.get(p));'), "JAVA-RES-004")
+
+
+def service(guard, use, params="@RequestParam String q", arg="q"):
+    files = java(f'S s; @GetMapping("/a") public Object a({params}) {{ {guard} return s.find({arg}); }}')
+    files.update(java(f"public Object find({params.split()[-2]} {arg}) {{ {use} }}", name="S", ann=""))
+    return files
+
+
+def test_res004_minimum_length_guard_does_not_hide_the_service(tmp_path):
+    files = service("if (q.length() < 3) return null;", "return Pattern.compile(q);")
+    assert got(run(tmp_path, files, "JAVA-RES-004")) == [("JAVA-RES-004", "REVIEW")]
+
+
+@pytest.mark.parametrize("guard", [
+    "if (size < 10) size = 10;", "if (size < 10) return null;", "for (int i = 0; i < size; i++) {}",
+    "int n = size < 10 ? 10 : size;"])
+def test_res003_lower_bound_is_no_cap(tmp_path, guard):
+    body = f'@GetMapping("/a") public Object a(@RequestParam int size) {{ {guard} return PageRequest.of(0, size); }}'
+    assert got(run(tmp_path, java(body), "JAVA-RES-003")) == [("JAVA-RES-003", "REVIEW")]
+
+
+@pytest.mark.parametrize("guard", [
+    "if (size > 100) size = 100;", "if (size < 0 || size > 100) return null;", "if (!(size <= 100)) return null;",
+    "size = size > 100 ? 100 : size;", "if (size <= 100) { return PageRequest.of(0, size); } size = 100;"])
+def test_res003_upper_bound_is_a_cap(tmp_path, guard):
+    body = f'@GetMapping("/a") public Object a(@RequestParam int size) {{ {guard} return PageRequest.of(0, size); }}'
+    assert not run(tmp_path, java(body), "JAVA-RES-003")
+
+
+def fetch(body, params="@RequestParam String q"):
+    return java(f'@GetMapping("/a") public Object a({params}) throws Exception {{ {body} }}')
+
+
+@pytest.mark.parametrize("body", [
+    'return new java.io.File("/data/a.txt").toURI().toURL().openStream();',
+    'java.io.File f = new java.io.File(q); java.net.URL u = f.toURI().toURL(); return u.openStream();',
+    'return java.nio.file.Paths.get("a").toUri().toURL().openStream();',
+    'return new java.net.URL("file", "", q).openStream();',
+    'String s = "file:///etc/x"; return new java.net.URL(s).openConnection();'])
+def test_res005_local_files(tmp_path, body):
+    assert not run(tmp_path, fetch(body), "JAVA-RES-005")
+
+
+CLIENT = "java.net.http.HttpClient c = java.net.http.HttpClient.newHttpClient(); "
+
+
+@pytest.mark.parametrize("body", [
+    CLIENT + "return c.sendAsync(null, null).get(5, java.util.concurrent.TimeUnit.SECONDS);",
+    CLIENT + "return c.sendAsync(null, null).orTimeout(5, java.util.concurrent.TimeUnit.SECONDS).join();"])
+def test_res005_bounded_wait_is_review(tmp_path, body):
+    assert got(run(tmp_path, fetch(body), "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
+
+
+def test_res005_jvm_argument_in_the_build_is_review(tmp_path):
+    files = fetch('RestTemplate r = new RestTemplate(); return r.getForObject(q, String.class);')
+    files["build.gradle"] = "bootRun { jvmArgs '-Dsun.net.client.defaultReadTimeout=5000' }\n"
+    assert got(run(tmp_path, files, "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
+
+
+def post(params, body):
+    return java(f'@PostMapping("/u") public void u({params}) throws Exception {{ {body} }}', head=UPLOAD)
+
+
+@pytest.mark.parametrize("params,body", [
+    ("MultipartFile f", "java.nio.file.Path p = java.nio.file.Files.createTempFile(\"a\", \"b\");"
+     " java.nio.file.Files.copy(f.getInputStream(), p); new ZipFile(p.toFile());"),
+    ("MultipartFile f", "java.io.File t = java.io.File.createTempFile(\"a\", \"b\");"
+     " java.io.FileOutputStream o = new java.io.FileOutputStream(t); o.write(f.getBytes()); new ZipFile(t);"),
+    ("java.io.InputStream in", "new GZIPInputStream(in);"),
+    ("org.springframework.http.HttpEntity<byte[]> e",
+     "new GZIPInputStream(new java.io.ByteArrayInputStream(e.getBody()));")])
+def test_res006_copied_file_and_raw_body(tmp_path, params, body):
+    assert got(run(tmp_path, post(params, body), "JAVA-RES-006")) == [("JAVA-RES-006", "REVIEW")]
+
+
+def test_res006_jaxrs_entity(tmp_path):
+    files = {"src/main/java/app/R.java": "package app;\nimport jakarta.ws.rs.*;\nimport java.util.zip.*;\n"
+             "@Path(\"/r\")\npublic class R { @POST public void u(java.io.InputStream in) throws Exception "
+             "{ new GZIPInputStream(in); } }\n"}
+    assert got(run(tmp_path, files, "JAVA-RES-006")) == [("JAVA-RES-006", "REVIEW")]
+
+
+def test_consume001_through_a_string_builder(tmp_path):
+    files = java('JdbcTemplate jdbc; RestTemplate rest; @GetMapping("/a") public void a() {'
+                 ' String v = rest.getForObject("http://x.test", String.class);'
+                 ' StringBuilder sb = new StringBuilder("select "); sb.append(v); jdbc.execute(sb.toString()); }',
+                 head=HEAD)
+    assert got(run(tmp_path, files, "JAVA-CONSUME-001")) == [("JAVA-CONSUME-001", "REVIEW")]
+
+
+def test_consume002_lax_instance(tmp_path):
+    files = java("void a(Object b) { b.setRedirectStrategy(LaxRedirectStrategy.INSTANCE); }", ann="",
+                 head="import org.apache.http.impl.client.LaxRedirectStrategy;")
+    assert got(run(tmp_path, files, "JAVA-CONSUME-002")) == [("JAVA-CONSUME-002", None)]
+
+
+def test_res005_a_reassigned_url_is_not_taken_as_local(tmp_path):
+    body = ('java.net.URL u = new java.io.File("a").toURI().toURL(); u = new java.net.URL(q);'
+            ' return u.openStream();')
+    assert got(run(tmp_path, fetch(body), "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
+
+
+def test_res005_bounded_wait_with_a_unit_variable(tmp_path):
+    body = CLIENT + "java.util.concurrent.TimeUnit unit = null; return c.sendAsync(null, null).get(5, unit);"
+    assert got(run(tmp_path, fetch(body), "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
