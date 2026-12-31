@@ -14,12 +14,25 @@ from checks.javaengine.taint_tables import Sink
 LISTED = frozenset({"redirect", "view", "template", "jndi"})
 # A redirect target whose start names the host, or stays on this one: "https://x.example/", "/x", "?q=".
 # `\x00` is a base from configuration and `\x01` unknown text: "/" + x is "//evil.example".
-_SAFE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}%\\\s\x01]+[/?]|\x00*\?|\x00*/[^/\\\x00\x01]")
+# A relative path that starts with a word and then `/` or `?` ("items/", "page.jsp?q=") names no host
+# and no scheme, so it stays on this one.
+_SAFE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}%\\\s\x01]+[/?]|\x00*\?|\x00*/[^/\\\x00\x01]"
+                       r"|[A-Za-z0-9_][A-Za-z0-9_.\-]*[/?]")
 _SAFE_NAME = re.compile(r"java:|[A-Za-z]+://[^/?#\x01]+/")
 _MAPPINGS = frozenset({"GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping", "RequestMapping",
                        "ExceptionHandler"})
 _VERBS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH"})
 _WRITE = frozenset({"print", "println", "write", "printf", "format", "append"})
+# Calls that send a value on rather than test it, matched by name.
+WRITES_ON = frozenset({"setHeader", "addHeader", "header", "location", "setLocation", "addAttribute", "addObject",
+                       "setAttribute", "set"})
+# Builders that start at the current application's address.
+_CURRENT = frozenset({"fromCurrentContextPath", "fromCurrentRequest", "fromCurrentRequestUri",
+                      "fromCurrentServletMapping"})
+# The response headers where a value from the request does harm by itself.
+_HEADERS = frozenset({"set-cookie", "cookie", "content-type"})
+FORWARD = "Internal forward to a path from the request"
+_MOVES = frozenset({"host", "scheme", "userInfo", "uri", "uriComponents", "schemeSpecificPart"})
 _CHECK = re.compile(r"(?i)contains|startswith|endswith|matches|equals|matcher|find|valid|allow|safe|check|match|white")
 _REDIRECT_STATUS = re.compile(r"FOUND|SEE_OTHER|MOVED|TEMPORARY_REDIRECT|PERMANENT_REDIRECT|seeOther|"
                               r"temporaryRedirect|^30[12378]$")
@@ -31,6 +44,30 @@ def _strip(text: str) -> str:
 
 def safe_url(head: str | None) -> bool:
     return head is not None and _SAFE_URL.match(_strip(head)) is not None
+
+
+def fixed_builder(walk, e: dict) -> bool:
+    """A URI builder chain that starts at this application or at a constant path, and never moves."""
+    seen: set[str] = set()
+    while isinstance(e, dict):
+        if e.get("k") == "name":            # a builder held in a local: how it was made
+            name = e.get("id") or ""
+            if name in seen:
+                return False
+            seen.add(name)
+            e = walk.collections.get(name)
+            continue
+        if e.get("k") != "call" or e.get("name") in _MOVES:
+            return False
+        name, args, obj = e.get("name"), e.get("args") or [], e.get("obj")
+        if name in _CURRENT:
+            return "ServletUriComponentsBuilder" in _words(obj)
+        if name == "fromPath":
+            start = walk.constant(args[0]) if len(args) == 1 else None
+            return start is not None and re.match(r"/?[A-Za-z0-9_]", start) is not None \
+                and "UriComponentsBuilder" in _words(obj)
+        e = obj
+    return False
 
 
 def prefixed(value, prefix: str):
@@ -157,11 +194,14 @@ def _view(walk, value, expr, line: int, owner: str, method: str) -> None:
         _redirect(walk, value, expr, line, owner, method, "Open redirect via a redirect: view name")
         return
     review = ""
-    if any(re.match(r"passes through [^(]*\.(?!format)", h.text) and not h.text.startswith("passes through String.")
+    if any(re.match(r"passes through [^(]*\.(?!format)", h.text)
+           and not h.text.startswith(("passes through String.", "passes through Mono.just"))
            for h in value.hops):
         review = "a helper builds this view name; check what it can return"
-    _hit(walk, value, line, "view", "JAVA-INJ-005", "high", owner, method, "View name built from request input",
-         [expr], review)
+    title = "View name built from request input"
+    if head is not None and head.startswith("forward:"):
+        title = FORWARD
+    _hit(walk, value, line, "view", "JAVA-INJ-005", "high", owner, method, title, [expr], review)
 
 
 def adjust(walk, sink: Sink, exprs: list, value) -> Sink | None:
@@ -170,9 +210,11 @@ def adjust(walk, sink: Sink, exprs: list, value) -> Sink | None:
         return sink
     first = exprs[0] if exprs else None
     if sink.cls == "view":
+        if (walk.wide.type_of(first) or "").endswith("View"):    # `new ModelAndView(new RedirectView(u))`
+            return None
         _view(walk, value, exprs[0], exprs[0].get("line") or walk.m.line, sink.type.rsplit(".", 1)[-1], sink.method)
         return None
-    if sink.cls == "header" and _is_location(walk, first):
+    if sink.cls == "header" and (_is_location(walk, first) or not _risky_header(walk, first)):
         return None
     if sink.cls == "redirect":
         head = walk.head(first)
@@ -199,6 +241,33 @@ def _is_location(walk, e) -> bool:
     return text is not None and text.lower() == "location"
 
 
+def _risky_header(walk, e) -> bool:
+    """A CORS, cookie or content type header, or one whose name cannot be read."""
+    if not isinstance(e, dict):
+        return True
+    if e.get("k") == "field" and _dotted_words(e.get("obj"))[-1:] == ["HttpHeaders"]:
+        text = (e.get("name") or "").replace("_", "-")
+    else:
+        text = walk.constant(e) if e.get("k") in ("lit", "name") else None
+    return text is None or text.lower() in _HEADERS or text.lower().startswith("access-control-")
+
+
+def _dotted_words(e) -> list[str]:
+    out = []
+    while isinstance(e, dict):
+        out.append(e.get("name") or e.get("id") or "")
+        e = e.get("obj")
+    return out[::-1]
+
+
+def _published(e):
+    """`x` of `Mono.just(x)`."""
+    if (isinstance(e, dict) and e.get("k") == "call" and e.get("name") == "just" and len(e.get("args") or []) == 1
+            and _dotted_words(e.get("obj"))[-1:] == ["Mono"]):
+        return e["args"][0]
+    return e
+
+
 def returned(walk, expr, value, line: int) -> None:
     """`return expr` of a method, with `value` tainted: what a framework does with it."""
     m, t = walk.m, walk.t
@@ -213,7 +282,10 @@ def returned(walk, expr, value, line: int) -> None:
     body = jaxrs or bool(cls & {"RestController", "RestControllerAdvice"}) or "ResponseBody" in anns | cls \
         or kind.startswith("ResponseEntity")
     if not body:
-        if kind.rsplit(".", 1)[-1] != "String":
+        mono = re.fullmatch(r"(?:[\w.]*\.)?Mono<(?:java\.lang\.)?String>", kind)
+        if mono:
+            expr = _published(expr)
+        elif kind.rsplit(".", 1)[-1] != "String":
             return
         arms, stack = [], [expr]
         while stack:
@@ -258,7 +330,7 @@ def _response(walk, e) -> bool | None:
     obj = e.get("obj")
     if not isinstance(obj, dict):
         return None
-    type_q = walk.env.type_of(obj)
+    type_q = walk.wide.type_of(obj)
     if type_q and type_q.rsplit(".", 1)[-1] in ("HttpServletResponse", "ServletResponse"):
         return True
     return False if type_q is None and (obj.get("id") or "").lower() in ("response", "resp", "res") else None
@@ -333,7 +405,8 @@ def called(walk, e: dict, type_q: str | None, name: str, args: list) -> None:
     elif name in ("location", "setLocation") and len(args) == 1:
         root, words = _chain(obj)
         if name == "setLocation":
-            redirect = (type_q or "").rsplit(".", 1)[-1] == "HttpHeaders"
+            redirect = (type_q or "").rsplit(".", 1)[-1] == "HttpHeaders" \
+                or obj.get("k") == "call" and obj.get("name") == "getHeaders"
         else:
             redirect = root in ("ResponseEntity", "ServerResponse", "Response") \
                 and any(_REDIRECT_STATUS.search(w) for w in words)

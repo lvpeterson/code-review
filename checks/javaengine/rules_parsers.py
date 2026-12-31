@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from checks.javaengine import rules_taint, sites, taint_sources
+from checks.javaengine import rules_taint, sites, taint_sources, taint_tables
 from checks.javaengine.findings import java_finding
 from checks.javaengine.ir import iter_types
 
@@ -597,6 +597,7 @@ _TAG_NAME = re.compile(r"<([A-Za-z][\w-]*:[\w-]+)")
 # The expression does something with the request value before it is written.
 _CHANGED = re.compile(r"(?i)==|!=|\?|[<>]|\b(?:eq|ne|empty|not)\b|escape|encode|sanitiz|clean|parse|equals|length|"
                       r"contains|size")
+_EL_OFF = re.compile(r"""isELIgnored\s*=\s*["']true""")
 _COMMENTS = {".jsp": ("<%--", "--%>"), ".jspf": ("<%--", "--%>"), ".ftl": ("<#--", "-->"), ".ftlh": ("<#--", "-->"),
              ".html": ("<!--", "-->"), ".htm": ("<!--", "-->"), ".xhtml": ("<!--", "-->")}
 
@@ -681,13 +682,40 @@ def _verdict(model, rows: list, tainted: dict) -> str:
         return "review"
     if any(tainted.get((body.f.path, line, "model")) for body, _, line in rows):
         return "certain"
-    if all(sites.strings(body, value, model) is not None for body, value, _ in rows):
+    if all(sites.strings(body, value, model) is not None or _escaped(body, value) for body, value, _ in rows):
         return "fixed"
     return "review"
 
 
+def _escaped(body, value) -> bool:
+    """The value is what an HTML encoder of a known library returned."""
+    if value.get("k") == "name":
+        made = [n.get("init") for n in sites.walk(body.m.body) if n.get("name") == value.get("id") and n.get("init")]
+        assigned = any(n.get("k") == "assign" and (n.get("target") or {}).get("id") == value.get("id")
+                       for n in sites.walk(body.m.body))
+        value = made[0] if len(made) == 1 and not assigned else value
+    if value.get("k") != "call" or value.get("obj") is None:
+        return False
+    rows = taint_tables.lookup_sanitizer(body.type_of(value["obj"]), value.get("name") or "")
+    return any("xss" in r.cleans for r in rows)
+
+
+def _el_ignored(model) -> bool:
+    """A deployment descriptor switches expression evaluation off for some pages."""
+    for rel in model.all_files:
+        if rel.replace("\\", "/").endswith("WEB-INF/web.xml"):
+            try:
+                text = (Path(model.root) / rel).read_text(encoding="utf-8", errors="replace")[:_MAX_TEMPLATE]
+            except OSError:
+                return True
+            if re.search(r"<el-ignored>\s*true", _uncommented(text, "<!--", "-->")):
+                return True
+    return False
+
+
 def _xss(model, templates: list, tainted: dict) -> list:
     attrs = _attributes(model)
+    ignored = _el_ignored(model)
     out = []
     for path, text in templates:
         linked = _linked(model, attrs, path)
@@ -717,7 +745,8 @@ def _xss(model, templates: list, tainted: dict) -> list:
                 if engine == "Velocity" and (expr.startswith(("esc", "foreach")) or "$esc." in line):
                     continue
                 if engine == "JSP" and re.search(r"request\.getParameter|(?<![.\w])(?:param\.|param\[|header\.)", expr):
-                    verdict = "review" if tag or _CHANGED.search(expr) else "certain"
+                    off = m.group(0).startswith("${") and (ignored or _EL_OFF.search(text))
+                    verdict = "review" if tag or off or _CHANGED.search(expr) else "certain"
                 else:
                     name = _ROOT_NAME.search(m.group(0) if engine == "JSP" else expr)
                     root = name.group(1) if name else expr if engine == "Velocity" else \

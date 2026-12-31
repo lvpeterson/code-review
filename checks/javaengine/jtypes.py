@@ -34,6 +34,8 @@ _URI = "java.net.URI"
 _IN = "java.io.InputStream"
 
 LIB_RETURNS: dict[tuple[str, str], str] = {}
+# Added for the newer taint rules: the older ones are not typed with these.
+_NEW_RETURNS: set[tuple[str, str]] = set()
 
 
 def _returns(type_q: str, result: str, methods: str) -> None:
@@ -118,6 +120,14 @@ _returns("org.hibernate.SessionFactory", "org.hibernate.StatelessSession", "open
 _returns("org.jooq.impl.DSL", "org.jooq.DSLContext", "using")
 
 # processes
+# script engines and XPath, made through a factory
+for _type, _result, _names in (
+        ("javax.script.ScriptEngineManager", "javax.script.ScriptEngine",
+         "getEngineByName getEngineByExtension getEngineByMimeType"),
+        ("javax.xml.xpath.XPathFactory", "javax.xml.xpath.XPathFactory", "newInstance"),
+        ("javax.xml.xpath.XPathFactory", "javax.xml.xpath.XPath", "newXPath")):
+    _returns(_type, _result, _names)
+    _NEW_RETURNS.update((_type, _name) for _name in _names.split())
 _returns("java.lang.Runtime", "java.lang.Runtime", "getRuntime")
 _returns("java.lang.Runtime", "java.lang.Process", "exec")
 _returns("java.lang.ProcessBuilder", "java.lang.ProcessBuilder",
@@ -316,19 +326,24 @@ _JAVA_LANG = frozenset(
     " SecurityException Short String StringBuffer StringBuilder System Thread ThreadLocal Throwable Void".split())
 
 
-def _known_types() -> frozenset[str]:
-    """Qualified types a wildcard import may be resolved to."""
-    out = [row.type for rows in (taint_tables.SOURCES, taint_tables.SINKS, taint_tables.SANITIZERS,
-                                 taint_tables.PROPAGATORS) for row in rows]
+def _known_types(wide: bool) -> frozenset[str]:
+    """Qualified types a wildcard import may be resolved to. Not `wide`: without the names only the
+    newer taint rules added, which is what the four older ones are typed with."""
+    old = taint_tables.OLD_CLASSES
+    out = [row.type for rows in (taint_tables.SOURCES, taint_tables.PROPAGATORS) for row in rows]
+    out += [row.type for row in taint_tables.SINKS if wide or row.cls in old]
+    out += [row.type for row in taint_tables.SANITIZERS if wide or row.cleans & old]
     out += [type_q for type_q, _ in taint_tables.UNKNOWN_CALLS]
-    out += [type_q for type_q, _ in LIB_RETURNS] + [r.replace("[]", "") for r in LIB_RETURNS.values()]
+    returns = [(k, r) for k, r in LIB_RETURNS.items() if wide or k not in _NEW_RETURNS]
+    out += [k[0] for k, _ in returns] + [r.replace("[]", "") for _, r in returns]
     for name, supers in LIB_SUPERS.items():
         out += [name, *supers]
     out += _ITERABLES
     return frozenset(t for t in out if "." in t)
 
 
-_KNOWN = _known_types()
+_KNOWN = _known_types(True)
+_KNOWN_OLD = _known_types(False)
 # `<T> T name(.., Class<T>)`: the result is the class literal passed last.
 _CLASS_ARGUMENT = {
     "unwrap": ("jakarta.persistence.EntityManager", "java.sql.Wrapper", "java.sql.Connection",
@@ -346,22 +361,27 @@ def _simple(type_q: str) -> str:
 
 
 # Receivers whose qualified name could not be proven still name their return type, simply.
-def _simple_returns() -> dict[tuple[str, str], str | None]:
+def _simple_returns(wide: bool) -> dict[tuple[str, str], str | None]:
     out: dict[tuple[str, str], str | None] = {}
     for (type_q, method), result in LIB_RETURNS.items():
+        if not wide and (type_q, method) in _NEW_RETURNS:
+            continue
         key, value = (_simple(type_q), method), _simple(result)
         out[key] = value if out.get(key, value) == value else None
     return out
 
 
-_SIMPLE_RETURNS = _simple_returns()
+_SIMPLE_RETURNS = _simple_returns(True)
+_SIMPLE_RETURNS_OLD = _simple_returns(False)
 
 
 class TypeEnv:
     """Types of expressions inside one method. `push`/`pop` open and close a block scope and
     `declare` adds a local to the innermost one, in statement order."""
 
-    def __init__(self, index, f: FileIR, t: TypeDecl, m: Method) -> None:
+    def __init__(self, index, f: FileIR, t: TypeDecl, m: Method, wide: bool = True) -> None:
+        self.wide = wide
+        self.known = _KNOWN if wide else _KNOWN_OLD
         self.index = index
         self.f = f
         self.t = t
@@ -511,7 +531,7 @@ class TypeEnv:
         for imp in f.imports:
             if imp.endswith(".*"):
                 candidate = imp[:-1] + base
-                if taint_tables._canon(candidate) in _KNOWN and candidate not in found:
+                if taint_tables._canon(candidate) in self.known and candidate not in found:
                     found.append(candidate)
         return found[0] if len(found) == 1 else base
 
@@ -708,8 +728,8 @@ class TypeEnv:
             return decl.qualified
         if parts[0][:1].isupper():
             path = self._qualify_name(path, self.f, self.t)
-            return path if taint_tables._canon(path) in _KNOWN else None
-        return path if taint_tables._canon(path) in _KNOWN else None
+            return path if taint_tables._canon(path) in self.known else None
+        return path if taint_tables._canon(path) in self.known else None
 
     # -- calls ---------------------------------------------------------
 
@@ -730,7 +750,7 @@ class TypeEnv:
             result = self._library(scope.qualified, name, n)
             if result is not None:
                 return result
-            if any(s not in _KNOWN and not s.startswith("java.lang.") and s not in self.index._qualified
+            if any(s not in self.known and not s.startswith("java.lang.") and s not in self.index._qualified
                    for s in self.supers(scope.qualified)):
                 break
         return None
@@ -781,10 +801,10 @@ class TypeEnv:
 
     def _library(self, recv: str, name: str, n: int) -> str | None:
         if "." not in recv or (recv[:1].isupper() and recv not in self.index._qualified):
-            return _SIMPLE_RETURNS.get((recv, name))  # unproven receiver: a simple name only
+            return (_SIMPLE_RETURNS if self.wide else _SIMPLE_RETURNS_OLD).get((recv, name))  # unproven receiver: a simple name only
         for type_q in (recv, *self.supers(recv)):
             key = taint_tables._canon(type_q)
-            result = LIB_RETURNS.get((key, name))
+            result = None if not self.wide and (key, name) in _NEW_RETURNS else LIB_RETURNS.get((key, name))
             if result is None:
                 continue
             if key == "java.lang.ProcessBuilder" and name == "command" and n == 0:

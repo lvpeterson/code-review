@@ -3,6 +3,7 @@ plus every finding of the older `SpringAnalyzer` that the engine does not replac
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 from pathlib import Path
 
@@ -112,9 +113,12 @@ def _covered(old: Finding, engine: list[Finding]) -> bool:
 
 def _carry(findings: list[Finding], matcher: _Matcher, engine: list[Finding]) -> list[Finding]:
     reported = {_place(f.check_id, f) for f in engine}
+    # The engine reports one redirect a line: where the older checks saw two calls, both stay.
+    redirects = Counter(_place(f.check_id, f) for f in findings if f.check_id == "REDIRECT-001")
     out = []
     for f in findings:
-        if f.check_id in REPLACED or _place(SAME_FLAW.get(f.check_id, ""), f) in reported or _covered(f, engine):
+        if f.check_id in REPLACED or _place(SAME_FLAW.get(f.check_id, ""), f) in reported \
+                or redirects[_place(f.check_id, f)] < 2 and _covered(f, engine):
             continue
         if f.route is not None:
             old = f.route

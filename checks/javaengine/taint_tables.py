@@ -34,6 +34,9 @@ from typing import Iterable
 ALL = frozenset({"sql", "cmd", "path", "ssrf", "redirect", "template", "expr", "ldap", "xpath", "jndi", "header",
                  "xss", "sort", "sortobj", "view", "xml", "deser"})
 RECV = -1
+# The classes of the four older rules. The rules built on every other class type receivers with more
+# library names (`jtypes.TypeEnv`), so their rows must never change what these four see.
+OLD_CLASSES = frozenset({"sql", "cmd", "path", "ssrf"})
 
 PACKAGE_ALIASES: tuple[tuple[str, str], ...] = (
     ("javax.servlet.", "jakarta.servlet."),

@@ -15,7 +15,7 @@ from checks.javaengine import taint_tables, taint_web
 from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types
 from checks.javaengine.jtypes import TypeEnv
 from checks.javaengine.own_filter import DECODES, OwnFilters, hands_on
-from checks.javaengine.taint_tables import ALL, RECV, Sink
+from checks.javaengine.taint_tables import ALL, OLD_CLASSES, RECV, Sink
 
 METHOD_STEPS = 200_000     # IR nodes per method walk
 LOOP_PASSES_MAX = 64       # a loop still changing after this many passes cuts the method
@@ -23,6 +23,19 @@ SCC_ROUNDS = 24            # used by the solver
 SOLVE_SECONDS = 120.0      # used by the solver
 MAX_HOPS = 20
 MAX_ORIGINS = 32
+# Library calls that hand a value on as the sender wrote it, or store it: everything else may check
+# or limit it. A call to a method of the project never counts, whatever its name.
+_KEEPS = frozenset((
+    "trim strip intern toString valueOf concat append format formatted join getBytes toCharArray decode"
+    " defaultString defaultIfBlank defaultIfEmpty trimToEmpty trimToNull stripToEmpty"
+    " create resolve toURI toURL toUri toUriString toASCIIString toExternalForm normalize build buildAndExpand"
+    " expand encode queryParam path pathSegment fromUriString fromPath fromHttpUrl fromUri parse"
+    " openStream openConnection encodeURL encodeRedirectURL"
+    " of ofNullable orElse orElseGet orElseThrow map flatMap just requireNonNull asList stream collect toList"
+    " findFirst findAny toArray iterator next nextElement read readLine lines readAllBytes readString"
+    " readAllLines toByteArray copy newReader newBufferedReader newInputStream"
+    " add addAll put print println printf write info debug warn error trace log").split())
+_READS_ONLY = re.compile(r"(?:get|is)(?:[A-Z_]\w*)?\Z")
 # In `Taint.cleansed`: the host passed an allowlist. Unlike a parsed number, this is lost as soon as
 # something is done to the value that may change the host.
 _HOST = "host"
@@ -250,6 +263,14 @@ class Taint:
     host_ends: bool = False   # with `host_from`: a `/` or `?` already ended the host, text added later cannot move it
     # (origin, helper) for each origin one of the app's own filters looked at on every way here
     filtered: frozenset[tuple[Origin, str]] = frozenset()
+    # Origins that were tested by a condition, handed to another method or changed by a call before a
+    # sink of the newer rules: the value does not surely arrive there unchecked.
+    doubted: frozenset[Origin] = frozenset()
+
+    @property
+    def unchecked(self) -> bool:
+        """Some input arrives that nothing on the way looked at or changed."""
+        return not self.origins <= self.doubted
 
     @property
     def all_filtered(self) -> bool:
@@ -279,7 +300,8 @@ class Taint:
                      min(a.hops, b.hops, key=_hops_key), a.normal and b.normal, a.rewritten or b.rewritten,
                      a.fixed_host and b.fixed_host, a.reshaped or b.reshaped, a.configured or b.configured,
                      a.bare_base or b.bare_base, _either_host(a, b),
-                     (a.host_ends or a.host_done) and (b.host_ends or b.host_done), _both_filtered(a, b, origins))
+                     (a.host_ends or a.host_done) and (b.host_ends or b.host_done), _both_filtered(a, b, origins),
+                     a.doubted | b.doubted)
 
     def clean_for(self, cls: str) -> bool:
         return cls in self.cleansed or (cls == "ssrf" and _HOST in self.cleansed)
@@ -501,6 +523,7 @@ class _Walk:
             p.name: _CONFIG if any(a.name.rsplit(".", 1)[-1] == "Value" for a in p.annotations) else None
             for p in m.params}
         self.env, self.f, self.t, self.m = env, f, t, m
+        self.wide = TypeEnv(env.index, f, t, m)    # for the newer rules only
         self.index = env.index
         self.fields, self.on_call = fields, on_call
         self.steps = 0
@@ -523,6 +546,8 @@ class _Walk:
         self.new_args: list | None = None          # arguments of every `new` inside a `throw`
         self.buffer_heads: dict[int, str | None] = {}   # a chain that appends -> the text it left behind
         self.wraps: dict[str, str] = {}            # writer variable -> the variable it writes into
+        self.doubted: set[Origin] = set()          # inputs tested, handed on or changed so far
+        self.judging = 0                           # inside a condition
         self.cut = ""
 
     # -- basics --------------------------------------------------------
@@ -538,6 +563,7 @@ class _Walk:
     def push(self) -> None:
         self.scopes.append({})
         self.env.push()
+        self.wide.push()
 
     def pop(self) -> None:
         for name, shadowed in self.scopes.pop().items():
@@ -547,11 +573,13 @@ class _Walk:
             else:
                 self.state[name] = shadowed
         self.env.pop()
+        self.wide.pop()
 
     def declare(self, name: str, type_text: str, value: Taint | None, init: dict | None = None) -> None:
         value = _marked(value, self.normalizes(init))
         self.keep(name, init)
         self.env.declare(name, type_text or "", init=init)
+        self.wide.declare(name, type_text or "", init=init)
         self.heads.pop(name, None)
         head = self.head(init)
         if head is not None or value is not None or init is not None:
@@ -574,7 +602,60 @@ class _Walk:
         return f"{found[1].qualified}#{name}" if found is not None else None
 
     def read_field(self, key: str) -> Taint | None:
-        return _join(self.state.get("#" + key), self.fields(key))
+        return self.seen(_join(self.state.get("#" + key), self.fields(key)))
+
+    # -- what was looked at or changed ------------------------------------
+
+    def doubt(self, *values: Taint | None) -> None:
+        for value in values:
+            if value is not None:
+                self.doubted.update(value.origins)
+
+    def seen(self, value: Taint | None) -> Taint | None:
+        """A value as it is read: inside a condition that is a test of it."""
+        if self.judging:
+            self.doubt(value)
+        return value
+
+    def judge(self, e: dict | None) -> Taint | None:
+        """Evaluate a condition."""
+        self.judging += 1
+        try:
+            return self.eval(e)
+        finally:
+            self.judging -= 1
+
+    def weigh(self, e: dict, recv: Taint | None, args: list[Taint | None]) -> None:
+        """A value handed to a method of the project or an unknown one, or changed by a call, does not
+        surely arrive unchecked at a later sink."""
+        if recv is None and all(a is None for a in args):
+            return
+        name = e.get("name") or ""
+        if e.get("k") == "new":
+            type_q = self.wide.type_of(e)
+            decl = self.repo_type(type_q)
+            # A library constructor holds or wraps its argument; a written one of the project may test it.
+            if decl is not None and any(m.is_constructor for m in decl.methods):
+                self.doubt(*args)
+            return
+        type_q = self.receiver_type(e, self.wide)
+        supers = self.wide.supers(type_q) if type_q else []
+        reads = all(a is None for a in args) and _READS_ONLY.match(name) is not None
+        targets = self.index.resolve_call(self.f, self.t, self.m, e)
+        if targets:
+            if not all(x.synthetic == "accessor" for _, x in targets):
+                self.doubt(*args, None if reads else recv)
+            return
+        if self.repo_type(type_q) is not None:    # no written method: Lombok or inherited from a library
+            if not reads and not _MUTATOR.match(name):
+                self.doubt(recv, *args)
+            return
+        if (reads or name in _KEEPS or taint_tables.lookup_source(type_q, name, supers)
+                or taint_tables.lookup_sinks(type_q, name, supers)
+                or type_q is None and name in _SINKS_BY_NAME
+                or name in taint_web.WRITES_ON or name.startswith("set") and recv is None):
+            return
+        self.doubt(recv, *args)
 
     def write_field(self, key: str, value: Taint | None) -> None:
         """Weak update: a field is shared, so a later write never cleans it."""
@@ -585,9 +666,9 @@ class _Walk:
 
     def read_name(self, name: str) -> Taint | None:
         if self.declared(name):
-            return self.state.get(name)
+            return self.seen(self.state.get(name))
         key = self.field_key(name)
-        return self.read_field(key) if key else self.state.get(name)
+        return self.read_field(key) if key else self.seen(self.state.get(name))
 
     def repo_type(self, type_q: str | None) -> TypeDecl | None:
         return self.index._qualified.get(type_q) if type_q else None
@@ -720,7 +801,7 @@ class _Walk:
             for frame in self.throws:
                 frame.append(value)
         elif k == "assert":
-            self.eval(s.get("c"))
+            self.judge(s.get("c"))
             self.eval(s.get("msg"))
         elif k == "if":
             self.drive(self.if_steps(s))
@@ -753,7 +834,7 @@ class _Walk:
 
     def if_steps(self, s: dict):
         cond = s.get("c")
-        self.eval(cond)
+        self.judge(cond)
         negated = isinstance(cond, dict) and cond.get("k") == "unary" and cond.get("op") == "!"
         guarded = cond.get("e") if negated else cond
         guard = self.guard(guarded) or self.host_guard(guarded)
@@ -893,6 +974,15 @@ class _Walk:
             return None
         self.cleaned = True
         return target["id"], replace(value, cleansed=value.cleansed | {_HOST})
+
+    def listed(self, c: dict | None) -> tuple[str, Taint] | None:
+        """`ALLOWED.contains(name)` in a ternary: the variable as the matching arm holds it."""
+        if not isinstance(c, dict) or c.get("k") != "call" or c.get("name") not in ("contains", "containsKey"):
+            return None
+        guard = self.host_guard(c)
+        if guard is None or not guard[1].cleansed - self.state[guard[0]].cleansed <= taint_web.LISTED:
+            return None
+        return guard
 
     def constant_names(self, e: dict, method: str) -> bool:
         """`e` is a final field or a local holding a collection of constants nothing adds request
@@ -1436,7 +1526,7 @@ class _Walk:
                 self.block(s.get("body"))
             for _ in range(LOOP_PASSES_MAX):
                 before = dict(self.state)
-                self.eval(s.get("c"))
+                self.judge(s.get("c"))
                 if k == "foreach":
                     self.push()
                     try:
@@ -1460,7 +1550,7 @@ class _Walk:
 
     def switch(self, s: dict) -> Taint | None:
         """Statement or expression form; returns the value of the expression form."""
-        subject = self.eval(s.get("e"))
+        subject = self.judge(s.get("e"))
         start = dict(self.state)
         self.yields.append(None)
         self.exits.append([])
@@ -1476,7 +1566,7 @@ class _Walk:
                         default = True
                     for type_text, name in label.get("binds") or []:
                         self.declare(name, type_text, subject)
-                self.eval(case.get("guard"))
+                self.judge(case.get("guard"))
                 body = case.get("body")
                 if isinstance(body, dict):
                     value = Taint.merge(value, self.eval(body))
@@ -1625,12 +1715,17 @@ class _Walk:
 
     def cond_steps(self, e: dict, into: list):
         """Append the value of a ternary to `into`; arms that are ternaries are yielded."""
-        self.eval(e.get("c"))
+        cond = e.get("c")
+        self.judge(cond)
         start, states, values = dict(self.state), [], []
         self.skippable += 1
+        negated = isinstance(cond, dict) and cond.get("k") == "unary" and cond.get("op") == "!"
+        listed = self.listed(cond.get("e") if negated else cond)
         for x in ("a", "b"):
             arm = e.get(x)
             self.state = dict(start)
+            if listed is not None and x == ("b" if negated else "a"):
+                self.state[listed[0]] = listed[1]
             if isinstance(arm, dict) and arm.get("k") == "cond":
                 self.step()
                 yield self.cond_steps(arm, values)
@@ -1996,23 +2091,24 @@ class _Walk:
                 result = Taint.merge(result, run(held, incoming))
         return result
 
-    def receiver_type(self, e: dict) -> str | None:
+    def receiver_type(self, e: dict, env: TypeEnv | None = None) -> str | None:
         """The class a call (not a `new`) is made on."""
+        env = env or self.env
         obj = e.get("obj")
         if obj is None:
             if not self.index.resolve_call(self.f, self.t, self.m, e):
                 for imp in self.f.static_imports:
                     owner, _, member = imp.rpartition(".")
                     if member in (e.get("name"), "*") and self.index.resolve_type(owner, self.f) is None:
-                        if member != "*" or self.knows(owner, e.get("name") or ""):
+                        if member != "*" or self.knows(owner, e.get("name") or "", env.wide):
                             return owner
             return self.t.qualified
         if obj.get("k") == "this":
             return self.t.qualified
-        return self.env.type_of(obj)
+        return env.type_of(obj)
 
-    def knows(self, owner: str, name: str) -> bool:
-        return bool(taint_tables.lookup_sinks(owner, name) or taint_tables.lookup_propagators(owner, name)
+    def knows(self, owner: str, name: str, wide: bool) -> bool:
+        return bool([r for r in taint_tables.lookup_sinks(owner, name) if wide or r.cls in OLD_CLASSES] or taint_tables.lookup_propagators(owner, name)
                     or taint_tables.lookup_source(owner, name))
 
     def apply(self, e: dict, recv: Taint | None, args: list[Taint | None]) -> Taint | None:
@@ -2020,12 +2116,26 @@ class _Walk:
         value = self.invoke(e, recv, args)
         if value is not None and e.get("k") != "new" and not value.cleansed >= ALL and self.rewrites(e):
             value = _rewritten(value)
+        if value is not None and e.get("k") == "call" and taint_web.fixed_builder(self, e):
+            value = replace(value, cleansed=value.cleansed | {"redirect"})
+        if value is not None and e.get("k") == "call":
+            value = self.encoded(e, value)
         if (value is not None and e.get("k") == "call" and e.get("name") == "getResource"
                 and self.receiver_type(e) in _SHIPPED):
             value = replace(value, cleansed=value.cleansed | {"ssrf"})
         if value is not None and value.filtered and e.get("k") == "call" and DECODES.match(e.get("name") or ""):
             value = replace(value, filtered=frozenset())       # what was checked is not what comes out
+        self.weigh(e, recv, args)        # after the sinks of this call itself
         return value
+
+    def encoded(self, e: dict, value: Taint) -> Taint:
+        """The classes an encoder of the newer rules cleans, on top of what the call does for the older
+        ones: `URLEncoder.encode` is to them a library call like any other."""
+        type_q = self.receiver_type(e, self.wide)
+        rows = taint_tables.lookup_sanitizer(type_q, e.get("name") or "",
+                                             self.wide.supers(type_q) if type_q else [])
+        cleans = frozenset().union(*[r.cleans for r in rows if not r.cleans & OLD_CLASSES])
+        return replace(value, cleansed=value.cleansed | cleans) if cleans else value
 
     def invoke(self, e: dict, recv: Taint | None, args: list[Taint | None]) -> Taint | None:
         line = e.get("line", 0)
@@ -2091,7 +2201,7 @@ class _Walk:
             origin = Origin(src.kind, f"{src.type}.{name}", self.f.path, line)
             value = Taint(frozenset({origin}), hops=(Hop(self.f.path, line, f"source: {api}(...)"),))
             self.mutate(e, type_q, name, args, recv)
-            return Taint.merge(recv, value)
+            return Taint.merge(recv, self.seen(value))
 
         if (not ctor and type_q is None and name in taint_tables.UNKNOWN_RECEIVER_SOURCES
                 and (name != "getInputStream" or _asks_for_request(self.f))):
@@ -2106,7 +2216,8 @@ class _Walk:
             hop = Hop(self.f.path, line, f"source: {name}(...){_UNKNOWN_RECEIVER}")
             return Taint.merge(recv, Taint(frozenset({origin}), via_unknown=True, hops=(hop,)))
 
-        sanitizers = [] if ctor else taint_tables.lookup_sanitizer(type_q, name, supers)
+        sanitizers = [] if ctor else [r for r in taint_tables.lookup_sanitizer(type_q, name, supers)
+                                      if r.cleans & OLD_CLASSES]
         if sanitizers or (not ctor and self.is_enum_value_of(e, type_q)):
             self.lib_calls.add(id(e))
             cleans = frozenset().union(*[s.cleans for s in sanitizers]) if sanitizers else ALL
@@ -2225,24 +2336,38 @@ class _Walk:
 
     # -- sinks ---------------------------------------------------------
 
-    def check_sinks(self, e: dict, type_q: str | None, name: str, supers: list[str], ctor: bool,
-                    recv: Taint | None, args: list[Taint | None]) -> None:
-        exprs = e.get("args") or []
-        rows = taint_tables.lookup_sinks(type_q, name, supers, ctor=ctor)
-        unknown_receiver = type_q is None and not ctor
-        if unknown_receiver and name not in _NAME_MATCH_SKIP:   # by name, when the call has every argument the row checks
+    def sinks_of(self, type_q: str | None, name: str, supers: list[str], ctor: bool, args: list,
+                 older: bool) -> list[Sink]:
+        """The sinks of one call among the older rules' rows, or among the others."""
+        rows = [r for r in taint_tables.lookup_sinks(type_q, name, supers, ctor=ctor)
+                if (r.cls in OLD_CLASSES) == older]
+        if type_q is None and not ctor and name not in _NAME_MATCH_SKIP:   # by name, when the call has every argument the row checks
             rows = [r for r in _SINKS_BY_NAME.get(name, ()) if r.type != _FILE_UTILS    # static helpers only
+                    and (r.cls in OLD_CLASSES) == older
                     and (r.args is None or all(i < len(args) for i in r.args))]
             # `template.execute(sql)`: an HTTP client only where the file uses one, unless nothing else
             # would report the call.
             rows = [r for r in rows if r.cls != "ssrf" or _imports(self.f, r.type)] or rows
-        for sink in rows:
+        return rows
+
+    def check_sinks(self, e: dict, type_q: str | None, name: str, supers: list[str], ctor: bool,
+                    recv: Taint | None, args: list[Taint | None]) -> None:
+        exprs = e.get("args") or []
+        rows = [(r, type_q, self.env) for r in self.sinks_of(type_q, name, supers, ctor, args, True)]
+        if ctor:
+            wide = self.wide.type_of({"k": "new", "type": e.get("type")} if e.get("anon") else e)
+        else:
+            wide = self.receiver_type(e, self.wide)
+        more = self.wide.supers(wide) if wide else []
+        rows += [(r, wide, self.wide) for r in self.sinks_of(wide, name, more, ctor, args, False)]
+        for sink, owner, env in rows:
+            unknown_receiver = owner is None and not ctor
             positions = range(len(args)) if sink.args is None else sink.args
             found = None
             for i in positions:
                 if i == RECV:
                     value = recv
-                elif i < len(args) and self.marker_allows(sink, exprs[i]):
+                elif i < len(args) and self.marker_allows(sink, exprs[i], env):
                     value = args[i]
                     if exprs[i].get("k") in ("lambda", "mref"):
                         value = _unknown_taint(value)    # what a closure hands back is not the value itself
@@ -2274,15 +2399,15 @@ class _Walk:
                     found = _unknown_taint(found)
                 self.add_hit(sink, found, self.f.path, e.get("line", 0), self.method_key(), program)
         if not ctor:
-            taint_web.called(self, e, type_q, name, args)
+            taint_web.called(self, e, wide, name, args)
 
     def method_key(self) -> str:
         return f"{self.t.qualified}#{self.m.name}:{self.m.line}"
 
-    def marker_allows(self, sink: Sink, expr: dict) -> bool:
+    def marker_allows(self, sink: Sink, expr: dict, env: TypeEnv) -> bool:
         if sink.detail not in ("strings", "paths", "names", "files", "urls"):
             return True
-        type_q = self.env.type_of(expr)
+        type_q = env.type_of(expr)
         if sink.detail == "urls":
             return type_q in _URI_TYPES
         if type_q is None:
@@ -2291,7 +2416,7 @@ class _Walk:
             wanted = ("java.lang.String", "java.io.File") if sink.detail == "names" else ("java.io.File", _PATH)
             return type_q in wanted
         if sink.detail == "paths":
-            return not _CONTAINER_TYPES.intersection([type_q, *self.env.supers(type_q)])
+            return not _CONTAINER_TYPES.intersection([type_q, *env.supers(type_q)])
         base = type_q.replace("[]", "")
         if "." not in base:
             return base not in _PRIMITIVES       # a simple name the typer could not place
@@ -2299,6 +2424,8 @@ class _Walk:
 
     def add_hit(self, sink: Sink, value: Taint, file: str, line: int, method_key: str,
                 program: frozenset[str] = frozenset()) -> None:
+        if sink.cls not in OLD_CLASSES and not value.origins.isdisjoint(self.doubted):
+            value = replace(value, doubted=value.doubted | (value.origins & self.doubted))
         # one hit per line and rule, and apart from it one for flows that need review
         key = (file, line, sink.rule, method_key, value.via_unknown or value.truncated)
         old = self.hits.get(key)
@@ -2348,6 +2475,7 @@ def analyze_method(env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds: dict[
     walk = _Walk(env, f, t, m, seeds, fields, on_call, tainted_field)
     cut = ""
     env.push()
+    walk.wide.push()
     try:
         walk.later.append((m.body or [], 0))
         for i, s in enumerate(m.body or []):
@@ -2359,6 +2487,7 @@ def analyze_method(env: TypeEnv, f: FileIR, t: TypeDecl, m: Method, seeds: dict[
         cut = "recursion"
     finally:
         env.pop()
+        walk.wide.pop()
     cut = cut or walk.cut
     if not cut and m.partial:
         cut = "parse error"

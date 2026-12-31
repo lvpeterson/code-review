@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from checks.javaengine import sites, taint_solver, taint_sources
+from checks.javaengine import sites, taint_solver, taint_sources, taint_web
 from checks.javaengine.findings import java_finding
 from checks.javaengine.ir import iter_types
+from checks.javaengine.taint import OLD_CLASSES
 
 _TITLES = {
     "JAVA-INJ-001": "SQL injection",
@@ -63,7 +64,12 @@ def solved(model, routes: list):
 
 
 def certain(hit, cut: dict) -> bool:
-    return taint_solver.certain(hit, cut) and not hit.sink.review
+    return (taint_solver.certain(hit, cut) and not hit.sink.review
+            and (hit.sink.cls in OLD_CLASSES or hit.taint.unchecked))
+
+
+_DOUBTED = ("on the way the value is tested by a condition, handed to another method or changed by a call; "
+            "read whether that limits it")
 
 
 def _cause(hit, cut: dict) -> str:
@@ -96,6 +102,8 @@ def _cause(hit, cut: dict) -> str:
         where = ("comes from configuration" if value.configured else "is fixed" if value.host_from is None
                  else "is not taken from the request, as far as the scan can tell")
         return f"the host {where}; the request controls the path or query"
+    if hit.sink.cls not in OLD_CLASSES and not value.unchecked:
+        return _DOUBTED
     return ("part of the flow could not be followed (an unresolved call, unreadable code, an aspect that "
             "rewrites the arguments, or an unknown receiver type)")
 
@@ -191,7 +199,7 @@ def _adjust(model, hit):
                 "SimpleEvaluationContext is used here, which stops most code execution; check that this "
                 "expression is only evaluated with it")))
     if sink.rule == "JAVA-INJ-005" and sink.cls == "view" and not sink.review \
-            and not _uses_thymeleaf(model, hit.file):
+            and sink.title != taint_web.FORWARD and not _uses_thymeleaf(model, hit.file):
         return replace(hit, sink=replace(sink, review=(
             "no Thymeleaf dependency was found for this module; check which view technology reads the name")))
     return hit
@@ -230,7 +238,10 @@ def _sort_argument(model, site, arg, built: set) -> str | None:
         if param is not None:
             handler = any(a.name.rsplit(".", 1)[-1].endswith("Mapping") for a in body.m.annotations)
             read = any(c.name == "getSort" for c in body.calls)
-            return "handler" if handler and not read else "review"
+            # named once: nothing else in the handler tests, changes or hands on the sort order
+            once = sum(1 for n in sites.walk(body.m.body)
+                       if n.get("k") == "name" and n.get("id") == arg.get("id")) == 1
+            return "handler" if handler and once and not read else "review"
         arg = next((n.get("init") for n in sites.walk(body.m.body)
                     if n.get("name") == arg.get("id") and n.get("init")), arg)
     for n in sites.walk(arg):
