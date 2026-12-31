@@ -2647,10 +2647,8 @@ class _Walker(Sinks):
         found = self.chosen.get(tuple(self.text(n) for n in self._operands(node)))
         if found is None:
             return False
-        place, last, entries = found
-        # the log is cut back where a branch ends, so the place of the check is gone with it
-        return (len(self.env.log) >= place and self.env.log[place - 1] is last
-                and all(self.env.data.get(name) is entry for name, entry in entries))
+        # what the check wrote is taken back where its branch ends, and replaced where a value is set anew
+        return all(self.env.data.get(name) is entry for name, entry in found)
 
     def guarded(self, node: Node, func, nodes: list) -> None:
         """What was passed to a function that tests it and can end the request is not certain after the call."""
@@ -2670,11 +2668,10 @@ class _Walker(Sinks):
         self.apply([(self._guard_key(c[0]), c[0], "maybe") for c in chains if self._guard_key(c[0])], False)
         for chain in chains:
             keys = [self._guard_key(n) for n in chain]
-            if len(chain) < 2 or not all(keys) or not self.env.log:
+            if len(chain) < 2 or not all(keys):
                 continue
             names = [k[len(_ELEMENT):].split("\0")[0] if k.startswith(_ELEMENT) else k for k in keys]
-            self.chosen[tuple(self.text(n) for n in chain)] = (
-                len(self.env.log), self.env.log[-1], [(name, self.env.data.get(name)) for name in names])
+            self.chosen[tuple(self.text(n) for n in chain)] = [(name, self.env.data.get(name)) for name in names]
 
     def guards_of(self, func) -> tuple:
         """(the parameters that `func` tests before it may end the request, those it tests at all and answers about,

@@ -670,7 +670,7 @@ SLOW = {
 def test_many_handles_and_long_chains_stay_fast(tmp_path, code):
     begun = time.monotonic()
     levels(tmp_path, code, "PHP-CONSUME-001")
-    assert time.monotonic() - begun < 12
+    assert time.monotonic() - begun < 6
 
 
 # ------------------------------------------------------------------ each rule that makes something quieter is held
