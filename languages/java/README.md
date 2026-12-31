@@ -343,6 +343,21 @@ more time, at least 5 seconds, over all such methods): sinks that walk reaches
 are REVIEW, sinks behind calls not yet analysed are not reported, and the note
 counts the unfinished methods.
 
+## Logging and error handling
+
+These rules run on every Java project. Most look inside one method only.
+
+| Rule | Reports | REVIEW when | Can be missed |
+|---|---|---|---|
+| `JAVA-LOG-001` | a `String` request parameter or `getParameter`/`getHeader` value logged uncleaned, once per method | always (low) | values passed to another method, fields of a request object. Not reported where every message pattern of the logback or log4j2 file escapes line breaks or writes JSON (a scan note says so) |
+| `JAVA-LOG-002` | a password, secret, token, API key or `Authorization` header logged or printed; a whole request body, header map or object that prints its secret field | the name is a bare `token`, the holder or type is not clear, the whole body or object is logged, or it is in `main` | secrets under other names, values passed to another method first. Named constants are not reported (hardcoded secrets are another rule's job), nor masks and a few system settings (`user.dir`, `user.home`, `user.name`, `java.*`, `os.*`, the separators, `PWD`, `HOME`, `PATH`). Key material is left to `JC-016` |
+| `JAVA-LOG-003` | a failure handler, 401/403 answer or login with no log call, and no failure event listener; once per module | always | logging by a called service is only seen as far as the class itself |
+| `JAVA-LOG-004` | `${ctx:...}` or `${jndi:...}` in a log4j2 file | always | layouts built in code; the Log4j version is not checked here |
+| `JAVA-ERR-001` | a `catch` that is empty or only calls `printStackTrace()`, in a handler, filter, interceptor or security class | it is not empty, has a comment, catches a narrow type, or the class is only guessed to matter | a `catch` that does other work but never logs; helper classes. `InterruptedException`, `NumberFormatException` and `close()` (also behind `if`) are skipped |
+| `JAVA-ERR-002` | exception text or stack trace put in the response or returned by a handler; `server.error.include-*` in production | the exception type is narrow, the text goes through a project method or into a page model, or the setting is `on-param`, or the method is under a dev-only `@Profile` or tests the profile or a dev/debug flag, or the text is set on a field or through a getter of a local object | text returned by a helper or service; messages of the project's own and validation exceptions are by design and skipped, and so is what `contains`, `equals`, `length` and the like say about a message; an object filled through another local or a helper |
+| `JAVA-ERR-003` | a `catch` in an access check that grants access (`return true`, granted, authenticated token). Certain only in a bean method a security expression calls, a voter, provider, permission or authorization manager, or an interceptor that can also refuse | the request only goes on after the `catch` or from it (filters), the interceptor shows only half of the proof or refuses only in a `catch`, the method is only a check by its name, or an anonymous token is returned | checks split over several methods, reactive chains. An interceptor that never refuses (in a `catch` or outside) and checks no credential, and a filter that sets the authentication and carries on, are not reported. Under `!@bean.method()` a `return false` from a `catch` is not seen |
+| `JAVA-ERR-004` | an API with no `@ControllerAdvice`, `ExceptionMapper`, error page or `server.error` setting; once per module | always (low) | a handler added by a library |
+
 ## What's not covered at all
 
 Real gaps, not built this session, worth knowing about explicitly rather

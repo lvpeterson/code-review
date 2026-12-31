@@ -17,7 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from checks.javaengine import (entry_points, frameworks, project, routes_jaxrs, routes_servlet,
-                               routes_spring, rules_auth, rules_coverage, rules_taint)
+                               routes_spring, rules_auth, rules_coverage, rules_errors, rules_taint)
 from checks.javaengine.findings import java_finding
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
@@ -27,6 +27,12 @@ _KINDS = ("spring", "webflux", "jaxrs", "servlet", "java")
 _NOT_SPRING = ("Only routes, authentication and injection (SQL, command, path, SSRF) were checked in this Java "
                "code: the IDOR, validation, redirect, deserialization and configuration checks run for Spring "
                "projects only, so no finding there is not proof of safety.")
+
+
+# Rule modules without a flow of their own: (name, check(model, routes) -> findings, what is missing if it crashes).
+RULE_MODULES: tuple = (
+    ("rules_errors", rules_errors.check, "no logging or error handling finding was checked"),
+)
 
 
 def _guarded(model, name: str, fn, lost: str = "", missing: str = "its findings are missing"):
@@ -111,6 +117,8 @@ def _results(model) -> dict:
                                        "reason": "authentication was not resolved", "ignored": False})
         findings += _guarded(model, "rules_taint", lambda: rules_taint.check(model, routes),
                              missing="taint analysis failed and no injection finding was checked")
+        for name, check, missing in RULE_MODULES:
+            findings += _guarded(model, name, lambda check=check: check(model, routes), missing=missing)
     for r in routes:
         _report_verdict(r)
     findings += _guarded(model, "rules_coverage", lambda: rules_coverage.check(model, routes))
