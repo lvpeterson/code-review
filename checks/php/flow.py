@@ -422,6 +422,13 @@ def _in_property(value: Value) -> Value:
     return value
 
 
+def _is_upload_entry(value: Value) -> bool:
+    """`$_FILES['f']` or `$_FILES`, perhaps `?? null`: never a text."""
+    choices = value.parts if value.either else (value,)
+    return (any("files" in c.marks for c in choices)
+            and all("files" in c.marks and "array" in c.marks or c.state == PLAIN for c in choices))
+
+
 def _soft_called(value: Value) -> Value:
     """The value, with a doubt on what came out of a function that is not known."""
     if value.parts:
@@ -2540,7 +2547,9 @@ class _Walker(Sinks):
         for key, node, strength in facts:
             if strength == "text":
                 if key in self.env.data:
-                    self.write(key, self.texted(self.read(key)))
+                    value = self.read(key)
+                    # an upload is an array of PHP's own: what is done when it is a text never happens with it
+                    self.write(key, _soft(value) if _is_upload_entry(value) else self.texted(value))
                 elif key.startswith("\0"):
                     self.write(key, self.texted(self.source(node)))
                 continue

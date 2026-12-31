@@ -269,3 +269,21 @@ LISTS = {
 @pytest.mark.parametrize("code, level", LISTS.values(), ids=LISTS)
 def test_a_list_of_numbers_or_constants_stays_numbers(tmp_path, code, level):
     assert levels(tmp_path, IDS.format(code), "SQLI-001") == level
+
+
+OPEN = ("function det($f) { $r = [];\nif (is_string($f)) { $r['w'] = parse_url($f, PHP_URL_SCHEME); $r['t'] = $f; }\n"
+        "else { $r['w'] = 'file'; $r['t'] = $f['tmp_name']; }\nreturn $r; }\n")
+OPENED = "$d = det({});\n$x = fopen($d['w'] . '://' . $d['t'], 'rb');\n"
+WRAPPED = {
+    "an upload is never a text": (OPENED.format(f"{FILES}['f']"), "R"),
+    "also when it may be missing": (OPENED.format(f"{FILES}['f'] ?? null"), "R"),
+    "a value of the request may be": (OPENED.format(f"{GET}['f']"), "C"),
+    "an upload or a value of the request": (OPENED.format(f"$a ? {FILES}['f'] : {GET}['f']"), "C"),
+    "the client's name of an upload": (OPENED.format(f"{FILES}['f']['name']"), "C"),
+    "the name read from the upload": (f"$f = {FILES}['f'];\n$x = fopen('file://' . $f['name'], 'rb');\n", "C"),
+}
+
+
+@pytest.mark.parametrize("code, level", WRAPPED.values(), ids=WRAPPED)
+def test_what_is_done_for_a_text_is_not_certain_for_an_upload(tmp_path, code, level):
+    assert levels(tmp_path, OPEN + code, "PATH-001", "SSRF-001") == level
