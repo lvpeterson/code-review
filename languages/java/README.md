@@ -351,9 +351,10 @@ No finding shows more than the first two characters of a value, and the HTML rep
 **JAVA-SEC-001** reports a literal credential in `application*` / `bootstrap*` config, in a secret-named field,
 local, setter, login or connection call, or annotation attribute, a password inside a URL or connection string, and a
 value in the format of a provider key or platform token, wherever that literal stands. PEM private key text counts only
-when key material follows the header. Every secret found on a line is named in that line's finding. It is certain only
+when key material follows the header. Every secret found on a line is named in that line's finding (a key that the
+crypto review reports there is left to it). It is certain only
 when the value looks like a credential. It is REVIEW when the value looks like a key, code, path, page or template
-(`jdbc.pwd`, `AUTH_NEEDED`, `account/pwd`, `acme-prod-db`, a leading `/`), looks like a sample, default or placeholder
+(`jdbc.pwd`, `AUTH_NEEDED`, `account/pwd`, `acme-prod-db`, `confirmPwd`, a leading `/`), looks like a sample, default or placeholder
 (`changeme`, `admin`, `your-token-here`), is a password hash, sits under a name that describes a credential
 (`resetPassword`, `wrongPassword`, `cachePassword`), is the default behind `${X:...}` / `getOrDefault` / `orElse` or
 one arm of a `?:`, belongs to a profile that is not production and not made active by the base config, is replaced by
@@ -370,7 +371,9 @@ constant that holds its own name (`PASSWORD = "password"`); and a `token` value 
 **JAVA-CRY-003** reports a fixed `http://` URL to a non-local host together with credentials: `user:password@`, an
 `Authorization` header, basic or bearer auth, a password or token form field. It is certain only when the URL is shown
 to be the request's own address (the URL argument of a request call, a `URI` / `URL` passed to it, the client's base
-URL) and both are in one request. It is REVIEW otherwise, including other `http://` text near the request (a shared
+URL) and both are in one request. The static factories of `RequestEntity`, Apache `RequestBuilder` and fluent
+`Request`, and Unirest count when the import shows the type, as does `toURL().openConnection()`. A `url(...)` or
+`uri(...)` on an object made by `builder()` sets a field, not an address. It is REVIEW otherwise, including other `http://` text near the request (a shared
 client is no proof), and REVIEW (low) for one-word and `.local` / `.internal` host names. XML namespaces, query and
 form values, `localhost` and loopback addresses are not reported.
 
