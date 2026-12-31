@@ -11,6 +11,8 @@ from checks.jsengine.exprs import pattern_names, text as render
 from checks.jsengine.findings import js_finding
 from checks.jsengine.ir import _walk, iter_calls
 from checks.jsengine.taint_tables_records import OWNERSHIP_RULE, READS
+from checks.jsengine.rules_records_checks import (_passes, _ensures, _exempt, _waited, _user_side, _same_record,
+                                                  _traced, _SENDS)
 from checks.jsengine.rules_records_common import (_GUARD_WORDS, _PERMISSION_CALL, _ID_KEY, _LISTED, _ROLE_FIELD,
                                                   _method, _links, _OWNER_FIELD, Code, Where, Access, _chain_of,
                                                   _access, _is_record, Schemas, _state, _name, Entry, _root_of)
@@ -47,7 +49,7 @@ _FINDS = ("equals", "includes", "has", "some", "isEqual", "indexOf")
 
 
 def _comparisons(e, negated=False) -> list:
-    """(left, right, matches) of each comparison in a condition: `matches` when the condition holds as
+    """(left, right, matches, node) of each comparison in a condition: `matches` when the condition holds as
     the two are the same, not as they differ."""
     out = []
     if isinstance(e, list):
@@ -64,18 +66,18 @@ def _comparisons(e, negated=False) -> list:
                 matches = op in ("!=", "!==", ">", ">=") if _minus_one(other) else op in (">", ">=", "!=", "!==")
                 args = found.get("args") or []
                 holder = (found.get("callee") or {}).get("obj") or {}
-                return [(holder, args[0], matches != negated)] if args else []
+                return [(holder, args[0], matches != negated, e)] if args else []
         if op in _COMPARE:
             matches = op in ("==", "===")
             for value, other in ((left, right), (right, left)):
                 if (other or {}).get("k") == "bool":  # `a.equals(b) === false`
                     return _comparisons(value, negated != (matches != bool(other.get("v"))))
-            out.append((left, right, matches != negated))
+            out.append((left, right, matches != negated, e))
     elif k == "call" and _method(e) in _FINDS:
         holder = (e.get("callee") or {}).get("obj") or {}
         args = e.get("args") or []
         if args:
-            out.append((holder, e if args[0].get("k") == "func" else args[0], not negated))
+            out.append((holder, e if args[0].get("k") == "func" else args[0], not negated, e))
     for value in e.values():
         if isinstance(value, (dict, list)):
             out += _comparisons(value, negated)
@@ -102,15 +104,16 @@ def _uses(e, call, names, negated=False) -> list:
     return [x for v in e.values() if isinstance(v, (dict, list)) for x in _uses(v, call, names, negated)]
 
 
-def _exits(body) -> Optional[str]:
-    """"throw" or "return" when the block goes no further. Sending a response alone does not stop it."""
+def _exits(body, front=False) -> Optional[str]:
+    """"throw" or "return" when the block goes no further. Sending a response alone does not stop it, and
+    `next(err)` stops only a middleware `front` of the route from handing the request on."""
     for s in _walk(body or []):
         k = s.get("k")
         if k == "throw":
             return "throw"
         if k == "call":
             name, callee = _method(s), s.get("callee") or {}
-            if name in ("throw", "abort") or name == "next" and s.get("args") \
+            if name in ("throw", "abort") or front and name == "next" and s.get("args") \
                     or callee.get("k") == "name" and name in ("redirect", "notFound", "forbidden", "unauthorized"):
                 return "throw"
     return "return" if any(s.get("k") == "return" for s in _walk(body or [])) else None
@@ -122,8 +125,10 @@ _ANY_LINE = 10 ** 9
 class Way:
     """What stands between a route and one write: which conditions decide whether it is reached."""
 
-    def __init__(self, where: Where, entry, at, write: Optional[dict]):
+    def __init__(self, where: Where, entry, at, write: Optional[dict], records=()):
         self.where, self.entry = where, entry
+        # a record that is only read reaches the client where it is sent
+        self.records = set() if write else set(records)
         first = {_at(write)} if write else {(_ANY_LINE, None)}
         self.lines = {at.id: first}  # function -> (line, column) of the write, or of the calls that reach it
         front = [at]
@@ -160,16 +165,32 @@ class Way:
             return True
         return self.in_front(fn) and any(_method(d) == "next" and not d.get("args") for d in calls)
 
+    def _sends(self, body) -> set:
+        """The places in `body` that send or return the record that was read."""
+        out = set()
+        for d in _walk(body or []):
+            given = d.get("args") if d.get("k") == "call" and _method(d) in _SENDS else \
+                [d.get("e")] if d.get("k") == "return" else None
+            if given and any(x.get("k") == "name" and x.get("id") in self.records
+                             for a in given if a for x in _walk(a)):
+                out.add(id(d))
+        return out
+
     def needs(self, fn, s) -> Optional[bool]:
         """What the test of `s` must be for the write to be reached: True or False, None when the write
         is reached either way or that cannot be told."""
         then, other = s.get("then"), s.get("else")
+        if self.records:
+            yes, no = self._sends(then), self._sends(other)
+            if bool(yes) != bool(no) and not self._sends(fn.body) - yes - no:
+                return bool(yes)
         inside, outside = self._has(then, fn), self._has(other, fn)
         if inside != outside:
             return inside
         if s.get("k") != "if" or inside:
             return None
-        left, right = bool(_exits(then)), bool(_exits(other))
+        front = self.in_front(fn)
+        left, right = bool(_exits(then, front)), bool(_exits(other, front))
         return right if left != right else None
 
     def holds(self, fn, s, matches: bool) -> bool:
@@ -208,32 +229,7 @@ class Ties(NamedTuple):
     unread: Optional[str]  # a permission call whose body cannot be read
     user_seen: bool  # anything about the user is looked at
     hidden: Optional[str]  # something on the way that may check, which was not read
-
-
-def _about(code: Code, where: Where, fn, other, keys: set) -> bool:
-    """Is `other` about the record the request names: the key itself, or a field of a record that was
-    not loaded by another id from the request?"""
-    read = where.client_read(fn, other)
-    if read is not None:
-        return read in keys
-    root = _root_of(other)
-    if root in (None, "undefined", "process", "config"):
-        return False
-    found = code.lookup(fn, root)
-    if not found or found[0] != "var":
-        return True
-    loaded = {got for value, _ in found[2] for d in _walk(value or {}) if d.get("k") in ("name", "member", "call")
-              and (got := where.client_read(found[1], d))}
-    return not loaded or bool(loaded & keys)
-
-
-def _about_any(code, where, fn, e, keys) -> bool:
-    """`_about` for a key that may be converted: `+id`, `Number(req.params.id)`."""
-    if (e or {}).get("k") == "unary":
-        e = e.get("e")
-    elif (e or {}).get("k") == "call" and e.get("args") and where.client_read(fn, e) is None:
-        e = e["args"][0]
-    return _about(code, where, fn, e, keys)
+    unclear: Optional[int]  # the line of a comparison with the user that may or may not be about the record
 
 
 def _decides(way: Way, fn, s, matches: bool) -> bool:
@@ -241,10 +237,13 @@ def _decides(way: Way, fn, s, matches: bool) -> bool:
     if s.get("k") == "return":
         if fn.id in way.entry.guard_fns:
             return matches
-        return any(way.controls(c, at, matches) for c, at in way.where.callers.get(fn.id, ()))
+        return any(_waited(fn, c, at) and way.controls(c, at, matches)
+                   for c, at in way.where.callers.get(fn.id, ()))
     if fn.id in way.lines or way.in_front(fn):
         return way.holds(fn, s, matches) and way.before(fn, s.get("line", 0))
     # a helper: what throws stops the caller too, what only returns must be looked at
+    if not all(_waited(fn, c, at) for c, at in way.where.callers.get(fn.id, ())):
+        return False  # an `async` helper that is not awaited stops nothing
     then, other = _exits(s.get("then")), _exits(s.get("else"))
     refuses = then if not matches else other
     if refuses == "throw":
@@ -254,7 +253,7 @@ def _decides(way: Way, fn, s, matches: bool) -> bool:
 
 
 def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way) -> Ties:
-    tied, role, unread, hidden, user_seen = [], None, None, None, False
+    tied, role, unread, hidden, user_seen, unclear = [], None, None, None, False, None
     # a login check reads the user too; only what the handler runs counts as looking at them
     own = {fn.id for fn in code.reach([where.handler])}
     for fn in where.fns:
@@ -274,25 +273,38 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way) -> Ties:
                 if any(d.get("k") == "member" and _ROLE_FIELD.search(d.get("prop") or "")
                        and where.is_user(fn, d.get("obj")) for d in _walk(cond)):
                     role = role or f"a check of the user at line {s.get('line')}"
-            for left, right, matches in _comparisons(cond) if cond else ():
+            found, ties = [], {}  # the comparisons that may tie; node -> what it is when the two are the same
+            for left, right, matches, node in _comparisons(cond) if cond else ():
                 pairs = [(fn, left, fn, right, matches)]
                 for a in (right or {}).get("args") or []:
                     f = code.function(a.get("ref")) if a.get("k") == "func" else None
                     if f:  # `members.some(m => m.id === user.id)`
                         pairs = [(f, x, f, y, matches == inner) for d in _walk(f.body) if d.get("k") == "return"
-                                 for x, y, inner in _comparisons(d.get("e"))]
+                                 for x, y, inner, _ in _comparisons(d.get("e"))]
                 for lf, x, rf, y, same in pairs:
                     lu, ru = where.is_user(lf, x), where.is_user(rf, y)
                     if lu == ru:
                         continue
-                    other, of = (y, rf) if lu else (x, lf)
+                    mine, me, other, of = (x, lf, y, rf) if lu else (y, rf, x, lf)
                     kind = (other or {}).get("k")
-                    if kind in ("str", "num", "bool") or kind == "member" and re.match(r"[A-Z]", render(other)):
-                        if _ROLE_FIELD.search(render(x if lu else y)):
-                            role = role or f"a check of the user at line {s.get('line')}"
-                    elif kind in ("name", "member", "call") and _about(code, where, of, other, keys) \
-                            and _decides(way, fn, s, same):
+                    side = _user_side(code, me, mine)
+                    if side == "role":
+                        role = role or f"a check of the user at line {s.get('line')}"
+                    elif kind in ("name", "member", "call", "unary"):
+                        verdict = _same_record(code, where, of, other, keys, side)
+                        if verdict == "tie":
+                            found.append(same)
+                            ties[id(node)] = _comparisons(node)[0][2]
+                        elif verdict == "unclear":
+                            unclear = unclear or s.get("line", 0)
+            if found:
+                need = _passes(way, fn, s)
+                if need is None or _ensures(cond, need, lambda leaf, value: ties.get(id(leaf)) == value
+                                            or _exempt(code, where, way, fn, leaf, value, keys)):
+                    if any(_decides(way, fn, s, same) for same in found):
                         tied.append((fn, s.get("line", 0)))
+                else:
+                    unclear = unclear or s.get("line", 0)
         for c in iter_calls(fn):
             name = _method(c)
             args = c.get("args") or []
@@ -312,10 +324,10 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way) -> Ties:
                 access = _access(code, fn, c)
                 if access and not access.alternative and any(where.is_user(f, v) for _, v, f in access.keys) \
                         and any(not where.is_user(f, v) and (v or {}).get("k") in ("member", "name", "unary", "call")
-                                and _about_any(code, where, f, v, keys) for _, v, f in access.keys) \
+                                and _traced(code, where, f, v, keys) for _, v, f in access.keys) \
                         and way.controls(fn, c):
                     tied.append((fn, c.get("line", 0)))
-    return Ties(tied, role, unread, user_seen, hidden)
+    return Ties(tied, role, unread, user_seen, hidden, unclear)
 
 
 _SCOPING = (
@@ -475,7 +487,8 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping, via=No
         if later:
             op = later[0]
         write = later[1] if later else call if op != "read" else None  # None: it is only read
-        ties = _ties(code, where, entry, {read for _, read in reads}, Way(where, entry, fn, write))
+        way = Way(where, entry, fn, write, _names_of(fn, call))
+        ties = _ties(code, where, entry, {read for _, read in reads}, way)
         if ties.tied:
             continue
         route = entry.route
@@ -486,6 +499,9 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping, via=No
             notes.append(f"An admin or role check appears on the route ({role}); if it lets through only people "
                          "who may use every record, this is as intended")
             group = ("role", route.file)
+        if ties.unclear and not role:
+            notes.append(f"A comparison with the user at line {ties.unclear} may be meant as the check, but it was "
+                         "not shown to keep this record to its owner")
         if ties.unread:
             notes.append(f"`{ties.unread}` may check permission, but its code could not be read")
         if access.alternative:

@@ -939,3 +939,99 @@ _SECRETS = ("const bcrypt = require('bcrypt');\nconst jwt = require('jsonwebtoke
 ])
 def test_a_new_secret_does_not_take_the_field_out(tmp_path, js_mode, body, expected):
     _expect(_express(tmp_path, _SECRETS + _route(body, "get", path="/me")), "JS-AUTHZ-006", expected, js_mode)
+
+
+# -- what a check has to compare to tie a record ---------------------------------
+
+_DEL = "await Order.findByIdAndDelete(req.params.id);\nres.end();"
+_LOAD = "const o = await Order.findById(req.params.id);\n"
+_AFTER = "await o.deleteOne();\nres.end();"
+_HOOK = ("const jwt = require('jsonwebtoken');\nconst { Status } = require('./enums');\n"
+         "const Session = mongoose.model('Session', new mongoose.Schema({ user: String, expiresAt: Date }));\n"
+         "const ACTIVE = 'active';\n"
+         "function extract(req) { return (req.headers.authorization || '').split(' ')[1]; }\n")
+_DECODED = "  const decoded = jwt.verify(req.headers.authorization, 'k');\n"
+
+
+@pytest.mark.parametrize("check", [
+    "  if (req.session.csrfToken !== req.get('x-csrf-token')) return res.sendStatus(403);\n",
+    "  if (req.session.ip !== req.ip) return res.sendStatus(401);\n",
+    "  if (req.user.status !== ACTIVE) return res.sendStatus(403);\n",
+    _DECODED + "  const s = await Session.findOne({ user: decoded.id, expiresAt: { $gt: Date.now() } });\n"
+    "  if (!s) return res.sendStatus(401);\n",
+    _DECODED + "  const u = await User.findOne({ _id: decoded.id, status: Status.ACTIVE });\n"
+    "  if (!u) return res.sendStatus(401);\n",
+    "  const token = extract(req);\n  const decoded = jwt.verify(token, 'k');\n"
+    "  const u = await User.findOne({ _id: decoded.id, tokens: token });\n  if (!u) return res.sendStatus(401);\n",
+])
+def test_a_check_of_the_login_does_not_tie_a_record(tmp_path, js_mode, check):
+    code = (_HOOK + "async function auth2(req, res, next) {\n  if (!req.session.user) return res.sendStatus(401);\n"
+            "  req.user = req.session.user;\n" + check + "  next();\n}\n" + _route(_DEL, guard="login, auth2, "))
+    found = _expect(_express(tmp_path, code), "JS-AUTHZ-004", "review", js_mode)
+    assert found.severity == "high", found.description
+
+
+@pytest.mark.parametrize("head,guard,body", [
+    ("const restrictTo = (...roles) => (req, res, next) => {\n"
+     "  if (!roles.includes(req.user.role)) return res.sendStatus(403);\n  next();\n};\n",
+     "login, restrictTo('user', 'seller'), ", _DEL),
+    ("const { SELLER } = require('./roles');\n"
+     "function seller(req, res, next) { if (req.user.role !== SELLER) return res.sendStatus(403); next(); }\n",
+     "login, seller, ", _DEL),
+    ("const ALLOWED = ['user'];\n", "login, ",
+     "if (!ALLOWED.includes(req.user.role)) return res.sendStatus(403);\n" + _DEL),
+])
+def test_a_role_check_through_a_list_or_a_constant_is_the_role_review(tmp_path, js_mode, head, guard, body):
+    found = _expect(_express(tmp_path, head + _route(body, guard=guard)), "JS-AUTHZ-004", "review", js_mode)
+    assert found.severity == "low" and "role check" in found.description, found.description
+
+
+_OWN = ("function assertOwner(rec, user) { if (rec.owner !== user.id) throw new Error('no'); }\n"
+        "async function checkOwner(rec, user) { if (rec.owner !== user.id) throw new Error('no'); }\n")
+
+
+@pytest.mark.parametrize("body,expected", [
+    # another record than the one written
+    (_LOAD + "assertOwner(o, req.user);\nawait Product.findByIdAndUpdate(req.body.pid, { title: 'x' });\nres.end();",
+     "review"),
+    (_LOAD + "assertOwner(o, req.user);\n" + _AFTER, None),
+    # a helper that is not awaited stops nothing
+    (_LOAD + "checkOwner(o, req.user);\n" + _AFTER, "review"),
+    (_LOAD + "await checkOwner(o, req.user);\n" + _AFTER, None),
+    # a refusal that does not stop the handler
+    (_LOAD + "if (o.owner !== req.user.id) {\n  next(new Error('no'));\n}\n" + _AFTER, "review"),
+    (_LOAD + "if (o.owner !== req.user.id) return next(new Error('no'));\n" + _AFTER, None),
+    # joined with something else
+    (_LOAD + "if (o.total === 1 && o.owner !== req.user.id) return res.sendStatus(403);\n" + _AFTER, "review"),
+    (_LOAD + "if (o.locked && o.owner !== req.user.id) return res.sendStatus(403);\n" + _AFTER, "review"),
+    (_LOAD + "if (o.owner !== req.user.id && !req.user.isAdmin) return res.sendStatus(403);\n" + _AFTER, None),
+    (_LOAD + "if (!o || o.owner !== req.user.id) return res.sendStatus(403);\n" + _AFTER, None),
+    (_LOAD + "if (o && o.owner !== req.user.id) return res.sendStatus(403);\n" + _AFTER, None),
+    (_LOAD + "if (o.owner === req.user.id && o.total === 1) {\n  await o.deleteOne();\n}\nres.end();", None),
+    (_LOAD + "if (o.owner === req.user.id || o.total === 1) {\n  await o.deleteOne();\n}\nres.end();", "review"),
+    # not about who owns it
+    (_LOAD + "if (o.status !== req.user.id) return res.sendStatus(403);\n" + _AFTER, "review"),
+    (_LOAD + "const by = o.createdBy.toString();\nif (by !== req.user.id) return res.sendStatus(403);\n" + _AFTER,
+     None),
+    (_LOAD + "if (!o.members.some((m) => m.user.equals(req.user._id))) return res.sendStatus(403);\n" + _AFTER, None),
+])
+def test_what_ties_the_record_that_is_written(tmp_path, js_mode, body, expected):
+    code = _OWN + "app.delete('/orders/:id', login, async (req, res, next) => {\n" + body + "\n});\n"
+    _expect(_express(tmp_path, code), "JS-AUTHZ-004", expected, js_mode)
+
+
+def test_a_record_read_only_for_its_owner_is_quiet(tmp_path, js_mode):
+    code = _route(_LOAD + "if (o.owner === req.user.id) return res.json(o);\nres.sendStatus(403);", "get")
+    _expect(_express(tmp_path, code), "JS-AUTHZ-004", None, js_mode)
+
+
+def test_a_record_also_sent_to_others_is_reported(tmp_path, js_mode):
+    code = _route(_LOAD + "if (o.owner === req.user.id) return res.json(o);\nres.json(o);", "get")
+    _expect(_express(tmp_path, code), "JS-AUTHZ-004", "review", js_mode)
+
+
+def test_a_record_a_middleware_put_on_the_request(tmp_path, js_mode):
+    code = ("async function load(req, res, next) {\n  req.order = await Order.findById(req.params.id);\n"
+            "  if (req.order.owner !== req.user.id) return res.sendStatus(403);\n  next();\n}\n"
+            + _route(_DEL, guard="login, load, "))
+    _expect(_express(tmp_path, code), "JS-AUTHZ-004", None, js_mode)
