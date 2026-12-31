@@ -2786,7 +2786,8 @@ class _Analyzer:
         self._apply_calls(st, ctx)
         if _bare(T, "plugins"):
             self._plugins_war(st, ctx)
-            self._plugins_uses(st, ctx)
+            if not ctx.heads:      # nested (`gradlePlugin`, `protobuf`, `pluginManagement`): applies nothing
+                self._plugins_uses(st, ctx)
         hit = self._exclusion(st, names, ci, ctx)
         if hit:
             self._apply_exclusion(st, ctx, *hit)

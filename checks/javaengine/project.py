@@ -55,6 +55,43 @@ _CORE_PLUGIN_CLASSES = frozenset({
     "MavenPublishPlugin", "PublishingPlugin", "IdeaPlugin", "EclipsePlugin", "JacocoPlugin", "CheckstylePlugin",
     "PmdPlugin", "SigningPlugin", "BasePlugin", "DistributionPlugin", "JavaPlatformPlugin", "JavaTestFixturesPlugin",
     "JavaBasePlugin", "GroovyBasePlugin", "ReportingBasePlugin", "LifecycleBasePlugin"})
+# The closed list of published plugins the dependency rules accept unread. A plugin applied under any other id (or a
+# class not named below) may add or change dependencies: `Module.unread_plugins` names it.
+_PUBLIC_PLUGIN_IDS = _CORE_PLUGIN_IDS | _KNOWN_PLUGIN_IDS | frozenset({
+    # Gradle's own
+    "java-base", "groovy-base", "scala-base", "reporting-base", "lifecycle-base", "build-dashboard", "project-report",
+    "help-tasks", "wrapper", "jvm-test-suite", "test-report-aggregation", "jacoco-report-aggregation",
+    "jvm-toolchains", "java-gradle-plugin", "groovy-gradle-plugin", "kotlin-dsl", "com.gradle.plugin-publish",
+    # settings plugins
+    "toolchains.foojay-resolver", "toolchains.foojay-resolver-convention", "com.gradle.enterprise",
+    "com.gradle.develocity", "com.gradle.common-custom-user-data-gradle-plugin",
+    # Kotlin and Android
+    "kotlin", "kotlin-android", "kotlin-spring", "kotlin-jpa", "kotlin-kapt", "kotlin-allopen", "kotlin-noarg",
+    "kotlinx-serialization", "org.jetbrains.kotlin.android", "org.jetbrains.dokka", "com.android.application",
+    "com.android.library", "com.android.test",
+    # quality, reports, release, publishing and code generation
+    "com.github.ben-manes.versions", "com.github.spotbugs", "net.ltgt.errorprone", "io.gitlab.arturbosch.detekt",
+    "org.jlleitschuh.gradle.ktlint", "info.solidsoft.pitest", "me.champeau.jmh", "com.adarshr.test-logger",
+    "org.cyclonedx.bom", "io.spring.javaformat", "io.spring.nohttp", "com.gorylenko.gradle-git-properties",
+    "org.ajoberstar.grgit", "com.palantir.git-version", "net.researchgate.release",
+    "io.github.gradle-nexus.publish-plugin", "com.vanniktech.maven.publish", "com.jfrog.artifactory",
+    "com.jfrog.bintray", "de.undercouch.download", "com.google.osdetector", "org.asciidoctor.jvm.convert",
+    "org.flywaydb.flyway", "org.liquibase.gradle", "nu.studer.jooq", "org.openapi.generator",
+    "com.netflix.dgs.codegen", "org.springdoc.openapi-gradle-plugin", "io.swagger.core.v3.swagger-gradle-plugin",
+    # containers, front end
+    "com.palantir.docker", "com.bmuschko.docker-remote-api", "com.bmuschko.docker-java-application",
+    "com.bmuschko.docker-spring-boot-application", "com.google.cloud.tools.appengine", "com.github.node-gradle.node",
+    "com.moowork.node"})
+_PUBLIC_PLUGIN_CLASSES = _CORE_PLUGIN_CLASSES | frozenset({"SpringBootPlugin", "DependencyManagementPlugin"})
+
+
+def _public_plugin(kind: str, name: str | None) -> bool:
+    """`name` (an id, or a class for kind "class") is on the closed list of public plugins."""
+    if name is None:
+        return False
+    if kind == "class":
+        return name.split(".")[-1] in _PUBLIC_PLUGIN_CLASSES
+    return name.removeprefix("org.gradle.") in _PUBLIC_PLUGIN_IDS
 
 
 def _gradle_plugin_block(text: str) -> str:
@@ -118,6 +155,9 @@ class Module:
     # Why this module's build facts cannot be trusted (a build, settings, applied script or POM that
     # could not be read, parsed or balanced): its dependencies and security are unknown.
     build_unreadable: str | None = None
+    # Applied plugins that are neither a public one of the closed list nor a script read here: what they add or
+    # change in the dependencies is not known.
+    unread_plugins: list[str] = field(default_factory=list)
     # Exclusions on one dependency edge, keyed by the module dir (a resolved project edge) or by
     # "group:artifact"; only keys with at least one exclusion appear, in order of first appearance.
     edge_exclusions: dict[str, list[Exclusion]] = field(default_factory=dict)
@@ -690,6 +730,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     catalogs_of: dict[str, list[str]] = {}
     catalog_files_of: dict[str, dict] = {}
     settings_bad: dict[str, str] = {}    # settings dir -> note: every module of that build is unknown
+    settings_plugins: dict[str, list[str]] = {}    # settings dir -> unread plugins the settings file applies
     for sdir in sorted(settings_files, key=lambda d: (d.count("/") + 1 if d else 0, d)):
         if sdir and _fixture_dir(sdir, mod_dirs):
             del settings_files[sdir]
@@ -718,6 +759,13 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         if not parsed.balanced:
             settings_bad[sdir] = f"{rel}: settings file braces are unbalanced; included modules may be incomplete"
             notes.append(settings_bad[sdir])
+        try:
+            uses = gradle.scan_build(text, rel.endswith(".kts")).plugins
+        except Exception:   # the settings file is then already reported
+            uses = []
+        for pu in uses:
+            if not _public_plugin(pu.kind, pu.value):
+                settings_plugins.setdefault(sdir, []).append(pu.value or "(not literal)")
         catalogs_of[sdir] = parsed.catalogs
         catalog_files_of[sdir] = parsed.catalog_files
         renames_of[sdir] = parsed.renames
@@ -1286,6 +1334,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                     out[re.sub(r"[-_.]", ".", key)] = pid
         return out
 
+    unread_plugins: dict[str, list[str]] = {}    # module dir -> labels
     nonlit: dict[str, list[str]] = {}
     war_cert: set[str] = set()
     war_unc: set[str] = set()
@@ -1377,7 +1426,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 else:
                     war_unc.add(target)
         pending = list(scan.applies)
-        for pu in scan.plugins if has_conventions else ():
+        for pu in scan.plugins:
             outer_p = extra_outer + pu.heads
             run_p = dir_rel
             if pu.receiver == "?":
@@ -1396,6 +1445,11 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 label = pu.value or label
             if pid is not None and pid in conv_scripts:
                 pending.append(gradle.ApplyFrom(pu.heads, f"plugin {pid}", conv_scripts[pid], pu.receiver, "scan"))
+                continue
+            if not _public_plugin(pu.kind, pu.value if pu.kind == "class" else pid):
+                for target, _ in place(run_p, outer_p, rel):
+                    unread_plugins.setdefault(target, []).append(label)
+            if not has_conventions:
                 continue
             if pu.kind == "class":
                 # an in-repo class (by its simple name, whatever the package) or a variable; other classes are external
@@ -1555,6 +1609,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             external_parent=external[dir_rel],
             packaging_uncertain=packaging_unc[dir_rel] or (dir_rel in unreadable and packaging[dir_rel] is None),
             build_unreadable=unreadable.get(dir_rel), edge_exclusions=edge_ex,
+            unread_plugins=list(dict.fromkeys(unread_plugins.get(dir_rel, [])
+                                              + settings_plugins.get(build_root_of(dir_rel), []))),
             global_exclusions=global_ex[dir_rel], optional_dependencies=optional[dir_rel]))
     return modules, notes
 

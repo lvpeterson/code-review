@@ -1,0 +1,53 @@
+{
+  "as_of": "2026-12-30",
+  "note": "Open-source (not commercial) support for Spring. Java 6 and 7: end of Oracle extended or premier support. Lines that are not listed and not older than a `below` row are not judged.",
+  "products": {
+    "spring-boot": [
+      {"below": "2.0", "eol": "2019-08", "source": "https://endoflife.date/spring-boot"},
+      {"line": "2.0", "eol": "2019-03", "source": "https://endoflife.date/spring-boot"},
+      {"line": "2.1", "eol": "2019-10", "source": "https://endoflife.date/spring-boot"},
+      {"line": "2.2", "eol": "2020-10", "source": "https://endoflife.date/spring-boot"},
+      {"line": "2.3", "eol": "2021-05", "source": "https://endoflife.date/spring-boot"},
+      {"line": "2.4", "eol": "2021-11", "source": "https://endoflife.date/spring-boot"},
+      {"line": "2.5", "eol": "2022-05", "source": "https://endoflife.date/spring-boot"},
+      {"line": "2.6", "eol": "2022-11", "source": "https://endoflife.date/spring-boot"},
+      {"line": "2.7", "eol": "2023-06", "source": "https://endoflife.date/spring-boot"},
+      {"line": "3.0", "eol": "2023-12", "source": "https://endoflife.date/spring-boot"},
+      {"line": "3.1", "eol": "2024-06", "source": "https://endoflife.date/spring-boot"},
+      {"line": "3.2", "eol": "2024-12", "source": "https://endoflife.date/spring-boot"},
+      {"line": "3.3", "eol": "2025-06", "source": "https://endoflife.date/spring-boot"},
+      {"line": "3.4", "eol": "2025-12", "source": "https://endoflife.date/spring-boot"},
+      {"line": "3.5", "eol": "2026-06", "source": "https://endoflife.date/spring-boot"},
+      {"line": "4.0", "eol": "2026-12", "source": "https://endoflife.date/spring-boot"}
+    ],
+    "spring-framework": [
+      {"below": "4.3", "eol": "2020-12", "source": "https://endoflife.date/spring-framework"},
+      {"line": "4.3", "eol": "2020-12", "source": "https://endoflife.date/spring-framework"},
+      {"below": "5.2", "eol": "2020-12", "source": "https://endoflife.date/spring-framework"},
+      {"line": "5.2", "eol": "2021-12", "source": "https://endoflife.date/spring-framework"},
+      {"line": "5.3", "eol": "2024-08", "source": "https://endoflife.date/spring-framework"},
+      {"line": "6.0", "eol": "2024-06", "source": "https://endoflife.date/spring-framework"},
+      {"line": "6.1", "eol": "2025-06", "source": "https://endoflife.date/spring-framework"},
+      {"line": "6.2", "eol": "2026-06", "source": "https://endoflife.date/spring-framework"}
+    ],
+    "java": [
+      {"below": "6", "eol": "2018-12", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "6", "eol": "2018-12", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "7", "eol": "2022-07", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "9", "eol": "2018-03", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "10", "eol": "2018-09", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "12", "eol": "2019-09", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "13", "eol": "2020-03", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "14", "eol": "2020-09", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "15", "eol": "2021-03", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "16", "eol": "2021-09", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "18", "eol": "2022-09", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "19", "eol": "2023-03", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "20", "eol": "2023-09", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "22", "eol": "2024-09", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "23", "eol": "2025-03", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "24", "eol": "2025-09", "source": "https://endoflife.date/oracle-jdk"},
+      {"line": "26", "eol": "2026-09", "source": "https://endoflife.date/oracle-jdk"}
+    ]
+  }
+}
