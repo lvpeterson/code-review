@@ -579,3 +579,115 @@ def test_logout_by_the_session_cookie_is_not_high(tmp_path, js_mode):
     body = "await Session.findByIdAndDelete(req.cookies.sessionId);\nres.end();"
     found = _owned(_express(tmp_path, head + _route(body, "post", path="/logout")))
     assert len(found) == 1 and found[0].severity == "medium" and "cookie" in found[0].description
+
+
+# -- a check that does not decide the write ------------------------------------
+
+_LOAD = "const o = await Order.findById(req.params.id);\n"
+_GO = "\nawait o.deleteOne();\nres.end();"
+
+
+@pytest.mark.parametrize("head,body", [
+    ("", _LOAD + "console.log(o.owner === req.user.id ? 'owner' : 'other');" + _GO),
+    ("function isMine(o, user) { return o.owner === user.id; }\n",
+     _LOAD + "const label = isMine(o, req.user) ? 'you' : 'them';\nconsole.log(label);" + _GO),
+    ("", "const mine = await Order.exists({ _id: req.params.id, owner: req.user.id });\nconsole.log(mine);\n"
+     "await Order.findByIdAndDelete(req.params.id);"),
+    ("", _LOAD + "if (o.owner !== req.user.id) { res.status(200); }" + _GO),
+    ("", _LOAD + "if (o.owner !== req.user.id) { res.sendStatus(403); }" + _GO),
+    ("", _LOAD + "if (o.owner !== req.user.id) {\n  console.log('not yours');\n}" + _GO),
+    ("async function removeOrder(id) { return Order.findByIdAndDelete(id); }\n",
+     "const o = await removeOrder(req.params.id);\nif (o.owner !== req.user.id) return res.sendStatus(403);"),
+    # the owner is refused and the others get through
+    ("", _LOAD + "if (o.owner === req.user.id) return res.status(400).send('not your own');\no.total = 0;\n"
+     "await o.save();"),
+    ("", _LOAD + "if (o.voters.includes(req.user.id)) return res.status(400).send('already');\n"
+     "await Order.findByIdAndUpdate(req.params.id, { total: 0 });"),
+    ("", "const mine = await Order.findOne({ _id: req.params.id, owner: req.user.id });\n"
+     "if (mine) return res.sendStatus(400);\nawait Order.findByIdAndDelete(req.params.id);"),
+    # the user may be replaced by the request
+    ("", "let userId = req.user.id;\nif (req.body.userId) userId = req.body.userId;\n"
+     "await Order.deleteOne({ _id: req.params.id, owner: userId });"),
+    ("", "let o;\ntry { o = await Order.findById(req.params.id); } catch (e) { return res.end(); }" + _GO),
+])
+def test_a_comparison_that_decides_nothing_is_no_check(tmp_path, js_mode, head, body):
+    found = _owned(_express(tmp_path, head + _route(body)))
+    assert len(found) == 1 and found[0].severity != "low", [f.description for f in found]
+
+
+@pytest.mark.parametrize("head,body", [
+    ("", _LOAD + "if (o.owner !== req.user.id) return res.sendStatus(404);" + _GO),
+    ("", _LOAD + "if (!o || o.owner !== req.user.id) throw new Error('no');" + _GO),
+    ("", _LOAD + "if (o.owner !== req.user.id) {\n  return res.sendStatus(403);\n}" + _GO),
+    ("", _LOAD + "if (!(o.owner === req.user.id)) return res.sendStatus(403);" + _GO),
+    ("", _LOAD + "if (o.members.indexOf(req.user.id) === -1) return res.sendStatus(403);" + _GO),
+    ("", _LOAD + "if (o.owner === req.user.id) {\n  await o.deleteOne();\n} else {\n  res.sendStatus(403);\n}"),
+    ("function isMine(o, user) { return o.owner === user.id; }\n",
+     _LOAD + "if (!isMine(o, req.user)) return res.sendStatus(403);" + _GO),
+    ("", "const mine = await Order.exists({ _id: req.params.id, owner: req.user.id });\n"
+     "if (!mine) return res.sendStatus(404);\nawait Order.findByIdAndDelete(req.params.id);"),
+    ("", "const o = await Order.findOne({ _id: req.params.id, owner: req.user.id });\nawait o.deleteOne();"),
+    ("async function mine(id, user) { return Order.findOne({ _id: id, owner: user.id }); }\n",
+     "if (!(await mine(req.params.id, req.user))) return res.sendStatus(404);\n"
+     "await Order.findByIdAndDelete(req.params.id);"),
+    ("async function assertMine(id, user) {\n  const n = await Order.countDocuments({ _id: id, owner: user.id });\n"
+     "  if (n === 0) throw new Error('no');\n}\n",
+     "await assertMine(req.params.id, req.user);\nawait Order.findByIdAndDelete(req.params.id);"),
+    ("", "let owner;\nowner = req.user.id;\nawait Order.deleteOne({ _id: req.params.id, owner });"),
+])
+def test_a_check_that_decides_the_write_is_quiet(tmp_path, js_mode, head, body):
+    found = _owned(_express(tmp_path, head + _route(body)))
+    assert not found, [f.description for f in found]
+
+
+# -- writes by id that were silent ----------------------------------------------
+
+_PG = "const { Pool } = require('pg');\nconst pool = new Pool();\n"
+
+
+def test_a_value_written_by_sql_picks_no_record(tmp_path, js_mode):
+    body = ("await pool.query('UPDATE orders SET total = $1, updated_by = $2 WHERE id = $3', "
+            "[req.body.total, req.user.id, req.params.id]);")
+    assert len(_owned(_express(tmp_path, _PG + _route(body, "put")))) == 1
+
+
+def test_a_question_mark_filter_on_the_user_is_quiet(tmp_path, js_mode):
+    head = "const mysql = require('mysql2');\nconst db = mysql.createConnection({});\n"
+    body = "db.query('UPDATE orders SET total = ? WHERE id = ? AND user_id = ?', [1, req.params.id, req.user.id]);"
+    assert not _owned(_express(tmp_path, head + _route(body, "put")))
+
+
+@pytest.mark.parametrize("sql,values,expected", [
+    ("DELETE FROM orders WHERE id = $1", "[req.params.id]", 1),
+    ("DELETE FROM orders WHERE id = $1 AND user_id = $2", "[req.params.id, req.user.id]", 0),
+])
+def test_sql_through_a_wrapper(tmp_path, js_mode, sql, values, expected):
+    db = _PG + "module.exports = { query: (text, params) => pool.query(text, params) };\n"
+    code = "const db = require('./db');\n" + _route(f"await db.query('{sql}', {values});")
+    found = _owned(_express(tmp_path, code, {"db.js": db}))
+    assert len(found) == expected, [f.description for f in found]
+
+
+def test_save_with_an_id_is_a_write_by_that_id(tmp_path, js_mode):
+    head = ("const { DataSource } = require('typeorm');\nconst ds = new DataSource({});\n"
+            "const repo = ds.getRepository('Order');\n")
+    body = "await repo.save({ id: req.params.id, total: req.body.total });"
+    found = _owned(_express(tmp_path, head + _route(body, "put")))
+    assert len(found) == 1 and "changed" in found[0].description, [f.description for f in found]
+
+
+@pytest.mark.parametrize("controller,service", [
+    ("  @Delete(':id')\n  remove(@Param('id', ParseIntPipe) id: number) { return this.orders.remove(id); }\n",
+     "  remove(id: number) { return this.repo.delete(id); }\n"),
+    ("  @Delete(':id')\n  remove(@Param('id') id: string) { return this.orders.remove(+id); }\n",
+     "  remove(id: number) { return this.repo.delete(id); }\n"),
+])
+def test_a_converted_id_is_still_the_clients(tmp_path, js_mode, controller, service):
+    found = _owned(_nest(tmp_path, controller, service))
+    assert len(found) == 1, [f.description for f in found]
+
+
+def test_a_unary_plus_id_is_still_the_clients(tmp_path, js_mode):
+    head = "const { PrismaClient } = require('@prisma/client');\nconst prisma = new PrismaClient();\n"
+    body = "await prisma.order.delete({ where: { id: +req.params.id } });"
+    assert len(_owned(_express(tmp_path, head + _route(body)))) == 1

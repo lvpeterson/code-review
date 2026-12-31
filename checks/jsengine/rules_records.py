@@ -360,7 +360,10 @@ class Where:
             if local:
                 return bool(_IDENTITY.match(local.group(1)))
         if k in ("member", "name"):
-            path = self.request_path(fn, e)
+            # a name given more than one value is judged by all of them, not by the first that reads the request
+            many = k == "name" and (found := self.code.lookup(fn, e.get("id"))) and found[0] == "var" \
+                and len(found[2]) > 1
+            path = None if many else self.request_path(fn, e)
             if path is not None:
                 if path[:1] in (("request",), ("req",)):
                     path = path[1:]
@@ -404,7 +407,9 @@ class Where:
             return False
         kind, owner, got = found
         if kind == "var":
-            return any(self.is_user(owner, value, depth + 1) for value, _ in got)
+            # every value it is given must be the user: `if (req.body.userId) userId = req.body.userId`
+            given = [v for v, _ in got if v and v.get("k") not in ("str", "num", "null")]
+            return bool(given) and all(self.is_user(owner, v, depth + 1) for v in given)
         index, path = got
         param = owner.params[index]
         if any(_USER_DECORATOR.search(render(d.get("callee") or {})) for d in param.decorators):
@@ -516,17 +521,50 @@ def _sql_access(code, fn, call) -> Optional[Access]:
     words = (sql or "").split(None, 1)
     op = {"select": "read", "update": "write", "delete": "delete", "insert": "create"}.get(
         words[0].lower() if words else "")
-    where = re.split(r"(?i)\bwhere\b", sql or "", maxsplit=1)
-    if op is None or values is None or op == "create" or len(where) < 2:
+    where = re.search(r"(?i)\bwhere\b", sql or "")
+    if op is None or values is None or op == "create" or not where:
         return None
-    columns = re.findall(r"(?i)\b([a-z_]\w*)[\"`]?\s*(?:=|\bin\b)\s*\(?\s*(?:\$\d+|\?)", where[1])
+    clause = sql[where.end():]
     f, v = _value_of(code, fn, values)
-    items = v.get("items") if (v or {}).get("k") == "arr" else [values]
-    ids = [c for c in columns if _ID_KEY.search(c)]
-    column = (ids or columns or [""])[0]
+    items = v.get("items") if (v or {}).get("k") == "arr" else None
+    keys = []
+    for m in re.finditer(r"(?i)\b([a-z_]\w*)[\"`]?\s*(?:=|\bin\b)\s*\(?\s*(\$\d+|\?)", clause):
+        mark = m.group(2)
+        # a value written by `SET` picks no record: only the placeholders after `WHERE` are keys
+        at = int(mark[1:]) - 1 if mark[0] == "$" else sql[:where.end() + m.start(2)].count("?")
+        if items is None:
+            keys.append((m.group(1), values, f))
+        elif at < len(items):
+            keys.append((m.group(1), items[at], f))
+    ids = [k for k in keys if _ID_KEY.search(k[0])]
+    if items is None:
+        keys = (ids or keys or [("", values, f)])[:1]
     table = re.search(r"(?i)\b(?:from|update)\s+[\"`]?([\w.]+)", sql)
-    return Access(op, [(column, item, f) for item in items or []], [], bool(re.search(r"(?i)\bor\b", where[1])),
-                  table.group(1) if table else "")
+    return Access(op, keys, [], bool(re.search(r"(?i)\bor\b", clause)), table.group(1) if table else "")
+
+
+def _through_wrapper(code, where, fn, call) -> list:
+    """[(function, call, Access)] of SQL whose text is a parameter: `query: (text, params) => ..`."""
+    args = call.get("args") or []
+    first = args[0] if args else None
+    found = first and first.get("k") == "name" and code.lookup(fn, first.get("id"))
+    if not found or found[0] != "param" or found[2][1]:
+        return []
+    owner, index = found[1], found[2][0]
+    second = None
+    if len(args) > 1 and args[1].get("k") == "name":
+        other = code.lookup(fn, args[1].get("id"))
+        if other and other[0] == "param" and other[1].id == owner.id:
+            second = other[2][0]
+    out = []
+    for caller, at in where.callers.get(owner.id, ()):
+        given = at.get("args") or []
+        if index < len(given):
+            values = [given[second]] if second is not None and second < len(given) else args[1:]
+            access = _sql_access(code, caller, {"args": [given[index], *values]})
+            if access:
+                out.append((caller, at, access))
+    return out
 
 
 def _chain_of(code, fn, call) -> list:
@@ -587,6 +625,10 @@ def _access(code: Code, fn, call: dict) -> Optional[Access]:
     op = "delete" if name in DELETES else "write" if name in CHANGES else "create" if name in CREATES else "read"
     keys, data, alternative = [], [], False
     first = args[0]
+    if name in ("save", "upsert", "preload"):  # with an id in it, the row that has it is written
+        given = next((got for key in ("id", "_id") if (got := _prop(code, fn, first, key))), None)
+        if given:
+            return Access("write", [("id", given[1], given[0])], [(first, fn)])
     if op != "read" and name not in BY_ID and _is_record(code, fn, first):
         return Access(op, [], [(first, fn)] if op == "create" else [])  # the record itself: its load is judged
     where = _prop(code, fn, first, "where")
@@ -1020,18 +1062,167 @@ def _leaves(body) -> bool:
     return False
 
 
-def _comparisons(e) -> list:
-    """(left, right) of each comparison written in `e`."""
+def _minus_one(e) -> bool:
+    return (e or {}).get("k") == "unary" and e.get("op") == "-"
+
+
+def _is_index(e) -> bool:
+    return (e or {}).get("k") == "call" and _method(e) == "indexOf"
+
+
+_FINDS = ("equals", "includes", "has", "some", "isEqual", "indexOf")
+
+
+def _comparisons(e, negated=False) -> list:
+    """(left, right, matches) of each comparison in a condition: `matches` when the condition holds as
+    the two are the same, not as they differ."""
     out = []
-    for d in _walk(e or {}):
-        if d.get("k") == "bin" and d.get("op") in _COMPARE:
-            out.append((d.get("l"), d.get("r")))
-        elif d.get("k") == "call" and _method(d) in ("equals", "includes", "has", "some", "isEqual", "indexOf"):
-            holder = (d.get("callee") or {}).get("obj") or {}
-            args = d.get("args") or []
-            if args:
-                out.append((holder, d if args[0].get("k") == "func" else args[0]))
+    if isinstance(e, list):
+        return [x for i in e for x in _comparisons(i, negated)]
+    if not isinstance(e, dict):
+        return out
+    k, op = e.get("k"), e.get("op")
+    if k == "unary" and op == "!":
+        return _comparisons(e.get("e"), not negated)
+    if k == "bin" and op in _COMPARE | {"<", ">", "<=", ">="}:
+        left, right = e.get("l"), e.get("r")
+        for found, other in ((left, right), (right, left)):
+            if _is_index(found) and ((other or {}).get("k") == "num" or _minus_one(other)):
+                matches = op in ("!=", "!==", ">", ">=") if _minus_one(other) else op in (">", ">=", "!=", "!==")
+                args = found.get("args") or []
+                holder = (found.get("callee") or {}).get("obj") or {}
+                return [(holder, args[0], matches != negated)] if args else []
+        if op in _COMPARE:
+            matches = op in ("==", "===")
+            for value, other in ((left, right), (right, left)):
+                if (other or {}).get("k") == "bool":  # `a.equals(b) === false`
+                    return _comparisons(value, negated != (matches != bool(other.get("v"))))
+            out.append((left, right, matches != negated))
+    elif k == "call" and _method(e) in _FINDS:
+        holder = (e.get("callee") or {}).get("obj") or {}
+        args = e.get("args") or []
+        if args:
+            out.append((holder, e if args[0].get("k") == "func" else args[0], not negated))
+    for value in e.values():
+        if isinstance(value, (dict, list)):
+            out += _comparisons(value, negated)
     return out
+
+
+def _uses(e, call, names, negated=False) -> list:
+    """Each way the condition reads what the call answered: True when it holds as there is an answer."""
+    if isinstance(e, list):
+        return [x for i in e for x in _uses(i, call, names, negated)]
+    if not isinstance(e, dict):
+        return []
+    k, op = e.get("k"), e.get("op")
+    if e is call or k == "name" and e.get("id") in names:
+        return [not negated]
+    if k == "unary" and op == "!":
+        return _uses(e.get("e"), call, names, not negated)
+    if k == "bin" and op in _COMPARE:
+        for value, other in ((e.get("l"), e.get("r")), (e.get("r"), e.get("l"))):
+            kind = (other or {}).get("k")
+            if kind in ("null", "bool") or kind == "num" and other.get("v") == 0 or (other or {}).get("id") == "undefined":
+                empty = not (kind == "bool" and other.get("v"))
+                return _uses(value, call, names, negated != (empty == (op in ("==", "==="))))
+    return [x for v in e.values() if isinstance(v, (dict, list)) for x in _uses(v, call, names, negated)]
+
+
+def _exits(body) -> Optional[str]:
+    """"throw" or "return" when the block goes no further. Sending a response alone does not stop it."""
+    for s in _walk(body or []):
+        k = s.get("k")
+        if k == "throw":
+            return "throw"
+        if k == "call":
+            name, callee = _method(s), s.get("callee") or {}
+            if name in ("throw", "abort") or name == "next" and s.get("args") \
+                    or callee.get("k") == "name" and name in ("redirect", "notFound", "forbidden", "unauthorized"):
+                return "throw"
+    return "return" if any(s.get("k") == "return" for s in _walk(body or [])) else None
+
+
+_ANY_LINE = 10 ** 9
+
+
+class Way:
+    """What stands between a route and one write: which conditions decide whether it is reached."""
+
+    def __init__(self, where: Where, entry, at, limit: int):
+        self.where, self.entry = where, entry
+        self.lines = {at.id: {limit}}  # function -> the lines of the write, or of the calls that reach it
+        front = [at]
+        while front:
+            fn = front.pop()
+            for caller, call in where.callers.get(fn.id, ()):
+                if caller.id not in self.lines:
+                    self.lines[caller.id] = set()
+                    front.append(caller)
+                if caller.id != at.id:
+                    # a record that is only read may be refused after it was loaded, at any place
+                    self.lines[caller.id].add(limit if limit == _ANY_LINE else call.get("line", 0))
+
+    def in_front(self, fn) -> bool:
+        return fn.id in self.entry.guard_fns
+
+    def before(self, fn, line: int, depth=0) -> bool:
+        """Does this place in `fn` run before the write?"""
+        if self.in_front(fn):
+            return True
+        if fn.id in self.lines:
+            return line <= max(self.lines[fn.id], default=10 ** 9)
+        callers = self.where.callers.get(fn.id, ())
+        if not callers:
+            return True
+        return depth < 4 and any(self.before(c, call.get("line", 0), depth + 1) for c, call in callers)
+
+    def _has(self, body, fn) -> bool:
+        calls = [d for d in _walk(body or []) if d.get("k") == "call"]
+        if any(d.get("line") in self.lines.get(fn.id, ()) for d in calls):
+            return True
+        return self.in_front(fn) and any(_method(d) == "next" and not d.get("args") for d in calls)
+
+    def needs(self, fn, s) -> Optional[bool]:
+        """What the test of `s` must be for the write to be reached: True or False, None when the write
+        is reached either way or that cannot be told."""
+        then, other = s.get("then"), s.get("else")
+        inside, outside = self._has(then, fn), self._has(other, fn)
+        if inside != outside:
+            return inside
+        if s.get("k") != "if" or inside:
+            return None
+        left, right = bool(_exits(then)), bool(_exits(other))
+        return right if left != right else None
+
+    def holds(self, fn, s, matches: bool) -> bool:
+        """Is the write reached only by one the test `matches`?"""
+        return self.needs(fn, s) == matches
+
+    def controls(self, fn, call, matches=True, depth=0) -> bool:
+        """Is what `call` answers in `fn` tested before the write, so that no answer stops it?"""
+        if depth > 3:
+            return False
+        names = set(_names_of(fn, call))
+        if re.search(r"(OrFail|OrThrow)$", _method(call)) or any(
+                _method(c) == "orFail" for c in _chain_of(self.where.code, fn, call)):
+            return self.before(fn, call.get("line", 0))
+        for s in _walk(fn.body):
+            k = s.get("k")
+            if k in ("if", "cond"):
+                test = s.get("cond") if k == "if" else s.get("test")
+                if self.before(fn, s.get("line", call.get("line", 0))) and any(
+                        self.needs(fn, s) == (read == matches) for read in _uses(test, call, names)):
+                    return True
+            elif k == "call" and s.get("line") in self.lines.get(fn.id, ()) and s is not call:
+                on = ((s.get("callee") or {}).get("obj") or {}).get("id")
+                if on in names or names & {a.get("id") for a in s.get("args") or []}:
+                    return True  # the write is made to the record that was found
+            elif k == "return" and s.get("e") and _uses(s["e"], call, names):
+                if self.in_front(fn) or any(self.controls(c, at, matches, depth + 1)
+                                            for c, at in self.where.callers.get(fn.id, ())):
+                    return True
+        return False
 
 
 class Ties(NamedTuple):
@@ -1080,22 +1271,45 @@ def _about(code: Code, where: Where, fn, other, keys: set) -> bool:
     return not loaded or bool(loaded & keys)
 
 
-def _ties(code: Code, where: Where, entry: Entry, keys: set, limit: int) -> Ties:
+def _about_any(code, where, fn, e, keys) -> bool:
+    """`_about` for a key that may be converted: `+id`, `Number(req.params.id)`."""
+    if (e or {}).get("k") == "unary":
+        e = e.get("e")
+    elif (e or {}).get("k") == "call" and e.get("args") and where.client_read(fn, e) is None:
+        e = e["args"][0]
+    return _about(code, where, fn, e, keys)
+
+
+def _decides(way: Way, fn, s, matches: bool) -> bool:
+    """Does the comparison in `s` keep the write to the records that are the user's?"""
+    if s.get("k") == "return":
+        if fn.id in way.entry.guard_fns:
+            return matches
+        return any(way.controls(c, at, matches) for c, at in way.where.callers.get(fn.id, ()))
+    if fn.id in way.lines or way.in_front(fn):
+        return way.holds(fn, s, matches) and way.before(fn, s.get("line", 0))
+    # a helper: what throws stops the caller too, what only returns must be looked at
+    then, other = _exits(s.get("then")), _exits(s.get("else"))
+    refuses = then if not matches else other
+    if refuses == "throw":
+        return way.before(fn, s.get("line", 0))
+    return bool(refuses) and any(way.controls(c, at, True) or way.controls(c, at, False)
+                                 for c, at in way.where.callers.get(fn.id, ()))
+
+
+def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way) -> Ties:
     tied, role, unread, hidden, user_seen = [], None, None, None, False
     # a login check reads the user too; only what the handler runs counts as looking at them
     own = {fn.id for fn in code.reach([where.handler])}
     for fn in where.fns:
-        returns_count = fn.id in entry.guard_fns or fn.id != where.handler.id
         for s in _walk(fn.body):
             k = s.get("k")
             if k in ("name", "member", "call") and not user_seen and fn.id in own and where.is_user(fn, s):
                 user_seen = True
             cond = None
-            # `if (mine) { change it }` limits the change as much as leaving does
-            if k == "if" and (_leaves(s.get("then")) or _leaves(s.get("else"))
-                              or any(d.get("k") == "call" and d.get("line") == limit for d in _walk(s.get("then")))):
+            if k == "if":
                 cond = s.get("cond")
-            elif k == "return" and returns_count:
+            elif k == "return" and (way.in_front(fn) or fn.id != where.handler.id and fn.id not in way.lines):
                 cond = s.get("e")
             elif k == "cond":
                 cond = s.get("test")
@@ -1104,14 +1318,14 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, limit: int) -> Ties
                 if any(d.get("k") == "member" and _ROLE_FIELD.search(d.get("prop") or "")
                        and where.is_user(fn, d.get("obj")) for d in _walk(cond)):
                     role = role or f"a check of the user at line {s.get('line')}"
-            for left, right in _comparisons(cond) if cond else ():
-                pairs = [(fn, left, fn, right)]
+            for left, right, matches in _comparisons(cond) if cond else ():
+                pairs = [(fn, left, fn, right, matches)]
                 for a in (right or {}).get("args") or []:
                     f = code.function(a.get("ref")) if a.get("k") == "func" else None
                     if f:  # `members.some(m => m.id === user.id)`
-                        pairs = [(f, x, f, y) for d in _walk(f.body) if d.get("k") == "return"
-                                 for x, y in _comparisons(d.get("e"))]
-                for lf, x, rf, y in pairs:
+                        pairs = [(f, x, f, y, matches == inner) for d in _walk(f.body) if d.get("k") == "return"
+                                 for x, y, inner in _comparisons(d.get("e"))]
+                for lf, x, rf, y, same in pairs:
                     lu, ru = where.is_user(lf, x), where.is_user(rf, y)
                     if lu == ru:
                         continue
@@ -1120,7 +1334,8 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, limit: int) -> Ties
                     if kind in ("str", "num", "bool") or kind == "member" and re.match(r"[A-Z]", render(other)):
                         if _ROLE_FIELD.search(render(x if lu else y)):
                             role = role or f"a check of the user at line {s.get('line')}"
-                    elif kind in ("name", "member", "call") and _about(code, where, of, other, keys):
+                    elif kind in ("name", "member", "call") and _about(code, where, of, other, keys) \
+                            and _decides(way, fn, s, same):
                         tied.append((fn, s.get("line", 0)))
         for c in iter_calls(fn):
             name = _method(c)
@@ -1140,8 +1355,9 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, limit: int) -> Ties
             if args and (name in READS or name in ("count", "countDocuments", "exists")):
                 access = _access(code, fn, c)
                 if access and not access.alternative and any(where.is_user(f, v) for _, v, f in access.keys) \
-                        and any(not where.is_user(f, v) and (v or {}).get("k") in ("member", "name")
-                                and _about(code, where, f, v, keys) for _, v, f in access.keys):
+                        and any(not where.is_user(f, v) and (v or {}).get("k") in ("member", "name", "unary", "call")
+                                and _about_any(code, where, f, v, keys) for _, v, f in access.keys) \
+                        and way.controls(fn, c):
                     tied.append((fn, c.get("line", 0)))
     return Ties(tied, role, unread, user_seen, hidden)
 
@@ -1225,10 +1441,23 @@ def _key_reads(where: Where, access: Access, flow) -> list:
     return out
 
 
+def _names_of(fn, call) -> list:
+    """The names that are given what the call answers."""
+    out = []
+    for d in _walk(fn.body):
+        k = d.get("k")
+        value = d.get("init") if k == "var" else d.get("value") if k in ("assign", "assignx") else None
+        if value and any(x is call for x in _walk(value)):
+            if k == "var":
+                out += [d["name"]] if d.get("name") else [n.get("id") for n, _, _ in pattern_names(d.get("pattern"))]
+            elif (d.get("target") or {}).get("k") == "name":
+                out.append(d["target"].get("id"))
+    return out
+
+
 def _written_later(fn, call) -> Optional[tuple]:
     """(write|delete, line) when the loaded record is then saved or removed."""
-    loaded = next((d["name"] for d in _walk(fn.body) if d.get("k") == "var" and d.get("name")
-                   and any(x is call for x in _walk(d.get("init") or {}))), None)
+    loaded = next(iter(_names_of(fn, call)), None)
     if loaded is None:
         return None
     for c in iter_calls(fn):
@@ -1268,7 +1497,7 @@ def _owned(schemas: Schemas, name) -> Optional[bool]:
     return any(_OWNER_FIELD.search(n or "") for n in names)
 
 
-def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping) -> list:
+def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping, via=None) -> list:
     if access.op == "create" or not access.keys:
         return []
     out = []
@@ -1287,9 +1516,9 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping) -> lis
         later = _written_later(fn, call) if op == "read" else None
         if later:
             op = later[0]
-        limit = later[1] if later else call.get("line", 0) if op != "read" else 10 ** 9
-        ties = _ties(code, where, entry, {read for _, read in reads}, limit)
-        if any(f.id != fn.id or line <= limit for f, line in ties.tied):
+        limit = later[1] if later else call.get("line", 0) if op != "read" else _ANY_LINE
+        ties = _ties(code, where, entry, {read for _, read in reads}, Way(where, entry, fn, limit))
+        if ties.tied:
             continue
         route = entry.route
         state = _state(route)
@@ -1303,8 +1532,6 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping) -> lis
             notes.append(f"`{ties.unread}` may check permission, but its code could not be read")
         if access.alternative:
             notes.append("The filter has an OR, so the user's value in it may not limit anything")
-        elif ties.tied:
-            notes.append("The user is compared only after the record is already changed")
         if state == "unprotected":
             notes.append("The route has no login (JS-AUTHZ-001), so anyone can send any id")
         elif state != "protected":
@@ -1335,9 +1562,10 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping) -> lis
         elif shared:
             group = ("shared", flow.file, label.lower())
         bare = (owned is True and only_id and not role and not cookie and not scoping and not ties.unread
-                and not ties.hidden and not ties.tied)
+                and not ties.hidden)
         severity = "low" if op == "read" else "high" if bare else "medium"
-        out.append(Item(severity, op, label, ". ".join(notes), reads[0][1], flow.file, flow.line, route, group))
+        file, line = via or (flow.file, flow.line)
+        out.append(Item(severity, op, label, ". ".join(notes), reads[0][1], file, line, route, group))
     return out
 
 
@@ -1962,7 +2190,7 @@ def check(model, routes: list) -> list:
     entries = [Entry(code, r) for r in routes]
     wheres = {id(e): Where(code, e.handler, e.fns) for e in entries if e.handler}
     schemas = Schemas(code)
-    flows = taint.flows(model, routes, SINKS, sanitizers=(), models=MODELS)
+    flows = taint.flows(model, routes, SINKS, sanitizers=(), models=MODELS, keep_converted=True)
     scoping = _project_scoping(code, {e.handler.id for e in entries if e.handler})
     by_fn: dict = {}
     for e in entries:
@@ -1995,6 +2223,12 @@ def check(model, routes: list) -> list:
                 continue
             access = _access(code, fn, call)
             if access is None:
+                if _method(call) in RAW:
+                    for entry, where in routes_of(flow, fn):
+                        for caller, at, inner in _through_wrapper(code, where, fn, call):
+                            owned += _ownership(code, schemas, flow, caller, at, inner,
+                                                lambda _f, _c, pair=(entry, where): [pair], scoping,
+                                                via=(code.rel(caller), at.get("line", 0)))
                 continue
             owned += _ownership(code, schemas, flow, fn, call, access, routes_of, scoping)
             mass += _mass(code, schemas, flow, fn, call, access, routes_of)

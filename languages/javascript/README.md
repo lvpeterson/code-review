@@ -580,6 +580,12 @@ Access to single records (`checks/jsengine/rules_records.py`, tables in
   `ctx.state`, `c.var.jwtPayload`, what a session call or a first-party helper that returns one answers, and
   `getStore()`. A hook, plugin, default scope, subscriber or row level security set up for the whole app is
   named in the finding, which is then not `high`.
+  A comparison counts only when it decides whether the write is reached: a refusal that returns or throws,
+  or a write inside the branch. A comparison used for a label, one that only sends a status, one that
+  refuses the owner and lets the others through, a query whose answer is never tested, and a value that
+  may come from the request as well as from the user count for nothing. A converted id (`+id`,
+  `Number(..)`, `ParseIntPipe`) is still the client's, `save` with an id is a write, and SQL that reaches
+  the database through a wrapper is read at its caller.
 - **JS-AUTHZ-005** mass assignment: the request body or query, or a spread of it, is written to a record.
   Quiet: named fields, `pick`, a `zod` object schema (not `passthrough`), `joi` with `stripUnknown`, a Nest
   DTO behind a global `ValidationPipe` with `whitelist`, a Fastify body schema with
@@ -589,7 +595,7 @@ Access to single records (`checks/jsengine/rules_records.py`, tables in
   definitions. Quiet: `select`/`omit`/`exclude`, `select: false`, a `toJSON` transform, `@Exclude` with
   `ClassSerializerInterceptor`, or a serializer. A `User` or `Account` whose schema was not found is `REVIEW`.
 
-Not covered: ids that were not traced to a request (also `+req.params.id`), ownership rules set up in the
+Not covered: ids that were not traced to a request, ownership rules set up in the
 database that the code does not mention, `req.user` sent as it is, records
 sent by Next.js pages, raw SQL other than a fixed `WHERE`, and keys that are not named like an id.
 

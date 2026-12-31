@@ -16,7 +16,7 @@ READS = {"findById", "findByPk", "findOne", "findOneBy", "findOneById", "findOne
          "findUniqueOrThrow", "findFirst", "findFirstOrThrow", "find", "findBy", "findAll", "findMany",
          "findAndCount", "findAndCountBy"}
 CHANGES = {"findByIdAndUpdate", "findOneAndUpdate", "findOneAndReplace", "update", "updateOne", "updateMany",
-           "replaceOne", "upsert", "increment", "decrement", "restore"}
+           "replaceOne", "upsert", "increment", "decrement", "restore", "preload"}
 DELETES = {"findByIdAndDelete", "findByIdAndRemove", "findOneAndDelete", "findOneAndRemove", "delete",
            "deleteOne", "deleteMany", "destroy", "remove", "softDelete"}
 CREATES = {"create", "createMany", "insert", "insertOne", "insertMany", "bulkCreate", "build", "save"}

@@ -288,7 +288,7 @@ _CONVERTING = ("ParseIntPipe", "ParseBoolPipe", "ParseUUIDPipe", "ParseFloatPipe
                "ParseDatePipe", "ParseArrayPipe")
 
 
-def decorated(rel: str, fn, param, decorator_names, checked_type, lines=()) -> V.Val | None:
+def decorated(rel: str, fn, param, decorator_names, checked_type, lines=(), keep_converted=False) -> V.Val | None:
     """The value of a NestJS parameter. `decorator_names(d)` gives (decorator name, package or None),
     `checked_type(name)` says whether the class of that name has validation decorators."""
     for d in param.decorators:
@@ -321,7 +321,8 @@ def decorated(rel: str, fn, param, decorator_names, checked_type, lines=()) -> V
             pipe = a.get("callee") if a.get("k") in ("new", "call") else a
             pipe_name = (pipe or {}).get("id") or (pipe or {}).get("prop") or "a pipe"
             if pipe_name in _CONVERTING and pipe_name != "ParseArrayPipe":
-                clean.add("*")
+                if not keep_converted:
+                    clean.add("*")
             else:
                 doubts.add(f"`{pipe_name}` may check or change the value")
         type_name = (param.type or "").strip()
