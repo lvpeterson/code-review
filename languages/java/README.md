@@ -362,12 +362,17 @@ Request values are followed inside one method and one call away from a route han
 What can be missed or suppressed:
 
 - Limits at a proxy, gateway outside the project or WAF cannot be seen. A name silences RES-002 and DES-001
-  (for the whole project) only when its words say rate limit, throttle, bucket, CAPTCHA, login attempts or
-  lockout and it is in use: an annotation; a login or flow handler or one call away from it; a filter,
+  (for the whole project) only when its words say rate limit, throttle, CAPTCHA, login attempts or
+  lockout, or it is a Bucket4j type, and it is in use: an annotation; a login or flow handler or one call away from it; a filter,
   interceptor, aspect or authentication handler; web.xml; a gateway or bucket4j filter setting. Whether it
   covers the endpoint is not checked. Other such names are listed in the finding. A limiter reached only
   through two or more calls is listed, not trusted.
 - Login through web.xml form login or HTTP Basic alone is not counted as a login endpoint.
+- A login counter kept with Redis in a class or method whose name does not say login or auth, and a
+  lockout written in an ApplicationListener for failed logins, are not recognised: RES-002 is still reported.
+- A page size counts as capped only when an upper bound is seen (an if, a loop, Math.min, @Max, a project
+  method that does one of these) or a method that cannot be read is named clamp, cap, limit or restrict.
+  Any other wrapper is REVIEW.
 - A page size changed by another method, or a value passed through two or more methods, is not followed.
 - Paging helpers other than PageRequest (PageHelper and similar), and URL reads through library calls
   such as ImageIO.read(url), are not checked.

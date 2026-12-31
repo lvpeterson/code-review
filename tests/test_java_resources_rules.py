@@ -450,3 +450,110 @@ def test_res005_a_reassigned_url_is_not_taken_as_local(tmp_path):
 def test_res005_bounded_wait_with_a_unit_variable(tmp_path):
     body = CLIENT + "java.util.concurrent.TimeUnit unit = null; return c.sendAsync(null, null).get(5, unit);"
     assert got(run(tmp_path, fetch(body), "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
+
+
+# -- an exemption needs positive proof
+
+def size_route(body, extra=""):
+    return java(extra + f' @GetMapping("/s") public Object s(@RequestParam int size) {{ {body} }}')
+
+
+@pytest.mark.parametrize("body,extra", [
+    ("return PageRequest.of(0, Math.max(size, 1));", ""),
+    ("size = Math.max(size, 1); return PageRequest.of(0, size);", ""),
+    ("int s2 = Math.max(1, size); return PageRequest.of(0, s2);", ""),
+    ("return PageRequest.of(0, pageSize(size));", "int pageSize(int s) { return Math.max(s, 10); }"),
+    ("Math.min(size, 100); return PageRequest.of(0, size);", ""),
+    ("Preconditions.checkArgument(size > 0); return PageRequest.of(0, size);", ""),
+    ("validator.validate(size); return PageRequest.of(0, size);", ""),
+    ("return PageRequest.of(0, Math.min(size, size + 1));", "")])
+def test_res003_a_lower_bound_or_an_unread_call_is_no_cap(tmp_path, body, extra):
+    assert got(run(tmp_path, size_route(body, extra), "JAVA-RES-003")) == [("JAVA-RES-003", "REVIEW")]
+
+
+@pytest.mark.parametrize("body,extra", [
+    ("return PageRequest.of(0, Math.max(1, Math.min(size, 100)));", ""),
+    ("size = Math.min(Math.max(size, 1), 100); return PageRequest.of(0, size);", ""),
+    ("int s2 = Math.min(size, 100); return PageRequest.of(0, s2);", ""),
+    ("return PageRequest.of(0, Math.clamp(size, 1, 100));", ""),
+    ("size = clamp(size); return PageRequest.of(0, size);", ""),
+    ("return PageRequest.of(0, pageSize(size));", "int pageSize(int s) { return Math.min(s, 100); }"),
+    ("check(size); return PageRequest.of(0, size);",
+     "void check(int s) { if (s > 100) throw new IllegalArgumentException(); }"),
+    ("Preconditions.checkArgument(size <= 100); return PageRequest.of(0, size);", "")])
+def test_res003_a_bound_from_above_is_a_cap(tmp_path, body, extra):
+    assert not run(tmp_path, size_route(body, extra), "JAVA-RES-003")
+
+
+def test_res003_range_with_only_a_minimum_is_no_cap(tmp_path):
+    files = java('@GetMapping("/s") public Object s(@RequestParam @Range(min = 1) int size) '
+                 '{ return PageRequest.of(0, size); }')
+    assert got(run(tmp_path, files, "JAVA-RES-003")) == [("JAVA-RES-003", "REVIEW")]
+
+
+def test_res003_filter_does_not_limit_find_all(tmp_path):
+    files = java('UserRepository users; @GetMapping("/a") public Object a() '
+                 '{ return users.findAll().stream().filter(u -> u != null).toList(); }')
+    assert got(run(tmp_path, files, "JAVA-RES-003")) == [("JAVA-RES-003", "REVIEW")]
+
+
+@pytest.mark.parametrize("body,extra", [
+    ("return buildUrl(q).openStream();", "java.net.URL buildUrl(String q) throws Exception "
+     "{ return new java.net.URL(q); }"),
+    ("java.net.URL u = buildUrl(q); return u.openConnection().getInputStream();",
+     "java.net.URL buildUrl(String q) throws Exception { return new java.net.URL(q); }"),
+    ("return props.getEndpoint().openConnection().getInputStream();", ""),
+    ("return java.net.URL.of(java.net.URI.create(q), null).openStream();", ""),
+    ("java.net.URL u = URLS.get(q); return u.openStream();", "static java.util.Map<String, java.net.URL> URLS;"),
+    ("java.net.URL u = find(q).orElseThrow(); return u.openStream();", ""),
+    ('return new java.net.URL("ftp://host/" + q).openStream();', ""),
+    ("return getResource(q).openStream();", "java.net.URL getResource(String q) throws Exception "
+     "{ return new java.net.URL(q); }")])
+def test_res005_a_url_of_unknown_origin_is_not_local(tmp_path, body, extra):
+    files = java(extra + f' @GetMapping("/a") public Object a(@RequestParam String q) throws Exception {{ {body} }}')
+    assert "JAVA-RES-005" in [f.check_id for f in run(tmp_path, files)]
+
+
+@pytest.mark.parametrize("body", [
+    'return A.class.getResource("/a").openStream();',
+    'return new org.springframework.core.io.ClassPathResource("a").getURL().openStream();',
+    'return new java.net.URL("file:/tmp/" + q).openStream();'])
+def test_res005_a_known_file_url_is_local(tmp_path, body):
+    files = java(f'@GetMapping("/a") public Object a(@RequestParam String q) throws Exception {{ {body} }}')
+    assert not run(tmp_path, files, "JAVA-RES-005")
+
+
+@pytest.mark.parametrize("body", [
+    "store.createBucket(b);", "String n = props.getBucket();", "s3.putObject(bucket, b, b);"])
+def test_res002_a_storage_bucket_is_no_rate_limit(tmp_path, body):
+    files = java(LOGIN + f' @PostMapping("/register") public void register(@RequestBody String b) {{ {body} }}')
+    assert [f.check_id for f in run(tmp_path, files, "JAVA-RES-002", "JAVA-DES-001")] == [
+        "JAVA-RES-002", "JAVA-DES-001"]
+
+
+@pytest.mark.parametrize("make", ["Bucket bucket = make();", "var bucket = make();"])
+def test_res002_a_bucket4j_bucket_is_a_rate_limit(tmp_path, make):
+    files = java(f'@PostMapping("/login") public String login(@RequestBody String b) {{ {make} '
+                 'if (!bucket.tryConsume(1)) return null; return b; }', head=WEB + "import io.github.bucket4j.Bucket;")
+    assert not run(tmp_path, files, "JAVA-RES-002")
+
+
+@pytest.mark.parametrize("cls,body", [
+    ("UserClient", "int maxRetries = 3;"), ("AuthService", "RetryTemplate.builder().maxAttempts(3).build();"),
+    ("UserService", "redis.opsForValue().increment(\"views\");")])
+def test_res002_retry_settings_and_other_counters_are_no_login_limit(tmp_path, cls, body):
+    files = {**java(f'{cls} s; @PostMapping("/login") public String login(@RequestBody String b) '
+                    '{ return s.login(b); }'),
+             **java(f"org.springframework.data.redis.core.StringRedisTemplate redis; "
+                    f"public String login(String b) {{ {body} return b; }}", name=cls, ann="@Service")}
+    assert got(run(tmp_path, files, "JAVA-RES-002")) == [("JAVA-RES-002", "REVIEW")]
+
+
+def test_res004_only_pattern_quote_makes_a_value_literal(tmp_path):
+    files = java('@GetMapping("/a") public void a(@RequestParam String q) { Pattern.compile(shell.quote(q)); }')
+    assert got(run(tmp_path, files, "JAVA-RES-004")) == [("JAVA-RES-004", "REVIEW")]
+
+
+def test_res006_the_compressed_size_is_no_cap(tmp_path):
+    body = "if (f.getSize() > MAX_SIZE) throw new IOException(); new ZipInputStream(f.getInputStream());"
+    assert got(run(tmp_path, post("MultipartFile f", body), "JAVA-RES-006")) == [("JAVA-RES-006", "REVIEW")]

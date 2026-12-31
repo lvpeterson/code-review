@@ -92,6 +92,15 @@ def _from_request(body, call) -> bool:
         sites.is_type(body, body.type_of(call.get("obj")), *_REQUEST)
 
 
+def _pattern_quote(body, call) -> bool:
+    obj = call.get("obj")
+    if call.get("name") != "quote":
+        return False
+    if obj is None:
+        return "java.util.regex.Pattern.quote" in " ".join(body.f.static_imports)
+    return (obj.get("id") or obj.get("name")) == "Pattern"
+
+
 def _flow(body, e, names, text=False):
     """How a request value reaches `e`: "direct", "derived" (a getter or another method's parameter),
     "wrapped" (through a call that may escape or bound it) or None. With `text`, a value that became a number is
@@ -118,12 +127,12 @@ def _flow(body, e, names, text=False):
             name, obj, args = n.get("name") or "", n.get("obj"), n.get("args") or []
             if _from_request(body, n):
                 found.add(how or "direct")
-            elif name == "quote":
+            elif _pattern_quote(body, n):
                 continue    # Pattern.quote: the value is literal text from here on
             elif text and (name in ("parseInt", "parseLong", "hashCode", "length")
                            or name == "valueOf" and (obj or {}).get("id") in _NUMBERS):
                 continue
-            elif name in _STATIC_KEEP:
+            elif name in _STATIC_KEEP or name == "max" and (obj or {}).get("id") in ("Math", "Integer", "Long"):
                 stack += [(a, how) for a in args] + [(obj, how)]
             elif name in _KEEP:
                 stack.append((obj, how))
@@ -147,7 +156,7 @@ def _locals(model, body, names: dict, text: bool) -> dict:
         how = _flow(body, value, names, text)
         if how:
             names[name] = how
-        elif any(x.get("k") == "call" and x.get("name") == "quote" for x in sites.walk(value)):
+        elif any(x.get("k") == "call" and _pattern_quote(body, x) for x in sites.walk(value)):
             names.pop(name, None)
         elif text and n.get("k") == "assign" and name in names \
                 and any(x.get("k") == "name" and x.get("id") in names for x in sites.walk(value)) \
@@ -182,7 +191,7 @@ def _request_names(model, routes, handlers, text=False) -> dict:
     def is_bounded(body, name):
         key = id(body), name
         if key not in bounded:
-            bounded[key] = _capped(body, name)
+            bounded[key] = name in _capped(model, body)
         return bounded[key]
     for body in sites.bodies(model):
         if id(body) not in handlers or not out[id(body)]:
@@ -264,18 +273,110 @@ def _bounds_above(node: dict, name: str) -> bool:
     return False
 
 
-def _capped(body, name: str) -> bool:
-    """The variable has an upper bound, or is handed to something that looks like it gives one."""
+# the first word of a call that says it caps what it is given, when its code cannot be read
+_CAP_WORDS = {"clamp", "cap", "limit", "restrict"}
+# calls that throw unless their condition holds
+_REQUIRES = {"checkArgument", "checkState", "isTrue", "assertTrue"}
+
+
+def _capped(model, body, depth=0) -> set:
+    """The names of one method that have an upper bound."""
+    cache = model.cache.setdefault("resources_capped", {})
+    if id(body) in cache:
+        return cache[id(body)]
+    names: set = set()
+    cache[id(body)] = names
     for p in body.m.params:
-        if p.name == name and sites.annotation(p.annotations, "Max", "Range", "DecimalMax"):
-            return True
+        a = sites.annotation(p.annotations, "Max", "Range", "DecimalMax")
+        if a and (not a.name.endswith("Range") or "max" in a.args):     # @Range(min = 1) has no upper bound
+            names.add(p.name)
     for n in sites.walk(body.m.body):
-        if _bounds_above(n, name):
-            return True
-        if n.get("k") == "call" and _CHECKING.search(n.get("name") or "") \
-                and any(_mentions(a, name) for a in n.get("args") or []):
-            return True
-    return False
+        k = n.get("k")
+        if k in ("if", "cond", "while", "do"):
+            for x in {x["id"] for x in sites.walk(n.get("c")) if x.get("k") == "name"} - names:
+                if _bounds_above(n, x):
+                    names.add(x)
+        elif k == "local" and n.get("name") and _is_cap(model, body, n.get("init"), names, depth):
+            names.add(n["name"])
+        elif k == "assign" and (n.get("target") or {}).get("k") == "name" \
+                and _is_cap(model, body, n.get("value"), names, depth):
+            names.add(n["target"].get("id"))
+        elif k == "call":
+            args = n.get("args") or []
+            if n.get("name") in _REQUIRES and args:
+                names.update(x["id"] for x in sites.walk(args[0]) if x.get("k") == "name"
+                             and "small" in _comparisons(args[0], x["id"]))
+                continue
+            plain = [(i, a["id"]) for i, a in enumerate(args) if isinstance(a, dict) and a.get("k") == "name"]
+            if not plain:
+                continue
+            callee = _callee(model, body, n, depth)
+            if callee is not None:
+                inner = _capped(model, callee, depth + 1)
+                names.update(x for i, x in plain if i < len(callee.m.params) and callee.m.params[i].name in inner)
+            elif _named_cap(n):
+                names.update(x for _i, x in plain)
+    return names
+
+
+def _named_cap(call) -> bool:
+    words = _words(call.get("name") or "")
+    # `limit` alone is Stream.limit and the like: it uses a size, it does not cap one
+    return bool(words) and words[0] in _CAP_WORDS and words != ["limit"]
+
+
+def _callee(model, body, call, depth):
+    """The one project method this call runs, followed two calls deep."""
+    if depth >= 2:
+        return None
+    by_method = model.cache.get("resources_methods")
+    if by_method is None:
+        by_method = model.cache["resources_methods"] = {id(b.m): b for b in sites.bodies(model)}
+    targets = model.index.resolve_call(body.f, body.t, body.m, call)
+    return by_method.get(id(targets[0][1])) if len(targets) == 1 else None
+
+
+def _is_cap(model, body, e, capped, depth=0) -> bool:
+    """The value of the expression has an upper bound."""
+    e = _strip_cast(e)
+    if not isinstance(e, dict):
+        return False
+    k = e.get("k")
+    if k == "name":
+        return e.get("id") in capped
+    if k == "cond":
+        given = {x["id"] for x in sites.walk(e.get("c")) if x.get("k") == "name"}
+        return any(_bounds_above(e, x) for x in given)
+    if k != "call":
+        return False
+    name, obj, args = e.get("name") or "", (e.get("obj") or {}).get("id"), e.get("args") or []
+    params = {p.name: "direct" for p in body.m.params}
+
+    def fixed(a):       # not something the caller of this method chose
+        return _flow(body, a, params) is None
+
+    if obj in ("Math", "Integer", "Long", "NumberUtils", "Ints"):
+        if name == "clamp" and len(args) == 3:
+            return fixed(args[2]) or _is_cap(model, body, args[2], capped, depth)
+        if name in ("min", "max") and len(args) == 2:
+            bounded = [_is_cap(model, body, a, capped, depth) for a in args]
+            if name == "min":
+                return any(bounded) or any(fixed(a) for a in args)
+            return all(b or fixed(a) for a, b in zip(args, bounded))
+    if name in ("toIntExact", "parseInt", "valueOf", "intValue"):
+        return _is_cap(model, body, args[0] if args else e.get("obj"), capped, depth)
+    callee = _callee(model, body, e, depth)
+    if callee is None:
+        return _named_cap(e)
+    inner = _capped(model, callee, depth + 1)
+    returns = [n.get("e") for n in sites.walk(callee.m.body) if n.get("k") == "return"]
+    for i, p in enumerate(callee.m.params[:len(args)]):
+        if fixed(args[i]):
+            continue
+        used = [r for r in returns if _mentions(r, p.name)]
+        if p.name not in inner and not (used and all(_is_cap(model, callee, r, inner, depth + 1) for r in used)):
+            return False
+    return True
 
 
 # -- RES-001 ------------------------------------------------------------------
@@ -325,15 +426,15 @@ def _config_body_limits(model) -> list:
 # -- throttling, RES-002 and DES-001 ------------------------------------------
 
 # matched against the words of a name joined with spaces, so only whole words count
-_RATE = re.compile(r"\b(rate ?limit(?:s|er|ers|ing|ed)?|throttl(?:e|es|ed|er|ers|ing)|bucket(?:s| 4j)?(?! name)|"
+_RATE = re.compile(r"\b(rate ?limit(?:s|er|ers|ing|ed)?|throttl(?:e|es|ed|er|ers|ing)|bucket ?4j|"
                    r"(?:re|h)? ?captcha|turnstile|brute ?force|do ?s ?filter|qo ?s ?filter|anti ?bot|sentinel resource)\b")
 _LOCKOUT = re.compile(r"\b(lock ?outs?|(?:login|sign ?in|log in|password|pwd|auth|otp) (?:\w+ )?"
                       r"(?:attempts?|retry|retries|fail(?:ed|ure)? count)|fail(?:ed|ure)? (?:login|sign ?in|attempt)s?|"
                       r"(?:login|sign ?in) fail(?:ed)? count)\b")
-_RETRY = re.compile(r"\b(max (?:retry|retries|attempts?)|(?:retry|attempts?) (?:count|limit))\b")
+_RETRY = re.compile(r"\b(max attempts?|attempts? (?:count|limit))\b")
+_ATTEMPTS = {"attempt", "attempts", "lockout", "lockouts", "lock"}    # in the file that holds the setting
 _NEARLY = re.compile(r"\b(lock (?:account|user)s?|account locked?)\b")     # worth naming, proves nothing
-_STORAGE = re.compile(r"\b(s|s3|gcs|oss|minio|storage) bucket")
-_AUTHISH = re.compile(r"(?i)login|auth|passw|user|account|security|otp")
+_LOGINISH = re.compile(r"(?i)login|sign_?in|auth(?!or(?!i))|passw|otp|security")
 # types whose code runs around a request or a login: what they name is in use
 _AROUND = re.compile(r"(Filter|Interceptor|GatewayFilterFactory|UserDetailsService|AuthenticationProvider|"
                      r"AuthenticationFailureHandler|AuthenticationSuccessHandler|UserDetailsChecker)(Adapter)?$")
@@ -341,8 +442,7 @@ _REGISTERS = re.compile(r"^(addFilter\w*|addInterceptor\w*|setFilter|filters)$")
 
 
 def _says(text: str, pattern) -> bool:
-    joined = " ".join(_words(text))
-    return bool(pattern.search(_STORAGE.sub(" ", joined)))
+    return bool(pattern.search(" ".join(_words(text))))
 
 
 def _body_names(body) -> list[str]:
@@ -360,6 +460,9 @@ def _body_names(body) -> list[str]:
         elif k == "local":
             out += [n.get("name") or "", n.get("type") or ""]
     return out
+
+
+_BUCKET4J = ("io.github.bucket4j", "com.github.bucket4j")
 
 
 def _used_bodies(model, flow_bodies: list) -> dict:
@@ -404,6 +507,8 @@ def _signals(model, flow_bodies: list) -> tuple[bool, bool, list, list]:
                                               for p in body.t.extends + body.t.implements):
             names.append(body.t.name)
         in_use += [(n, body.f.path) for n in names]
+        if any(i.startswith(_BUCKET4J) for i in body.f.imports):      # a `var` bucket has no written type
+            in_use += [("bucket4j", body.f.path) for s in body.calls if s.name.startswith("tryConsume")]
     for f in model.files:
         seen += [(i, f.path) for i in f.imports]
         for t in iter_types(f):
@@ -438,12 +543,12 @@ def _signals(model, flow_bodies: list) -> tuple[bool, bool, list, list]:
             xml = re.sub(r"(?s)<!--.*?-->", " ", xml)
             in_use += [(w, rel) for w in re.findall(r"<(?:filter|listener)-(?:class|name)>\s*([^<\s]+)", xml)]
     rate = any(_says(w, _RATE) for w, _ in in_use)
-    lockout = any(_says(w, _LOCKOUT) or (_says(w, _RETRY) and _AUTHISH.search(p.rsplit("/", 1)[-1]))
+    lockout = any(_says(w, _LOCKOUT) or (_says(w, _RETRY) and _ATTEMPTS & set(_words(p.rsplit("/", 1)[-1])))
                   for w, p in in_use)
     lockout = lockout or any(
         s.name in ("increment", "incr") and id(s.body) in used
         and re.search(r"Redis|ValueOperations|Jedis", s.owner or "")
-        and _AUTHISH.search(f"{s.body.t.name} {s.body.m.name}")
+        and _LOGINISH.search(f"{s.body.t.name} {s.body.m.name}")
         for s in sites.sites(model, "increment", "incr"))
     every = seen + in_use
     rate_like = sorted({w for w, _ in every if _says(w, _RATE)})
@@ -544,7 +649,7 @@ def _throttling(model, routes, handlers) -> list:
 # -- RES-003 ------------------------------------------------------------------
 
 _REPOSITORY = re.compile(r"(Repository|Repo|Dao|DAO|Mapper)$")
-_NARROWED = {"findFirst", "findAny", "filter", "count", "limit", "anyMatch", "allMatch", "noneMatch", "size",
+_NARROWED = {"findFirst", "findAny", "count", "limit", "anyMatch", "allMatch", "noneMatch", "size",
              "isEmpty"}
 _UNPAGED = "JAVA-RES-003"
 
@@ -555,18 +660,17 @@ def _page(check, description, file, line, severity="medium"):
 
 def _page_sizes(model, names) -> list:
     out = []
-    capped: dict[tuple[int, str], bool] = {}
     found = [s for s in sites.sites(model, "of", "ofSize") if sites.simple(s.owner) == "PageRequest"]
     for s in found + sites.news(model, "PageRequest"):
         args = s.args
         size = args[0] if s.name == "ofSize" and args else args[1] if len(args) > 1 else None
-        if size is None or _flow(s.body, size, names[id(s.body)]) not in ("direct", "derived"):
+        if size is None or _flow(s.body, size, names[id(s.body)]) is None:
+            continue
+        capped = _capped(model, s.body)
+        if _is_cap(model, s.body, size, capped):
             continue
         used = {n["id"] for n in sites.walk(size) if n.get("k") == "name" and n.get("id") in names[id(s.body)]}
-        for n in used:
-            if (id(s.body), n) not in capped:
-                capped[id(s.body), n] = _capped(s.body, n)
-        if any(capped[id(s.body), n] for n in used):
+        if used and used <= capped:
             continue
         out.append(_page("Page size taken from the request without a cap",
                          "The page size of this PageRequest comes from the request and no upper bound was found "
@@ -1011,6 +1115,34 @@ def _local_source(model, body, e) -> bool:
         "toPath", "toFile", "getResource", "createTempFile", "createTempDirectory", "toAbsolutePath")
 
 
+_LOCAL_SCHEMES = ("file", "jar", "jrt", "classpath")
+
+
+def _file_url(model, body, call) -> bool:
+    """A call known to give the URL of a file or class path resource."""
+    name = call.get("name")
+    if name in ("getResource", "getSystemResource"):
+        return _callee(model, body, call, 0) is None      # not a project method of that name
+    obj = _strip_cast(call.get("obj"))
+    if name != "getURL" or not isinstance(obj, dict):
+        return False
+    kind = obj.get("type") if obj.get("k") == "new" else body.type_of(obj)
+    return sites.simple(kind) in ("ClassPathResource", "FileSystemResource")
+
+
+_URL_NAME = re.compile(r"(?i)(url|endpoint)$")
+
+
+def _url_like(e) -> bool:
+    """A call of unknown type that says it gives a URL: URL.of(...), props.getEndpoint()."""
+    e = _strip_cast(e)
+    if not isinstance(e, dict) or e.get("k") != "call":
+        return False
+    obj = e.get("obj") or {}
+    return e.get("name") == "of" and (obj.get("id") or obj.get("name")) == "URL" \
+        or bool(_URL_NAME.search(e.get("name") or ""))
+
+
 def _url_origin(model, body, url) -> tuple[dict | None, str]:
     """(the expression that made the URL, "local", "remote" or "unknown")."""
     facts = _facts(model, body)
@@ -1034,7 +1166,7 @@ def _url_origin(model, body, url) -> tuple[dict | None, str]:
             return made, "local" if _local_source(model, body, source.get("obj")) else "unknown"
         return made, "local" if _local_source(model, body, source) else "remote"
     if made.get("k") == "call":
-        return made, "local"        # getResource and the like: not a server
+        return made, "local" if _file_url(model, body, made) else "unknown"
     if made.get("k") != "new":
         return made, "remote"
     args = made.get("args") or []
@@ -1046,7 +1178,7 @@ def _url_origin(model, body, url) -> tuple[dict | None, str]:
         first = facts["inits"][first["id"]]
     texts = sites.strings(body, first, model)
     if texts:
-        if all(t.lower() in ("file", "jar", "jrt", "classpath") or ":" in t and not t.lower().startswith("http")
+        if all(t.lower() in _LOCAL_SCHEMES or t.lower().startswith(("file:", "jar:file:", "jrt:", "classpath:"))
                for t in texts):
             return made, "local"
     elif len(args) > 1:
@@ -1100,7 +1232,7 @@ def _timeouts(model) -> list:
         add(s, sure, "This RestTemplate uses the default request factory, which waits without limit.")
 
     for s in sites.sites(model, "openConnection", "openStream"):
-        if not s.on("java.net.URL"):
+        if not (s.on("java.net.URL") or s.owner is None and _url_like(s.node.get("obj"))):
             continue
         made, origin = _url_origin(model, s.body, _strip_cast(s.node.get("obj")))
         if origin == "local":
@@ -1149,12 +1281,22 @@ _UNZIP = ("ZipInputStream", "GZIPInputStream", "ZipFile", "GzipCompressorInputSt
 _COUNTED = re.compile(r"(?i)total|count|size|entr|bytes|max|limit|num")
 
 
+def _compressed_size(body, n) -> bool:
+    if n.get("k") != "call":
+        return False
+    name = n.get("name")
+    return name in ("getContentLength", "getContentLengthLong") or name == "getSize" \
+        and sites.simple(body.type_of(n.get("obj"))) in ("MultipartFile", "Part")
+
+
 def _counts(body) -> bool:
     for n in sites.walk(body.m.body):
         if n.get("k") == "bin" and n.get("op") in ("<", "<=", ">", ">="):
             a, b = n.get("l"), n.get("r")
             if sites.literal(a) in (0, -1) or sites.literal(b) in (0, -1):
                 continue        # a read loop's end test
+            if any(_compressed_size(body, x) for side in (a, b) for x in sites.walk(side)):
+                continue
             if any(_COUNTED.search(x.get("id") or x.get("name") or "")
                    for side in (a, b) for x in sites.walk(side) if x.get("k") in ("name", "field", "call")):
                 return True
