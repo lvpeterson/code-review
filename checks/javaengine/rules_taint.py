@@ -1,25 +1,44 @@
-"""Injection findings from the taint solver: SQL, command, path traversal and SSRF, one per sink
-line and rule. A finding is certain only when the whole flow was followed; otherwise it is REVIEW."""
+"""Injection findings from the taint solver, one per sink line and rule: SQL, command, path traversal,
+SSRF, redirect, sort, expression, template and view name, LDAP, XPath, JNDI, header and reflected XSS.
+A finding is certain only when the whole flow was followed; otherwise it is REVIEW.
+
+`solved` runs the solver once per model: `rules_parsers` reads the tainted parser and deserializer
+lines from it."""
 from __future__ import annotations
 
-from checks.javaengine import taint_solver, taint_sources
+from dataclasses import replace
+
+from checks.javaengine import sites, taint_solver, taint_sources
 from checks.javaengine.findings import java_finding
+from checks.javaengine.ir import iter_types
 
 _TITLES = {
     "JAVA-INJ-001": "SQL injection",
     "JAVA-INJ-003": "Command injection",
     "JAVA-PATH-001": "Path traversal",
     "JAVA-SSRF-001": "Server-side request forgery",
+    "JAVA-REDIR-001": "Open redirect",
+    "JAVA-INJ-002": "Sort column from the request",
+    "JAVA-INJ-004": "Expression or code injection",
+    "JAVA-INJ-005": "Server-side template injection",
+    "JAVA-INJ-006": "LDAP or XPath injection",
+    "JAVA-INJ-007": "JNDI injection",
+    "JAVA-INJ-008": "Header injection",
+    "JAVA-XSS-001": "Cross-site scripting",
 }
+# Reported by `rules_parsers`, which knows whether the library is unsafe; a Sort object only matters
+# where it meets a native query.
+_ELSEWHERE = frozenset({"xml", "deser", "sortobj"})
+# The address of the current request: a redirect to it is not an open redirect.
+_OWN_ADDRESS = ("ServletUriComponentsBuilder.", ".getServerName", ".getRequestURL")
 _UNRESOLVED = (" (unresolved)", " (reflection)")
 
 # Added to every scan the taint rules run on: what they can get wrong or miss. The README says the same at length.
 LIMITS_NOTE = (
     "A certain injection finding may still be blocked by the app's own filter or check: the scanner "
     "recognises only some of those (they give REVIEW), so look for one on the path. "
-    "Injection rules (SQL, command, path, SSRF) can miss a flow through: second-order (stored) data; "
-    "a Feign client with a URI parameter; sort input in a Sort or Pageable object (ORDER BY, "
-    "JAVA-INJ-002, not built); a Lombok @Builder object handed to a thread; exception messages (from "
+    "Injection rules (SQL, command, path, SSRF, redirect, expression, template, LDAP, XPath, JNDI, header, "
+    "XSS) can miss a flow through: second-order (stored) data; a Feign client with a URI parameter; a Lombok @Builder object handed to a thread; exception messages (from "
     "library calls or helpers) are not followed into sinks; a statically imported container "
     "(LIST.add(q)); a bound request getter used as a Supplier (request::getQueryString); a builder alias (c = b; c.host(q)); "
     "list.toArray(arr); a helper called inside code nested over 100 levels deep; Files existence and metadata reads (not sinks); and reflection, which gives "
@@ -30,6 +49,20 @@ def _method(key: str) -> str:
     """"com.example.Type#name:line" -> "Type.name"."""
     owner, _, name = key.partition("#")
     return f"{owner.rsplit('.', 1)[-1]}.{name.partition(':')[0]}"
+
+
+def solved(model, routes: list):
+    """(seeds, solver result) for the model, computed once."""
+    cached = model.cache.get("taint_solved")
+    if cached is None:
+        seeds = taint_sources.seeds(model, routes)
+        cached = model.cache["taint_solved"] = (
+            seeds, taint_solver.solve(model, seeds, taint_sources.field_taints(model)))
+    return cached
+
+
+def certain(hit, cut: dict) -> bool:
+    return taint_solver.certain(hit, cut) and not hit.sink.review
 
 
 def _cause(hit, cut: dict) -> str:
@@ -83,6 +116,8 @@ def _description(hit, cut: dict, certain: bool) -> str:
     call = f"new {owner}(...)" if sink.ctor else f"{owner}.{sink.method}(...)"
     if sink.where:
         call = f"{owner}.{sink.method}(...)"
+    if sink.method == "return":
+        call = f"the value {owner} returns"
     path = [f"{h.file}:{h.line} {h.text}" for h in value.hops]
     path.append(f"{hit.file}:{hit.line} reaches {call}")
     text = f"{source[0].upper()}{source[1:]} reaches {call}. Path: " + "; ".join(path) + "."
@@ -96,6 +131,8 @@ def _description(hit, cut: dict, certain: bool) -> str:
 
 
 def _title(sink, origins) -> str:
+    if sink.cls != "sql" and sink.title:
+        return sink.title
     title = _TITLES[sink.rule]
     if sink.rule == "JAVA-PATH-001" and any(o.kind == "archive" for o in origins):
         return f"{title} (zip slip)"
@@ -118,24 +155,138 @@ def _routes_of(seeds: list, origins: list, handlers: dict):
     return None
 
 
+def _file_imports(model, file: str) -> list[str]:
+    f = model.file(file)
+    return f.imports if f is not None else []
+
+
+def _uses_thymeleaf(model, file: str) -> bool:
+    return any("thymeleaf" in artifact for _, artifact, _ in model.module_of(file).effective_dependencies)
+
+
+def _adjust(model, hit):
+    """What only the whole project can tell about a hit."""
+    sink = hit.sink
+    if sink.rule == "JAVA-INJ-004":
+        imports = _file_imports(model, hit.file)
+        if any(i.endswith(".SimpleEvaluationContext") for i in imports) \
+                and not any(i.endswith(".StandardEvaluationContext") for i in imports):
+            return replace(hit, sink=replace(sink, severity="medium", review=(
+                "this file uses SimpleEvaluationContext, which stops most code execution; check that it is "
+                "the context used here")))
+    if sink.rule == "JAVA-INJ-005" and sink.cls == "view" and not sink.review \
+            and not _uses_thymeleaf(model, hit.file):
+        return replace(hit, sink=replace(sink, review=(
+            "no Thymeleaf dependency was found for this module; check which view technology reads the name")))
+    return hit
+
+
+def _own_address(hit) -> bool:
+    return hit.sink.cls == "redirect" and (hit.taint.host_done or all(
+        any(x in o.label for x in _OWN_ADDRESS) for o in hit.taint.origins))
+
+
+_SORT_TYPES = frozenset({"Pageable", "Sort", "PageRequest"})
+_SORT_REVIEW = "the client may choose the column the native query is ordered by; check for an allow list"
+
+
+def _native_sorted(model) -> dict[tuple[str, int], list[tuple[str, int]]]:
+    """(method, arity) -> [(repository type, position of its Sort or Pageable)] for native queries."""
+    out: dict = {}
+    for f in model.files:
+        for t in iter_types(f):
+            for m in t.methods:
+                query = sites.annotation(m.annotations, "Query")
+                if query is None or sites.literal(query.args.get("nativeQuery")) is not True:
+                    continue
+                for i, p in enumerate(m.params):
+                    if p.type.partition("<")[0].rsplit(".", 1)[-1] in _SORT_TYPES:
+                        out.setdefault((m.name, len(m.params)), []).append((t.qualified, i))
+    return out
+
+
+def _sort_argument(model, site, arg, built: set) -> str | None:
+    """"handler": a Pageable or Sort the handler itself was bound with; "review": one that may carry the
+    request's column; None: nothing to report."""
+    body = site.body
+    if arg.get("k") == "name":
+        param = next((p for p in body.m.params if p.name == arg.get("id")), None)
+        if param is not None:
+            handler = any(a.name.rsplit(".", 1)[-1].endswith("Mapping") for a in body.m.annotations)
+            read = any(c.name == "getSort" for c in body.calls)
+            return "handler" if handler and not read else "review"
+        arg = next((n.get("init") for n in sites.walk(body.m.body)
+                    if n.get("name") == arg.get("id") and n.get("init")), arg)
+    for n in sites.walk(arg):
+        if n.get("k") == "call" and n.get("name") in ("by", "asc", "desc") and n.get("args"):
+            if (body.f.path, n.get("line")) in built:
+                return "handler"
+            if any(sites.strings(site, a, model) is None for a in n["args"]):
+                return "review"
+    return None
+
+
+def sort_findings(model, routes: list) -> list:
+    """A Sort or Pageable that reaches a native query."""
+    methods = _native_sorted(model)
+    if not methods:
+        return []
+    seeds, result = solved(model, routes)
+    built = {(h.file, h.line) for h in result.hits
+             if h.sink.cls == "sortobj" and certain(h, result.cut_methods)}
+    out = []
+    for (name, arity), owners in sorted(methods.items()):
+        for site in sites.sites(model, name):
+            if len(site.args) != arity:
+                continue
+            for owner, i in owners:
+                if site.owner != owner:
+                    continue
+                how = _sort_argument(model, site, site.args[i], built)
+                if how is None:
+                    continue
+                route = next((r for r in routes if r.file == site.file
+                              and r.handler_name == site.body.m.name), None)
+                sure = how == "handler"
+                text = (f"A sort order from the caller reaches the native query {owner.rsplit('.', 1)[-1]}."
+                        f"{name}, which appends it to the SQL text.")
+                if not sure:
+                    text += f" Review: {_SORT_REVIEW}."
+                out.append(java_finding("JAVA-INJ-002", "medium", f"Sort column into native SQL via {name}", text,
+                                        site.file, site.line, route=route, confidence=None if sure else "REVIEW"))
+    return out
+
+
 def check(model, routes: list) -> list:
     if LIMITS_NOTE not in model.notes:
         model.notes.append(LIMITS_NOTE)
-    seeds = taint_sources.seeds(model, routes)
+    seeds, result = solved(model, routes)
     handlers = {(o.file, o.line, o.label): s.route
                 for s in seeds if s.route is not None for v in s.params.values() for o in v.origins}
-    result = taint_solver.solve(model, seeds, taint_sources.field_taints(model))
     for note in result.notes:
         if note not in model.notes:
             model.notes.append(note)
     out = []
     for hit in result.hits:          # one per file, line and rule
-        certain = taint_solver.certain(hit, result.cut_methods)
+        if hit.sink.cls in _ELSEWHERE or hit.sink.detail == "model" or _own_address(hit):
+            continue
+        hit = _adjust(model, hit)
+        sure = certain(hit, result.cut_methods)
         origins = sorted((o for o in hit.taint.origins if o.kind == "request"),
                          key=lambda o: (o.file, o.line, o.label))
         route = _routes_of(seeds, origins, handlers)
         out.append(java_finding(
             hit.sink.rule, hit.sink.severity, _title(hit.sink, hit.taint.origins),
-            _description(hit, result.cut_methods, certain), hit.file, hit.line,
-            route=route, confidence=None if certain else "REVIEW"))
-    return out
+            _description(hit, result.cut_methods, sure), hit.file, hit.line,
+            route=route, confidence=None if sure else "REVIEW"))
+    return _one_per_line(out + sort_findings(model, routes))
+
+
+def _one_per_line(findings: list) -> list:
+    """One finding per place and rule: the certain one."""
+    kept: dict = {}
+    for f in findings:
+        key = (f.file, f.line, f.check_id)
+        if key not in kept or (kept[key].confidence and not f.confidence):
+            kept[key] = f
+    return list(kept.values())

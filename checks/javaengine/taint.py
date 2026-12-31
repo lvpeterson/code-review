@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Callable
 
-from checks.javaengine import taint_tables
+from checks.javaengine import taint_tables, taint_web
 from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types
 from checks.javaengine.jtypes import TypeEnv
 from checks.javaengine.own_filter import DECODES, OwnFilters, hands_on
@@ -179,8 +179,8 @@ def _sink_rows(rows, key) -> dict[str, list[Sink]]:
 
 
 # Sinks by name alone, for calls whose receiver type cannot be told.
-_SINKS_BY_NAME = _sink_rows((r for r in taint_tables.SINKS if not r.ctor and r.type not in taint_tables.STATIC_ONLY),
-                            lambda r: r.method)
+_SINKS_BY_NAME = _sink_rows((r for r in taint_tables.SINKS if not r.ctor and r.named
+                             and r.type not in taint_tables.STATIC_ONLY), lambda r: r.method)
 _CTOR_SINKS = _sink_rows((r for r in taint_tables.SINKS if r.ctor), lambda r: r.type.rsplit(".", 1)[-1])
 _SINK_CALL = re.compile(r"\.\s*(" + "|".join(sorted(_SINKS_BY_NAME)) + r")\s*\(")
 # A request getter spelled inside opaque text: the value read there is not followed, so it counts.
@@ -705,7 +705,10 @@ class _Walk:
             else:
                 self.eval(e)
         elif k == "return":
-            self.ret[-1] = Taint.merge(self.ret[-1], self.eval(s.get("e")))
+            value = self.eval(s.get("e"))
+            self.ret[-1] = Taint.merge(self.ret[-1], value)
+            if value is not None and len(self.ret) == 1:      # not inside a lambda
+                taint_web.returned(self, s.get("e"), value, line)
         elif k == "yield":
             value = self.eval(s.get("e"))
             if self.yields:
@@ -872,6 +875,12 @@ class _Walk:
             host = args[0]
         else:
             return None
+        # `ALLOWED.contains(name)` on the value itself settles where it goes, not what SQL or a path does.
+        if method not in ("equals", "equalsIgnoreCase") and isinstance(host, dict) and host.get("k") == "name" \
+                and self.declared(host.get("id") or "") and self.state.get(host["id"]) is not None:
+            self.cleaned = True
+            value = self.state[host["id"]]
+            return host["id"], replace(value, cleansed=value.cleansed | taint_web.LISTED)
         if not (isinstance(host, dict) and host.get("k") == "call" and host.get("name") == "getHost"
                 and not host.get("args")):
             return None
@@ -977,7 +986,7 @@ class _Walk:
                     parts.append(e["args"][0])
                     e = e.get("obj")
                 return self.joined([e, *reversed(parts)]) if parts else None
-            if self.configured_call(e, owner):
+            if self.configured_call(e, owner) or name == "getContextPath" and not args:
                 return slashed(_CONFIG)
             builder = _BUILDER in owner or _dotted(obj).endswith(_BUILDER)
             if builder and name in ("fromHttpUrl", "fromUriString", "fromUri") and len(args) == 1:
@@ -1680,6 +1689,7 @@ class _Walk:
                     fixed = fixed or lead is None
                 merged = replace(_reshaped(merged, prefix, fixed),
                                  reshaped=fixed or value is None or value.reshaped, host_from=source, host_ends=source is not None)
+                merged = taint_web.prefixed(merged, prefix)
             value = merged
         return value
 
@@ -2252,6 +2262,9 @@ class _Walk:
                         if args[i] is not None and not args[i].clean_for("ssrf"):
                             found = Taint.merge(found, _reshaped(args[i]))
             if found is not None:
+                sink = taint_web.adjust(self, sink, exprs, found)
+                if sink is None:
+                    continue
                 program = frozenset()
                 if sink.rule == "JAVA-INJ-003":
                     self.program_params = set()
@@ -2260,6 +2273,8 @@ class _Walk:
                 if unknown_receiver:
                     found = _unknown_taint(found)
                 self.add_hit(sink, found, self.f.path, e.get("line", 0), self.method_key(), program)
+        if not ctor:
+            taint_web.called(self, e, type_q, name, args)
 
     def method_key(self) -> str:
         return f"{self.t.qualified}#{self.m.name}:{self.m.line}"

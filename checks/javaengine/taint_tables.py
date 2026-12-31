@@ -29,7 +29,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable
 
-ALL = frozenset({"sql", "cmd", "path", "ssrf"})
+# A number or an enum constant is clean for every class. "xml" and "deser" sinks only mark tainted input
+# for `rules_parsers`; "sortobj" marks a Sort built from input for `rules_taint`.
+ALL = frozenset({"sql", "cmd", "path", "ssrf", "redirect", "template", "expr", "ldap", "xpath", "jndi", "header",
+                 "xss", "sort", "sortobj", "view", "xml", "deser"})
 RECV = -1
 
 PACKAGE_ALIASES: tuple[tuple[str, str], ...] = (
@@ -76,6 +79,8 @@ class Sink:
     title: str = ""
     where: str = ""
     review: str = ""
+    # False: never matched by the method name alone (an unknown receiver), the name is too common.
+    named: bool = True
 
 
 @dataclass(frozen=True)
@@ -318,11 +323,132 @@ SINKS: tuple[Sink, ...] = tuple(
     + _url_reads("org.apache.commons.io.IOUtils", "toByteArray toString")
 )
 
+def _rows(cls: str, rule: str, severity: str, type_q: str, methods: str, args: tuple[int, ...] | None = (0,),
+          *, named: bool = False, detail: str = "", review: str = "") -> list[Sink]:
+    return [Sink(cls, type_q, m, args, rule, severity, m == "<init>", detail, review=review, named=named)
+            for m in methods.split()]
+
+
+_REDIR = ("redirect", "JAVA-REDIR-001", "medium")
+_VIEW = ("view", "JAVA-INJ-005", "high")
+_TPL = ("template", "JAVA-INJ-005", "high")
+_EXPR = ("expr", "JAVA-INJ-004", "high")
+_LDAP = ("ldap", "JAVA-INJ-006", "high")
+_XPATH = ("xpath", "JAVA-INJ-006", "high")
+_JNDI = ("jndi", "JAVA-INJ-007", "high")
+_HEADER = ("header", "JAVA-INJ-008", "low")
+_HEADER_REVIEW = "most servlet containers reject CR and LF in a header; check what this header controls"
+_PROCESS_REVIEW = ("this is a template name unless the engine resolves strings as templates; check which "
+                   "resolver is configured")
+_DIR = "javax.naming.directory."
+
+
+_WEB_SINKS: list[Sink] = (
+    # Redirects.
+    _rows(*_REDIR, "jakarta.servlet.http.HttpServletResponse", "sendRedirect", named=True)
+    + _rows(*_REDIR, "org.springframework.web.servlet.view.RedirectView", "<init> setUrl")
+    + _rows(*_REDIR, "org.springframework.web.reactive.function.server.ServerResponse",
+            "temporaryRedirect permanentRedirect seeOther")
+    + _rows(*_REDIR, "jakarta.ws.rs.core.Response", "seeOther temporaryRedirect")
+    # View names: the text decides whether it is a redirect or a template.
+    + _rows(*_VIEW, "org.springframework.web.servlet.ModelAndView", "<init> setViewName")
+    # Expressions and code.
+    + _rows(*_EXPR, "org.springframework.expression.ExpressionParser", "parseExpression", named=True)
+    + _rows(*_EXPR, "org.springframework.expression.spel.standard.SpelExpressionParser",
+            "parseExpression parseRaw")
+    + _rows(*_EXPR, "ognl.Ognl", "getValue setValue parseExpression")
+    + _rows(*_EXPR, "org.mvel2.MVEL", "eval evalToString evalToBoolean executeExpression compileExpression")
+    + _rows(*_EXPR, "org.apache.commons.jexl3.JexlEngine", "createExpression createScript")
+    + _rows(*_EXPR, "org.apache.commons.jexl2.JexlEngine", "createExpression createScript")
+    + _rows(*_EXPR, "jakarta.el.ELProcessor", "eval getValue")
+    + _rows(*_EXPR, "jakarta.el.ExpressionFactory", "createValueExpression createMethodExpression", (1,))
+    + _rows(*_EXPR, "javax.script.ScriptEngine", "eval")
+    + _rows(*_EXPR, "javax.script.Compilable", "compile")
+    + _rows(*_EXPR, "groovy.lang.GroovyShell", "evaluate parse")
+    + _rows(*_EXPR, "groovy.lang.GroovyClassLoader", "parseClass")
+    + _rows(*_EXPR, "groovy.util.Eval", "me")
+    + _rows(*_EXPR, "groovy.util.Eval", "x", (1,))
+    # Templates built from text.
+    + _rows(*_TPL, "freemarker.template.Template", "<init>", (1,))
+    + _rows(*_TPL, "freemarker.cache.StringTemplateLoader", "putTemplate", (1,))
+    + _rows(*_TPL, "org.apache.velocity.app.Velocity", "evaluate", (3,))
+    + _rows(*_TPL, "org.apache.velocity.app.VelocityEngine", "evaluate", (3,))
+    + _rows(*_TPL, "com.github.jknack.handlebars.Handlebars", "compileInline")
+    + _rows(*_TPL, "io.pebbletemplates.pebble.PebbleEngine", "getLiteralTemplate")
+    + [row for t in ("org.thymeleaf.TemplateEngine", "org.thymeleaf.ITemplateEngine",
+                     "org.thymeleaf.spring5.SpringTemplateEngine", "org.thymeleaf.spring6.SpringTemplateEngine")
+       for row in _rows(*_TPL, t, "process", review=_PROCESS_REVIEW)]
+    # JNDI: a name that is a URL makes the server load from the attacker's directory.
+    + [row for t in ("javax.naming.Context", "javax.naming.InitialContext", _DIR + "DirContext",
+                     _DIR + "InitialDirContext", "org.springframework.jndi.JndiTemplate")
+       for row in _rows(*_JNDI, t, "lookup")]
+    # LDAP: the base and the filter.
+    + [row for t in (_DIR + "DirContext", _DIR + "InitialDirContext", "javax.naming.ldap.LdapContext",
+                     "javax.naming.ldap.InitialLdapContext")
+       for row in _rows(*_LDAP, t, "search", (0, 1), detail="strings")]
+    + [row for t in ("org.springframework.ldap.core.LdapTemplate", "org.springframework.ldap.core.LdapOperations")
+       for row in _rows(*_LDAP, t, "search searchForObject searchForContext find findOne", (0, 1), detail="strings")]
+    + _rows(*_LDAP, "org.springframework.ldap.query.ConditionCriteria", "filter")
+    + _rows(*_LDAP, "org.springframework.ldap.query.LdapQueryBuilder", "filter")
+    # XPath.
+    + _rows(*_XPATH, "javax.xml.xpath.XPath", "compile evaluate evaluateExpression")
+    + [row for t in ("org.dom4j.Node", "org.dom4j.Document", "org.dom4j.Element")
+       for row in _rows(*_XPATH, t, "selectNodes selectSingleNode createXPath numberValueOf")]
+    # Response headers. A `Location` header is a redirect.
+    + _rows(*_HEADER, "jakarta.servlet.http.HttpServletResponse", "setHeader addHeader", (0, 1),
+            review=_HEADER_REVIEW)
+    # Sort columns.
+    + _rows("sort", "JAVA-INJ-002", "medium", "org.springframework.data.jpa.domain.JpaSort", "unsafe", None)
+    + _rows("sort", "JAVA-INJ-002", "medium", "com.github.pagehelper.PageHelper", "orderBy")
+    + _rows("sort", "JAVA-INJ-002", "medium", "com.github.pagehelper.PageHelper", "startPage", (2,),
+            detail="strings")
+    + [row for t in ("com.baomidou.mybatisplus.core.conditions.query.QueryWrapper",
+                     "com.baomidou.mybatisplus.extension.conditions.query.QueryChainWrapper")
+       for row in _rows("sort", "JAVA-INJ-002", "medium", t, "orderByAsc orderByDesc orderBy", None,
+                        detail="strings")]
+    + _rows("sortobj", "JAVA-INJ-002", "medium", "org.springframework.data.domain.Sort", "by", None)
+    # Model attributes: `rules_parsers` links them to unescaped template output.
+    + [row for t, m, a in (("org.springframework.ui.Model", "addAttribute", 1),
+                           ("org.springframework.ui.ModelMap", "addAttribute put", 1),
+                           ("org.springframework.web.servlet.ModelAndView", "addObject", 1),
+                           ("jakarta.servlet.ServletRequest", "setAttribute", 1),
+                           ("jakarta.servlet.http.HttpServletRequest", "setAttribute", 1),
+                           ("jakarta.servlet.http.HttpSession", "setAttribute", 1))
+       for row in _rows("xss", "JAVA-XSS-002", "high", t, m, (a,), detail="model")]
+    + [row for t in ("org.apache.commons.lang3.SerializationUtils", "org.apache.commons.lang.SerializationUtils",
+                     "org.springframework.util.SerializationUtils")
+       for row in _rows("deser", "JAVA-DESER-001", "high", t, "deserialize")]
+    # Parsers and deserializers: whether they are unsafe is read by `rules_parsers`.
+    + _rows("deser", "JAVA-DESER-001", "high", "java.io.ObjectInputStream", "readObject readUnshared", (RECV,))
+    + _rows("deser", "JAVA-DESER-001", "high", "java.beans.XMLDecoder", "readObject", (RECV,))
+    + _rows("deser", "JAVA-DESER-001", "high", "com.thoughtworks.xstream.XStream", "fromXML unmarshal")
+    + _rows("deser", "JAVA-DESER-001", "high", "org.yaml.snakeyaml.Yaml", "load loadAs loadAll")
+    + _rows("deser", "JAVA-DESER-001", "high", "com.esotericsoftware.kryo.Kryo", "readClassAndObject readObject")
+    + [row for t in ("com.caucho.hessian.io.HessianInput", "com.caucho.hessian.io.Hessian2Input",
+                     "com.caucho.burlap.io.BurlapInput")
+       for row in _rows("deser", "JAVA-DESER-001", "high", t, "readObject", (RECV,))]
+    + _rows("deser", "JAVA-DESER-001", "high", "com.fasterxml.jackson.databind.ObjectMapper", "readValue readTree")
+    + [row for t, m in (("javax.xml.parsers.DocumentBuilder", "parse"), ("javax.xml.parsers.SAXParser", "parse"),
+                        ("org.xml.sax.XMLReader", "parse"), ("org.dom4j.io.SAXReader", "read"),
+                        ("org.jdom2.input.SAXBuilder", "build"), ("org.jdom.input.SAXBuilder", "build"),
+                        ("javax.xml.stream.XMLInputFactory", "createXMLStreamReader createXMLEventReader"),
+                        ("javax.xml.transform.Transformer", "transform"),
+                        ("javax.xml.transform.TransformerFactory", "newTransformer newTemplates"),
+                        ("javax.xml.validation.SchemaFactory", "newSchema"),
+                        ("javax.xml.validation.Validator", "validate"),
+                        ("jakarta.xml.bind.Unmarshaller", "unmarshal"), ("javax.xml.bind.Unmarshaller", "unmarshal"))
+       for row in _rows("xml", "JAVA-XXE-001", "high", t, m)]
+)
+
+SINKS += tuple(_WEB_SINKS)
+
 # Types with static calls only: a call on a value of unknown type is never one of these.
 STATIC_ONLY = frozenset({"org.jsoup.Jsoup", "org.apache.hc.client5.http.fluent.Request", "cn.hutool.http.HttpUtil",
                          "cn.hutool.http.HttpRequest", "javax.imageio.ImageIO", "org.apache.commons.io.IOUtils"})
 
 # -- sanitizers ----------------------------------------------------------
+
+_XSS = frozenset({"xss"})
 
 SANITIZERS: tuple[Sanitizer, ...] = tuple(
     _clean("java.lang.Integer", "parseInt parseUnsignedInt valueOf decode")
@@ -336,6 +462,21 @@ SANITIZERS: tuple[Sanitizer, ...] = tuple(
     + _clean("org.apache.commons.io.FilenameUtils", "getName", frozenset({"path"}))
     + _clean("java.nio.file.Path", "getFileName", frozenset({"path"}))
     + _clean("java.io.File", "getName", frozenset({"path"}))
+    # Encoding for HTML. URL encoding also keeps a value from choosing a host.
+    + _clean("org.springframework.web.util.HtmlUtils", "htmlEscape htmlEscapeDecimal htmlEscapeHex", _XSS)
+    + _clean("org.owasp.encoder.Encode", "forHtml forHtmlContent forHtmlAttribute forHtmlUnquotedAttribute"
+                                         " forJavaScript forXml forXmlContent forXmlAttribute forUriComponent", _XSS)
+    + _clean("org.apache.commons.text.StringEscapeUtils", "escapeHtml4 escapeHtml3 escapeXml10 escapeXml11", _XSS)
+    + _clean("org.apache.commons.lang3.StringEscapeUtils", "escapeHtml4 escapeHtml3 escapeXml escapeXml10", _XSS)
+    + _clean("org.apache.commons.lang.StringEscapeUtils", "escapeHtml escapeXml", _XSS)
+    + _clean("org.owasp.esapi.Encoder", "encodeForHTML encodeForHTMLAttribute encodeForJavaScript", _XSS)
+    + _clean("org.jsoup.Jsoup", "clean", _XSS)
+    + _clean("org.owasp.html.PolicyFactory", "sanitize", _XSS)
+    + _clean("java.net.URLEncoder", "encode", _XSS | {"redirect", "view", "header"})
+    + _clean("org.springframework.ldap.support.LdapEncoder", "filterEncode nameEncode", frozenset({"ldap"}))
+    + _clean("org.owasp.encoder.Encode", "forLDAP forDN", frozenset({"ldap"}))
+    + _clean("org.owasp.esapi.Encoder", "encodeForLDAP encodeForDN", frozenset({"ldap"}))
+    + _clean("org.owasp.esapi.Encoder", "encodeForXPath", frozenset({"xpath"}))
 )
 
 # -- propagators ---------------------------------------------------------

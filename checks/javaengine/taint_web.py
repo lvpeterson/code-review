@@ -1,0 +1,315 @@
+"""The sinks of the taint walk that are not one library call: what a handler returns (a view name, a
+redirect, a response body), what is written into a response, and the `Location` header.
+
+`taint.py` calls `returned`, `called` and `adjust`; `prefixed` notes what constant text in front of a
+value settles."""
+from __future__ import annotations
+
+import re
+from dataclasses import replace
+
+from checks.javaengine.taint_tables import Sink
+
+# What `ALLOWED.contains(x)` on a constant collection settles.
+LISTED = frozenset({"redirect", "view", "template", "jndi"})
+# A redirect target whose start names the host, or stays on this one: "https://x.example/", "/x", "?q=".
+# `\x00` is a base from configuration and `\x01` unknown text: "/" + x is "//evil.example".
+_SAFE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#{}%\\\s\x01]+[/?]|\x00*\?|\x00*/[^/\\\x00\x01]")
+_SAFE_NAME = re.compile(r"java:|[A-Za-z]+://[^/?#\x01]+/")
+_MAPPINGS = frozenset({"GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping", "RequestMapping",
+                       "ExceptionHandler"})
+_VERBS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH"})
+_WRITE = frozenset({"print", "println", "write", "printf", "format", "append"})
+_CHECK = re.compile(r"(?i)contains|startswith|endswith|matches|equals|matcher|find|valid|allow|safe|check|match|white")
+_REDIRECT_STATUS = re.compile(r"FOUND|SEE_OTHER|MOVED|TEMPORARY_REDIRECT|PERMANENT_REDIRECT|seeOther|"
+                              r"temporaryRedirect|^30[12378]$")
+
+
+def _strip(text: str) -> str:
+    return text[len("redirect:"):] if text.startswith("redirect:") else text
+
+
+def safe_url(head: str | None) -> bool:
+    return head is not None and _SAFE_URL.match(_strip(head)) is not None
+
+
+def prefixed(value, prefix: str):
+    """`value` behind the constant text `prefix`."""
+    cleans = set()
+    if safe_url(prefix):
+        cleans.add("redirect")
+    if _SAFE_NAME.match(prefix):
+        cleans.add("jndi")
+    return replace(value, cleansed=value.cleansed | cleans) if cleans else value
+
+
+def _walk(node):
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, dict):
+            yield n
+            stack.extend(n.values())
+        elif isinstance(n, list):
+            stack.extend(n)
+
+
+def _simple(a) -> str:
+    return a.name.rsplit(".", 1)[-1]
+
+
+def _words(e) -> list[str]:
+    """Every literal and identifier spelled in an expression."""
+    out = []
+    for n in _walk(e):
+        for key in ("v", "name", "id"):
+            if isinstance(n.get(key), (str, int)):
+                out.append(str(n[key]))
+    return out
+
+
+def _content(words: list[str]) -> str | None:
+    """"html", "safe" (another type), or None when the words name no content type."""
+    if any("html" in w.lower() for w in words):
+        return "html"
+    if any("/" in w or re.search(r"JSON|PLAIN|XML|OCTET|PDF|CSV|_STREAM|IMAGE_", w) for w in words):
+        return "safe"
+    return None
+
+
+def checked(walk, exprs: list) -> bool:
+    """A condition in this method tests one of the names in `exprs` with something like an allow list."""
+    names = {n["id"] for n in _walk(exprs) if n.get("k") == "name" and walk.state.get(n.get("id"))}
+    if not names:
+        return False
+    for node in _walk(walk.m.body):
+        if node.get("k") not in ("if", "cond"):
+            continue
+        for call in _walk(node.get("c")):
+            if call.get("k") == "call" and _CHECK.search(call.get("name") or ""):
+                used = [call.get("obj"), *(call.get("args") or [])]
+                if any(n.get("k") == "name" and n.get("id") in names for n in _walk(used)):
+                    return True
+    return False
+
+
+_CHECKED = "a condition in this method tests the value first; read whether it limits it enough"
+
+
+def _hit(walk, value, line: int, cls: str, rule: str, severity: str, owner: str, method: str, title: str,
+         exprs: list, review: str = "") -> None:
+    if value is None or value.clean_for(cls):
+        return
+    if not review and cls in LISTED and checked(walk, exprs):
+        review = _CHECKED
+    sink = Sink(cls, owner, method, (0,), rule, severity, title=title, review=review, named=False)
+    walk.add_hit(sink, value, walk.f.path, line, walk.method_key())
+
+
+def _redirect(walk, value, expr, line: int, owner: str, method: str, title: str) -> None:
+    head = walk.head(expr)
+    if safe_url(head):
+        return
+    review = ""
+    if head is not None and _strip(head).startswith("\x00"):
+        review = "a configured base comes first; check that it names the host or ends inside a path"
+    _hit(walk, value, line, "redirect", "JAVA-REDIR-001", "medium", owner, method, title, [expr], review)
+
+
+def _view(walk, value, expr, line: int, owner: str, method: str) -> None:
+    head = walk.head(expr)
+    if head is not None and head.startswith("redirect:"):
+        _redirect(walk, value, expr, line, owner, method, "Open redirect via a redirect: view name")
+        return
+    review = ""
+    if any(re.match(r"passes through [^(]*\.(?!format)", h.text) and not h.text.startswith("passes through String.")
+           for h in value.hops):
+        review = "a helper builds this view name; check what it can return"
+    _hit(walk, value, line, "view", "JAVA-INJ-005", "high", owner, method, "View name built from request input",
+         [expr], review)
+
+
+def adjust(walk, sink: Sink, exprs: list, value) -> Sink | None:
+    """A table sink that a tainted value reaches: the sink to report, or None when the text settles it."""
+    if sink.cls not in ("redirect", "view", "header", "jndi", "template"):
+        return sink
+    first = exprs[0] if exprs else None
+    if sink.cls == "view":
+        _view(walk, value, exprs[0], exprs[0].get("line") or walk.m.line, sink.type.rsplit(".", 1)[-1], sink.method)
+        return None
+    if sink.cls == "header" and _is_location(walk, first):
+        return None
+    if sink.cls == "redirect":
+        head = walk.head(first)
+        if safe_url(head):
+            return None
+        if head is not None and _strip(head).startswith("\x00"):
+            return replace(sink, review="a configured base comes first; check that it names the host or ends "
+                                        "inside a path")
+    if sink.cls == "jndi":
+        head = walk.head(first)
+        if head is not None and _SAFE_NAME.match(head):
+            return None
+    if not sink.review and checked(walk, exprs):
+        return replace(sink, review=_CHECKED)
+    return sink
+
+
+def _is_location(walk, e) -> bool:
+    if not isinstance(e, dict):
+        return False
+    if e.get("k") == "field":
+        return e.get("name") == "LOCATION"
+    text = walk.constant(e) if e.get("k") in ("lit", "name") else None
+    return text is not None and text.lower() == "location"
+
+
+def returned(walk, expr, value, line: int) -> None:
+    """`return expr` of a method, with `value` tainted: what a framework does with it."""
+    m, t = walk.m, walk.t
+    anns = {_simple(a) for a in m.annotations}
+    cls = {_simple(a) for a in t.annotations}
+    spring = bool(cls & {"Controller", "RestController", "ControllerAdvice", "RestControllerAdvice"})
+    mapped = bool(anns & _MAPPINGS)
+    jaxrs = bool(anns & _VERBS)
+    if not (spring or mapped or jaxrs):
+        return
+    kind = (m.return_type or "").replace(" ", "")
+    body = jaxrs or bool(cls & {"RestController", "RestControllerAdvice"}) or "ResponseBody" in anns | cls \
+        or kind.startswith("ResponseEntity")
+    if not body:
+        if kind.rsplit(".", 1)[-1] != "String":
+            return
+        arms, stack = [], [expr]
+        while stack:
+            e = stack.pop()
+            if isinstance(e, dict) and e.get("k") == "cond":
+                stack += [e.get("a"), e.get("b")]
+            else:
+                arms.append(e)
+        redirect = next((a for a in arms if (walk.head(a) or "").startswith("redirect:")), None)
+        if redirect is not None:
+            _redirect(walk, value, redirect, line, t.name, "return", "Open redirect via a redirect: view name")
+        elif mapped:
+            _view(walk, value, expr, line, t.name, "return")
+        return
+    if not (mapped or jaxrs):
+        return
+    if kind.rsplit(".", 1)[-1] not in ("String", "Response") and kind not in ("ResponseEntity<String>",):
+        return
+    declared = None
+    for a in [*m.annotations, *t.annotations]:
+        arg = a.args.get("produces") if _simple(a) in _MAPPINGS else a.args.get("value") if _simple(a) == "Produces" \
+            else None
+        if arg is not None:
+            declared = _content(_words(arg))
+            break
+    for n in _walk(expr):
+        if n.get("k") == "call" and n.get("name") in ("contentType", "type") and n.get("args"):
+            declared = _content(_words(n["args"])) or declared
+    if declared == "safe":
+        return
+    review = "" if declared == "html" else (
+        "no content type is declared, so the framework may answer a browser with text/html; check what this "
+        "method produces")
+    _hit(walk, value, line, "xss", "JAVA-XSS-001", "medium", t.name, "return",
+         "Request input returned in a response body", [expr], review)
+
+
+def _response(walk, e) -> bool | None:
+    """True: `e` is a writer of a servlet response; False: perhaps; None: not one."""
+    if not isinstance(e, dict) or e.get("k") != "call" or e.get("name") not in ("getWriter", "getOutputStream"):
+        return None
+    obj = e.get("obj")
+    if not isinstance(obj, dict):
+        return None
+    type_q = walk.env.type_of(obj)
+    if type_q and type_q.rsplit(".", 1)[-1] in ("HttpServletResponse", "ServletResponse"):
+        return True
+    return False if type_q is None and (obj.get("id") or "").lower() in ("response", "resp", "res") else None
+
+
+def _writer(walk, e) -> bool | None:
+    if not isinstance(e, dict):
+        return None
+    if e.get("k") == "call":
+        return _response(walk, e)
+    if e.get("k") != "name" or not walk.declared(e.get("id") or ""):
+        return None
+    for node in _walk(walk.m.body):
+        if node.get("name") == e["id"] and node.get("init") is not None:
+            return _response(walk, node["init"])
+    return None
+
+
+def _response_type(walk) -> str | None:
+    """"html", "safe", "unreadable" or None (not set), from the whole method."""
+    found = None
+    for node in _walk(walk.m.body):
+        if node.get("k") != "call":
+            continue
+        name, args = node.get("name"), node.get("args") or []
+        if name == "setContentType" and args:
+            value = args[0]
+        elif name in ("setHeader", "addHeader") and len(args) == 2 and walk.constant(args[0]) is not None \
+                and walk.constant(args[0]).lower() in ("content-type", "content-disposition"):
+            value = args[1]
+            if walk.constant(args[0]).lower() == "content-disposition":
+                if any("attachment" in w for w in _words(value)):
+                    return "safe"
+                continue
+        else:
+            continue
+        kind = _content(_words(value)) or "unreadable"
+        if kind == "html":
+            return kind
+        found = kind if found in (None, "safe") else found
+    return found
+
+
+def _chain(e) -> tuple[str, list[str]]:
+    """The name a call chain starts from, and every word in the chain."""
+    words = []
+    while isinstance(e, dict) and e.get("k") == "call":
+        words.append(e.get("name") or "")
+        words += _words(e.get("args") or [])
+        e = e.get("obj")
+    words += _words(e)
+    return (e.get("id") or e.get("name") or "") if isinstance(e, dict) else "", words
+
+
+def called(walk, e: dict, type_q: str | None, name: str, args: list) -> None:
+    line, obj, exprs = e.get("line", 0), e.get("obj"), e.get("args") or []
+    if obj is None:
+        return
+    if name in _WRITE and any(a is not None for a in args):
+        proven = _writer(walk, obj)
+        if proven is None:
+            return
+        kind = _response_type(walk)
+        if kind == "safe":
+            return
+        value = None
+        for a in args:
+            value = a if value is None else value.merge(value, a)
+        review = ""
+        if not proven:
+            review = "the receiver could not be proven to be a servlet response"
+        elif kind != "html":
+            review = ("no content type is set in this method; check what the response is served as" if kind is None
+                      else "the content type could not be read; check whether it is HTML")
+        _hit(walk, value, line, "xss", "JAVA-XSS-001", "medium", "Response writer", name,
+             "Request input written into a response", exprs, review)
+    elif name in ("location", "setLocation") and len(args) == 1:
+        root, words = _chain(obj)
+        if name == "setLocation":
+            redirect = (type_q or "").rsplit(".", 1)[-1] == "HttpHeaders"
+        else:
+            redirect = root in ("ResponseEntity", "ServerResponse", "Response") \
+                and any(_REDIRECT_STATUS.search(w) for w in words)
+        if redirect:
+            _redirect(walk, args[0], exprs[0], line, root or "HttpHeaders", name, "Open redirect via a Location header")
+    elif name in ("setHeader", "addHeader", "add", "set", "header") and len(args) == 2 \
+            and _is_location(walk, exprs[0]):
+        _redirect(walk, args[1], exprs[1], line, (type_q or "?").rsplit(".", 1)[-1], name,
+                  "Open redirect via a Location header")
