@@ -19,7 +19,7 @@ from checks.php.harmless import (CLIENT, HARMLESS_CALLS, HARMLESS_CLASSES, HARML
 from checks.php.login import EFFECT, PROOF, UNKNOWN, Login, Step, judge
 from checks.php.login_seen import LoginSeen
 from checks.php.nodes import _EXITS, _children, _exits, _named_call, _operator
-from checks.php.pages import Page, framework_files, pages
+from checks.php.pages import Page, framework_files, inert, pages
 from checks.php.parse import _preorder, node_text
 from checks.php.project import (_CALLS, _CLASSES, _INCLUDES, Budget, Func, PhpFile, Project, _arguments, _bare,
                                 _literal, _value)
@@ -1415,6 +1415,7 @@ class _Judged:
         self.functions = [k for k in keys if not isinstance(k, str)]
         self.looked = bool(units)           # whether it was looked through for a login check
         self.seen: dict | None = None       # the one that was found on the way to an unknown page
+        self.doubted: tuple | None = None   # (file, line) of a test of the session that was not understood
 
 
 _TOO_DEEP = "some code is nested too deeply to follow"
@@ -1476,6 +1477,7 @@ def _name_checks(project: Project, found: list[_Judged], reach: _Reach, budget: 
             continue
         try:
             item.seen = looking.find(item.page.file)
+            item.doubted = looking.doubted
         except RecursionError:
             continue
         except Exception as ex:
@@ -1498,6 +1500,9 @@ def _why_unknown(item: _Judged) -> dict:
 def _said(item: _Judged) -> str:
     if not item.looked:
         return ""
+    if item.seen is None and item.doubted:
+        return (" No login check was recognised, but a test of the session at "
+                f"{item.doubted[0]}:{item.doubted[1]} can stop the request.")
     if item.seen is None:
         return " No login check found."
     return (f" Login check seen: {item.seen['name']} ({item.seen['file']}:{item.seen['line']}), but the scanner could "
@@ -1559,6 +1564,9 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
     for f in others:
         lines.setdefault(f.file, []).append(f.line)
     states, quiet, why = Counter(), 0, Counter()
+    silent: list[str] = []      # pages that need no finding: opening them directly does nothing
+    servers: dict = {}
+    nothing: dict = {}
     outside: dict[str, bool] = {}       # a file -> whether a finding of it is outside its functions
 
     def at_top(rel: str) -> bool:
@@ -1587,6 +1595,10 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
         else:
             quiet += state == "unprotected"
             continue
+        # a file that runs before it could define the constant it asks for, or load a parent class
+        if not _server_files(project, route.file, servers)[1] and inert(project, project.files[route.file], nothing):
+            silent.append(route.file)
+            continue
         out.append(Finding(check_id="AUTH-001", severity="medium" if item.changes else "low", title=title,
                            description=text, file=route.file, line=route.line, route=route, confidence="REVIEW"))
     notes = []
@@ -1608,6 +1620,10 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
                           "__unset, property hooks, ArrayAccess and iterators run. A password hash from the "
                           "client that a function puts in a global variable. A correct page can be unknown when a "
                           "closure takes the hash by reference.")
+        if silent:
+            notes[-1] += (f" Files that do nothing when opened directly (they only define something, or leave unless "
+                          f"a constant is defined) got no AUTH-001 finding ({len(silent)}): "
+                          f"{', '.join(silent[:5])}.")
         if skipped:
             notes[-1] += (f" Files that boot Laravel or Symfony are not judged ({len(skipped)}): "
                           f"{', '.join(skipped[:5])}.")

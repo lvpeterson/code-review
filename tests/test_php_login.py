@@ -1198,3 +1198,94 @@ def test_a_check_that_goes_too_deep_is_named_in_a_note(tmp_path, monkeypatch, wh
     assert any("nested too deeply" in n for n in result.notes)
     assert any(f.check_id == "LANG-COV-001" for f in result.findings)
     assert "protected" not in {r.meta["auth"]["state"] for r in result.routes} or name != "SessionWrites"
+
+
+# ---- files that do nothing when they are opened directly get no AUTH-001 ----
+
+GUARD = "if (!defined('APP')) exit;\n"
+WORK = "$pdo->exec('delete from notes');\n"
+MIGRATION = "return new class extends Migration {\n    public function up() { $this->db->exec('drop table a'); }\n};\n"
+
+INERT_FILES = {
+    "or die": "<?php\ndefined('APP') or die();\n" + WORK,
+    "or exit with words": "<?php\ndefined('APP') || exit('No direct access');\n" + WORK,
+    "if": "<?php\n" + GUARD + WORK,
+    "if with braces": "<?php\ndeclare(strict_types=1);\nnamespace A\\B;\nif (!\\defined('APP')) { die; }\n" + WORK,
+    "if return": "<?php\nif (!defined('APP')) { return; }\n" + WORK,
+    "definitions first": "<?php\nuse A\\B;\nconst C = 1;\ndefine('D', [1, 'a' . 'b']);\n" + GUARD + WORK,
+    "a migration": "<?php\nuse Illuminate\\Migration;\n" + MIGRATION,
+    "public/loads.php": "<?php\nrequire_once 'guarded.php';\n",
+    "public/leaves.php": "<?php\ndefined('APP') or die();\nrequire 'base.php';\n" + WORK,
+}
+
+# each does something, or may, when the address is asked for
+ACTING_FILES = {
+    "work first": "<?php\n" + WORK + GUARD,
+    "output first": "<?php\necho 'a';\n" + GUARD + WORK,
+    "text first": "<p>a</p>\n<?php\n" + GUARD + WORK,
+    "a call first": "<?php\nsession_start();\n" + GUARD + WORK,
+    "an include first": "<?php\nrequire 'db.php';\n" + GUARD + WORK,
+    "defines the constant": "<?php\ndefine('APP', 1);\n" + GUARD + WORK,
+    "a constant of its own": "<?php\nconst APP = 1;\n" + GUARD + WORK,
+    "a constant of PHP": "<?php\nif (!defined('PHP_VERSION')) exit;\n" + WORK,
+    "a computed name": "<?php\nif (!defined($_GET['c'])) exit;\n" + WORK,
+    "a defined name from the client": "<?php\ndefine($_GET['c'], 1);\n" + GUARD + WORK,
+    "not negated": "<?php\nif (defined('APP')) exit;\n" + WORK,
+    "and": "<?php\nif (!defined('APP') && $x) exit;\n" + WORK,
+    "and die": "<?php\ndefined('APP') and die();\n" + WORK,
+    "else": "<?php\nif (!defined('APP')) { exit; } else { " + WORK + "}\n",
+    "does more before the exit": "<?php\nif (!defined('APP')) { " + WORK + "exit; }\n",
+    "prints a value": "<?php\ndefined('APP') or die($_GET['a']);\n" + WORK,
+    "no leave": "<?php\nif (!defined('APP')) { $a = 1; }\n" + WORK,
+    "a migration that runs": "<?php\n(new class { function up() { } })->up();\n" + WORK,
+    "a class with a constructor": "<?php\nreturn new class { function __construct() { mail('a', 'b', 'c'); } };\n",
+    "a class of this file": "<?php\nclass M { function __construct() { mail('a','b','c'); } }\nreturn new class extends M {};\n",
+    "returns a call": "<?php\nreturn mail('a', 'b', 'c');\n",
+}
+
+
+def findings_of(result, file):
+    return [f for f in result.findings if f.check_id == "AUTH-001" and f.file == file]
+
+
+def note_of(result):
+    return next(n for n in result.notes if n.startswith("Login of plain PHP pages"))
+
+
+def named(name):
+    return name if name.endswith(".php") else "public/p.php"
+
+
+@pytest.mark.parametrize("name", INERT_FILES)
+def test_a_file_that_does_nothing_gets_no_login_finding(tmp_path, name):
+    rel = named(name)
+    result = scan(tmp_path, {rel: INERT_FILES[name], "public/base.php": "<?php\nclass B {}\n",
+                             "public/guarded.php": "<?php\ndefined('APP') or die();\n" + WORK,
+                             "index.php": "<?php\ndefine('APP', 1);\n"})
+    assert not findings_of(result, rel)
+    route = next(r for r in result.routes if r.file == rel)
+    assert route.meta["auth_state"] != "protected"
+    assert "do nothing when opened directly" in note_of(result) and rel in note_of(result)
+
+
+@pytest.mark.parametrize("name", ACTING_FILES)
+def test_a_file_that_does_something_keeps_its_login_finding(tmp_path, name):
+    result = scan(tmp_path, {"public/p.php": ACTING_FILES[name]})
+    assert findings_of(result, "public/p.php")
+    assert "do nothing when opened directly" not in note_of(result)
+
+
+def test_a_file_run_before_each_page_takes_the_guard_away(tmp_path):
+    result = scan(tmp_path, {"public/p.php": "<?php\n" + GUARD + WORK,
+                             "public/.user.ini": "auto_prepend_file = boot.php\n",
+                             "public/boot.php": "<?php\ndefine('APP', 1);\n"})
+    assert findings_of(result, "public/p.php")
+
+
+def test_hostile_files_are_judged_in_time(tmp_path):
+    site = {"public/p.php": "<?php\n// " + "const " * 20000 + "\n" + GUARD + WORK,
+            "public/q.php": "<?php\nreturn new class implements " + ", ".join(["I"] * 10000) + " {};\n",
+            "r.php": "<?php\ninclude $x;\n$_SESSION['u']" + " ?? $a" * 3000 + " ?? die();\n"}
+    started = time.monotonic()
+    scan(tmp_path, site)
+    assert time.monotonic() - started < 30
