@@ -14,8 +14,9 @@ from checks.jsengine.ir import _walk, iter_calls
 from checks.jsengine.taint_tables_records import MASS_RULE
 from checks.jsengine.rules_records_common import (_PRIVILEGE, _ROLE_FIELD, _method, _links, _OWNER_FIELD, Code, Where,
                                                   _value_of, _props, _prop, _is_record, _strings_of, _state, _name,
-                                                  Entry)
+                                                  Entry, _key_of)
 from checks.jsengine.rules_records_owner import _route_key, _names_of
+from checks.jsengine.rules_records_exposure import _place, _statements, _under_condition
 
 
 # -- mass assignment --------------------------------------------------------------
@@ -209,6 +210,8 @@ class Mass:
         for key, value, f in _props(code, fn, e) or ():
             if key and _PRIVILEGE.match(key) and _chosen_by_client(code, where, f, value):
                 out.append(key)
+            elif depth < 4 and str(key).startswith("$"):  # `{ $set: { role } }`
+                out += self.powers(f, value, depth + 1)
             elif key is None and depth < 4:  # a spread
                 out += self.powers(f, (value or {}).get("e") if (value or {}).get("k") == "spread" else value,
                                    depth + 1)
@@ -470,10 +473,17 @@ def _mass(code, schemas, flow, fn, call, access, routes_of) -> list:
                   # the solver takes `ctx.body = ..`, the response, for a new request body
                   and not ("replaces `ctx.request.body`" in d
                            and not re.search(r"\brequest\.body\s*=(?!=)", code.text()))]
-        certain = kind == _WHOLE and not doubts
         notes = [why[0].upper() + why[1:]] if why else []
+        other = _unread_write(code, where, fn, call, access.data)
+        if other:
+            notes.append(f"{other} is given what is written, and what it does to it was not read")
+        certain = kind == _WHOLE and not doubts and not other
         severity = "medium"
         if schema:
+            # a field the code writes on some paths only, or with the client's value first: not one it sets
+            unsettled = sorted(k for k in _touched(where, fn, call, access.data) - fixed if _PRIVILEGE.match(k))
+            if unsettled:
+                certain = False
             powers = sorted(f for f in schema.fields if _PRIVILEGE.match(f) and f not in fixed)
             owners = [f for f in schema.fields if _OWNER_FIELD.search(f) and f not in fixed]
             if powers:
@@ -506,8 +516,61 @@ def _mass(code, schemas, flow, fn, call, access, routes_of) -> list:
     return out
 
 
-def _set_on(code, where: Where, fn, e, after=0, depth=0) -> set:
-    """The fields written on `e` with a value of the code's own, from line `after` on."""
+_DEFAULTS = {"||=", "&&=", "??=", "+="}
+
+
+def _fixes(code, where: Where, fn, key, value) -> bool:
+    """Is `value` one of the code's own, whatever the client sent: not taken from the request, and not read
+    from the field itself, as in `data.role || 'user'`?"""
+    if key is None or _chosen_by_client(code, where, fn, value):
+        return False
+    return not any(d.get("k") == "member" and d.get("prop") == key or d.get("k") == "name" and d.get("id") == key
+                   for d in _walk(value or {}))
+
+
+def _every_time(fn, node, use) -> bool:
+    """Is the write at `node` made on every path that reaches `use`, the write of the record? In another
+    function than `use`, one of its own statements."""
+    _, blocks, _ = _place(fn, node)
+    at = _place(fn, use)
+    around = at[1] if at[2] < 10 ** 9 else (id(fn.body),)
+    return blocks == around[:len(blocks)] and not _under_condition(fn, node)
+
+
+def _writes_of(d, held: str) -> list:
+    """[(key, value)] that the statement writes on `held`, however it is written."""
+    k = d.get("k")
+    if k in ("assign", "assignx"):
+        target = d.get("target") or {}
+        if target.get("k") == "member" and render(target.get("obj") or {}) == held and d.get("op") not in _DEFAULTS:
+            return [(_key_of(target), d.get("value"))]
+        return []
+    if k != "call":
+        return []
+    args = d.get("args") or []
+    if _method(d) == "set" and render((d.get("callee") or {}).get("obj") or {}) == held:
+        if len(args) > 1 and args[0].get("k") == "str":
+            return [(args[0]["v"], args[1])]
+        return [(p.get("key"), p.get("value")) for p in args[0].get("props") or []] if args else []
+    if render(d.get("callee") or {}) == "Object.assign" and args and render(args[0]) == held:
+        return _assigned(args)
+    return []
+
+
+def _assigned(args) -> list:
+    """The keys `Object.assign(a, b, { role })` certainly writes: those of the objects written after the last
+    one whose keys are not in sight."""
+    out = []
+    for a in args[1:]:
+        if a.get("k") != "obj" or any(p.get("spread") for p in a.get("props") or []):
+            out = []
+        else:
+            out += [(p.get("key"), p.get("value")) for p in a.get("props") or []]
+    return out
+
+
+def _set_on(code, where: Where, fn, e, use, after=0, depth=0) -> set:
+    """The fields written on `e` with a value of the code's own, from line `after` on, on every path to `use`."""
     if not isinstance(e, dict) or depth > 3:
         return set()
     found = code.lookup(fn, e.get("id")) if e.get("k") == "name" else None
@@ -516,13 +579,13 @@ def _set_on(code, where: Where, fn, e, after=0, depth=0) -> set:
     out = set()
     for g in [owner] + ([x for x in where.fns if x is not owner] if held.startswith(("req.", "ctx.")) else []):
         for d in _walk(g.body):
-            target = d.get("target") or {} if d.get("k") in ("assign", "assignx") else {}
-            if target.get("k") == "member" and d.get("line", 0) >= after and render(target.get("obj") or {}) == held \
-                    and not _chosen_by_client(code, where, g, d.get("value")):
-                out.add(target.get("prop"))
+            if d.get("line", after) < after:
+                continue
+            out |= {key for key, value in _writes_of(d, held)
+                    if _fixes(code, where, g, key, value) and _every_time(g, d, use)}
     if found and found[0] == "param" and not found[2][1]:
         for caller, arg in where.arguments(owner, found[2][0]):
-            out |= _set_on(code, where, caller, arg, 0, depth + 1)
+            out |= _set_on(code, where, caller, arg, use, 0, depth + 1)
     return out - {None}
 
 
@@ -538,19 +601,67 @@ def _fixed_keys(code, where: Where, fn, call, data) -> set:
     elif _method(call) == "set":
         records = [(call.get("callee") or {}).get("obj")]
     for record in records:
-        out |= _set_on(code, where, fn, record, call.get("line", 0))
+        out |= _set_on(code, where, fn, record, call, call.get("line", 0))
     for index, (e, f) in enumerate(data):
-        out |= _set_on(code, where, f, e)
+        out |= _set_on(code, where, f, e, call)
+        g, made = _value_of(code, f, e)
+        if (made or {}).get("k") == "call" and render(made.get("callee") or {}) == "Object.assign":
+            out |= {k for k, v in _assigned(made.get("args") or []) if _fixes(code, where, g, k, v)}
         props = _props(code, f, e)
         if props is None:
             continue
-        given = _value_of(code, f, e)[1].get("props") or []
+        given = made.get("props") or []
         spreads = [i for i, p in enumerate(given) if p.get("spread")]
         if spreads:
-            out |= {p.get("key") for p in given[spreads[-1] + 1:]}
+            out |= {p.get("key") for p in given[spreads[-1] + 1:] if _fixes(code, where, g, p.get("key"), p.get("value"))}
         elif index and _method(call) == "assign":  # `Object.assign(user, req.body, { role })`
-            out |= {k for k, _, _ in props}
-    return out
+            out |= {k for k, v, h in props if _fixes(code, where, h, k, v)}
+    return out - {None}
+
+
+def _touched(where: Where, fn, call, data) -> set:
+    """The fields written anywhere on the way on what holds the data or the record."""
+    held = {render(e) for e, _ in data}
+    held |= {render(a) for a in (call.get("args") or [])[:1]}
+    held |= set(_names_of(fn, call)) if call.get("k") == "new" else set()
+    return {key for g in where.fns for d in _walk(g.body) for h in held for key, _ in _writes_of(d, h)} - {None}
+
+
+def _unread_write(code, where: Where, fn, call, data) -> Optional[str]:
+    """A call that is given the data or the record and answers nothing that is used: it may write to it."""
+    held = {render(e) for e, _ in data}
+    held |= {render((call.get("callee") or {}).get("obj") or {})} if _method(call) == "set" else set()
+    held |= {render(a) for a in (call.get("args") or [])[:1]} if _method(call) == "assign" else set()
+    made = call.get("k") == "new"  # it is written later, by what saves it
+    held |= set(_names_of(fn, call)) if made else set()
+    held = {h for h in held if h not in ("?", "obj", "arr")}
+    for s in _walk(fn.body):
+        c = s.get("e") if s.get("k") == "expr" else s
+        while (c or {}).get("k") == "await":
+            c = c.get("e")
+        if s.get("k") not in ("call", "expr") or (c or {}).get("k") != "call" or c is call \
+                or not made and s.get("line", 0) > call.get("line", 0) or not _is_statement(fn, c):
+            continue
+        label = render(c.get("callee") or {})
+        if _method(c) in ("json", "send", "save", "stringify") or label.startswith("console."):
+            continue
+        args = c.get("args") or []
+        if any(render(a) in held for a in args) or _method(c) in ("set", "setDataValue") \
+                and render((c.get("callee") or {}).get("obj") or {}) in held and args and args[0].get("k") != "str" \
+                and args[0].get("k") != "obj":
+            return f"`{label}`"
+    return None
+
+
+def _is_statement(fn, call) -> bool:
+    """Is the call a statement of its own, so that what it answers is thrown away?"""
+    for _, s in _statements(fn.body):
+        e = s.get("e") if s.get("k") == "expr" else s
+        while (e or {}).get("k") == "await":
+            e = e.get("e")
+        if e is call:
+            return True
+    return False
 
 
 def _role_checked(where: Where) -> bool:

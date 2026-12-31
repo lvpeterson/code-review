@@ -1389,3 +1389,56 @@ def test_only_a_link_of_ids_takes_a_check_to_another_record(tmp_path, js_mode, f
             "if (p.owner !== req.user.id) return res.sendStatus(403);\n"
             f"await Order.findOneAndDelete({filter_});\nres.end();")
     _expect(_express(tmp_path, _route(body)), "JS-AUTHZ-004", expected, js_mode)
+
+
+# -- what the code really sets, and what may have changed it -----------------------
+
+_PICKED = "const data = _.pick(req.body, ['name', 'role']);\n"
+
+
+@pytest.mark.parametrize("body,expected", [
+    (_PICKED + "data.role = 'user';\nawait User.create(data);", None),
+    (_PICKED + "if (!data.role) data.role = 'user';\nawait User.create(data);", "review"),
+    (_PICKED + "data.role = data.role || 'user';\nawait User.create(data);", "review"),
+    (_PICKED + "data.role ??= 'user';\nawait User.create(data);", "review"),
+    ("const data = Input.parse(req.body);\nif (data.role === undefined) data.role = 'user';\nawait User.create(data);",
+     "review"),
+    (_PICKED + "Object.assign(data, { role: 'user' });\nawait User.create(data);", None),
+    # by name inside an operator
+    ("const { name, role } = req.body;\nawait User.updateOne({ _id: req.user.id }, { $set: { name, role } });",
+     "review"),
+    ("const { name } = req.body;\nawait User.updateOne({ _id: req.user.id }, { $set: { name, role: 'user' } });",
+     None),
+])
+def test_a_default_does_not_set_the_field(tmp_path, js_mode, body, expected):
+    found = _expect(_express(tmp_path, _MASS + _route(body, "put", path="/me")), "JS-AUTHZ-005", expected, js_mode)
+    if found:
+        assert "sets role itself" not in found.description, found.description
+
+
+@pytest.mark.parametrize("body,fixed", [
+    ("await User.create(Object.assign({}, req.body, { role: 'user' }));", True),
+    ("const u = new User(req.body);\nu.set('role', 'user');\nawait u.save();", True),
+    ("const u = new User(req.body);\nu.set({ role: 'user' });\nawait u.save();", True),
+    ("const u = new User(req.body);\nObject.assign(u, { role: 'user' });\nawait u.save();", True),
+    ("await User.create({ ...req.body, role: req.body.role || 'user' });", False),
+    ("if (!req.body.role) req.body.role = 'user';\nawait User.create(req.body);", False),
+    ("await User.create(Object.assign({}, { role: 'user' }, req.body));", False),
+])
+def test_a_field_is_set_by_the_code_only_when_it_always_is(tmp_path, js_mode, body, fixed):
+    found = [f for f in _express(tmp_path, _route(body, "put", path="/me")) if f.check_id == "JS-AUTHZ-005"]
+    assert found, body
+    said = "client can then set" not in found[0].description
+    assert said == fixed and ("sets role itself" in found[0].description) == fixed, found[0].description
+    assert found[0].severity == ("medium" if fixed else "high"), found[0].description
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("await User.create(req.body);", "certain"),
+    ("console.log(req.body);\nawait User.create(req.body);", "certain"),
+    ("_.unset(req.body, 'role');\nawait User.create(req.body);", "review"),
+    ("const u = new User(req.body);\nu.set(defaultsFor(u));\nawait u.save();", "review"),
+])
+def test_a_write_that_is_not_read_is_review(tmp_path, js_mode, body, expected):
+    head = _MASS + "const { defaultsFor } = require('some-defaults');\n"
+    _expect(_express(tmp_path, head + _route(body, "put", path="/me")), "JS-AUTHZ-005", expected, js_mode)
