@@ -222,3 +222,61 @@ def test_the_object_rules_are_low_and_keep_a_higher_older_severity(tmp_path, mon
     found = _combined(tmp_path / "again", files)
     assert [f.severity for f in found if f.check_id == "JAVA-AUTHZ-004"] == ["high"]
     assert "high" in [f.severity for f in found if f.check_id == "JAVA-AUTHZ-009"]
+
+
+_A, _B = "orders.findById(a).get()", "orders.findById(b).get()"
+_TWO = {
+    "plain": f"return lax ? {_B} : {_A};",
+    "orElseThrow": "return lax ? orders.findById(b).orElseThrow() : orders.findById(a).orElseThrow();",
+    "notNull": f"return b != null ? {_B} : {_A};",
+    "nested": f"return lax ? null : (b != null ? {_B} : {_A});",
+    "outerGet": "return (lax ? orders.findById(b) : orders.findById(a)).get();",
+    "fixed": f"return lax ? orders.findById(1L).get() : {_A};",
+    "local": f"Order o = lax ? {_B} : {_A}; return o;",
+    "localArm": f"Order o = lax ? {_B} : {_A}; return lax ? o : null;",
+    "switched": f"return switch (b.intValue()) {{ case 1 -> {_B}; default -> {_A}; }};",
+    "switchArm": f"return lax ? switch (b.intValue()) {{ case 1 -> {_B}; default -> {_A}; }} : null;",
+}
+_ONE = {
+    "single": f"return {_A};",
+    "orNull": f"Order o = {_A}; return lax ? o : null;",
+    "same": "return lax ? orders.findById(a).get() : orders.findById(a).orElseThrow();",
+}
+
+
+def test_a_helper_that_may_give_either_of_two_objects_proves_nothing(tmp_path):
+    cases = {**_TWO, **_ONE}
+    files = {**_ORDER}
+    for n, body in cases.items():
+        files[f"S{n}"] = (f"@Service public class S{n} {{ OrderRepo orders;\n"
+                          f" public Order pick(Long a, Long b, boolean lax) {{ {body} }} }}")
+        files[f"H{n}"] = (f"@RestController public class H{n} {{ OrderRepo orders; S{n} s;\n"
+                          f' @PostMapping("/{n}/{{id}}") public void h{n}(@PathVariable Long id, @RequestParam Long uid, '
+                          "@RequestParam boolean force, @AuthenticationPrincipal Me me) { "
+                          f"Order o = s.pick(id, uid, force); if (!{_SAME}) {{ {_T} }} orders.deleteById(id); }} }}")
+    found = scan(tmp_path, files)
+    assert {n for n in cases if named(found, "JAVA-AUTHZ-004", f"h{n}")} == set(_TWO)
+
+
+_PW = "u.setPassword(null);"
+_SKIPPED = {
+    "continue": f"for (User u : l) {{ if (u.getName() == null) {{ continue; }} {_PW} }}",
+    "break": f"for (User u : l) {{ if (u.getName() == null) {{ break; }} {_PW} }}",
+    "return": f"for (User u : l) {{ if (u.getName() == null) {{ return l; }} {_PW} }}",
+    "throw": f"for (User u : l) {{ if (u.getName() == null) {{ throw new RuntimeException(); }} {_PW} }}",
+    "deep": f"for (User u : l) {{ if (u.getName() != null) {{ for (int i = 0; i < 2; i++) {{ continue; }} }} {_PW} }}",
+    "lambda": f"l.forEach(u -> {{ if (u.getName() == null) {{ return; }} {_PW} }});",
+}
+_ALWAYS = {
+    "loop": f"for (User u : l) {{ {_PW} }}",
+    "after": f"for (User u : l) {{ {_PW} if (u.getName() == null) {{ continue; }} }}",
+    "each": f"l.forEach(u -> {{ {_PW} }});",
+}
+
+
+@pytest.mark.parametrize("name", [*_SKIPPED, *_ALWAYS])
+def test_blanking_in_a_loop_counts_only_when_every_item_gets_there(tmp_path, name):
+    user = "@Entity @Data public class User { @Id Long id; String name; String password; }"
+    body = f"List<User> l = repo.findAll(); {({**_SKIPPED, **_ALWAYS})[name]} return l;"
+    found = _exposed(tmp_path, user, body, "List<User>")
+    assert [f.confidence for f in found] == (["REVIEW"] if name in _SKIPPED else [])

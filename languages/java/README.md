@@ -379,7 +379,9 @@ Only these. Anything else is reported.
    that and reads nothing of the request. A second assignment, a ternary,
    `orElse` or a converted value (`Long.valueOf(..)`) is not the current user.
    The checked object and the id it was loaded by must also come from one
-   place: assigned once, and not one of two that a helper may return. A user id
+   place: assigned once, and not one of two that a helper may return (by two
+   returns, a switch, or a ternary whose arms may give different objects, also
+   through a local). A user id
    sent by the client (also a field of the same request object) says nothing
    about another field. A refusing `return` must be a refusal as a whole, so
    `.orElse(notFound())` and `o == null ? notFound() : ok(o)` are no check.
@@ -412,6 +414,8 @@ with no owner at all, a check in a custom bean, voter or aspect.
   constant before the return, or is made with `new` there and never set, and
   nothing but that object and constants goes out with it. After the blanking the
   object may only be read or set to constants, and it may have no second name.
+  In a loop or `forEach` body the blanking counts only when no `continue`,
+  `break`, `return` or `throw` stands before it in that body, at any depth.
   Blanking one field says nothing about an object it holds, also not one of the
   same class.
 - 009: a constant counts only when no later call takes the request object, apart

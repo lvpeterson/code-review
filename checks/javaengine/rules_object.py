@@ -133,6 +133,31 @@ def _several(tags: frozenset) -> frozenset:
     return tags | {_DIRTY, _MULTI} if any(t[0] in ("id", "obj", "req") for t in tags) else tags
 
 
+def _shape(n):
+    """An expression without its positions."""
+    if isinstance(n, dict):
+        return tuple((k, _shape(v)) for k, v in sorted(n.items()) if k != "line")
+    return tuple(map(_shape, n)) if isinstance(n, list) else n
+
+
+def _more_than_one(cond: dict) -> bool:
+    """The arms of `c ? a : b`, nested ones too, may give two different objects. `null` and a refusal
+    are none; `.get()` and `.orElseThrow()` give the object of what they are called on."""
+    shapes, stack = set(), [cond]
+    while stack:
+        e = stack.pop()
+        if not isinstance(e, dict):
+            continue
+        while e.get("k") == "cast" or e.get("k") == "call" and isinstance(e.get("obj"), dict) and \
+                (e.get("name") == "orElseThrow" or e.get("name") == "get" and not e.get("args")):
+            e = e["e"] if e["k"] == "cast" else e["obj"]
+        if e.get("k") == "cond":
+            stack += [e.get("a"), e.get("b")]
+        elif not (e.get("k") == "lit" and e.get("t") == "null" or refusal(e)):
+            shapes.add(repr(_shape(e)))
+    return len(shapes) > 1
+
+
 def _assigned_twice(m) -> frozenset:
     """The names that get a value more than once anywhere in the method."""
     count: dict = {p.name: 1 for p in m.params}
@@ -532,6 +557,8 @@ class _Walk:
                 self.returned(e.get(arm))
                 self.branch -= 1
                 self.out.checked, self.out.thrown = before
+            if _more_than_one(e):
+                self.out.returns = _several(self.out.returns)
             return
         got = self.value(e)
         compared = checks(got)
@@ -1994,7 +2021,14 @@ def _clean(p: _Project, body, m, t) -> set:
             inner = [{"k": "expr", "e": lam}] if isinstance(lam, dict) else lam or []
         else:
             return [e] if e and on(e, name) else []
-        return [x["e"] for x in inner if x.get("k") == "expr" and x.get("e") and on(x["e"], var)]
+        # a jump before it, at any depth, may skip the setter for this item
+        out = []
+        for x in inner:
+            if any(n.get("k") in ("continue", "break", "return", "throw") for n in sites.walk(x)):
+                break
+            if x.get("k") == "expr" and x.get("e") and on(x["e"], var):
+                out.append(x["e"])
+        return out
 
     def bare(e) -> str | None:
         while isinstance(e, dict) and e.get("k") == "cast":
