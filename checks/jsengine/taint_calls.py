@@ -1,0 +1,730 @@
+"""Calls, members and imported names for the data-flow solver: the sinks and tables, the built-in
+functions of the language and what a first-party summary does to the caller."""
+from __future__ import annotations
+
+import re
+
+from checks.jsengine import project
+from checks.jsengine import taint_values as V
+from checks.jsengine.exprs import text as render
+from checks.jsengine.taint_sources import Request, source
+from checks.jsengine.taint_types import Flow
+
+_NODE_BUILTINS = {"child_process", "fs", "fs/promises", "vm", "path", "util", "url", "http", "https", "net", "os",
+                  "crypto", "querystring", "stream", "zlib", "module", "worker_threads", "dns", "tls", "events"}
+_OBJECTS = ("Response", "Reply", "Context", "Request")
+_CHECK_NAME = re.compile(r"valid|check|assert|verify|ensure|sanitiz|guard|schema|parse|clean|allow|restrict|permit", re.I)
+_REQUEST_NAMES = {"req", "request", "ctx"}
+_REQUEST_PARTS = {"query", "body", "params", "headers", "cookies", "url", "originalUrl"}
+
+_PASS = {"trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase",
+         "toString", "valueOf", "slice", "substring", "substr", "padStart", "padEnd", "repeat", "normalize", "at",
+         "charAt", "get", "getAll", "entries", "values", "keys", "pop", "shift", "reverse", "flat", "match",
+         "matchAll", "next", "split", "toSorted", "toReversed"}
+_TESTS = {"includes", "indexOf", "lastIndexOf", "startsWith", "endsWith", "test", "search", "has", "localeCompare"}
+_STORES = {"push", "unshift", "add", "set", "append", "splice", "fill"}
+_EACH = {"map", "flatMap", "forEach", "filter", "find", "findLast", "some", "every", "findIndex", "sort"}
+_NUMERIC = {"Number", "parseInt", "parseFloat", "Boolean", "BigInt", "isNaN", "isFinite", "Symbol",
+            "setImmediate", "clearTimeout", "clearInterval", "alert"}
+_SAME = {"Object", "Array", "decodeURIComponent", "decodeURI", "atob", "btoa", "structuredClone", "Set", "Map",
+         "URL", "URLSearchParams", "RegExp", "Error", "Buffer", "unescape", "FormData", "Headers"}
+_ENCODERS = {"encodeURIComponent", "encodeURI", "escape"}
+# Node functions that only build a new value from their arguments
+_PURE = {("path", "join"), ("path", "resolve"), ("path", "relative"), ("path", "dirname"), ("path", "extname"),
+         ("util", "format"), ("url", "parse"), ("querystring", "parse"), ("qs", "parse"), ("url", "URL"),
+         ("url", "URLSearchParams"), ("path", "parse"), ("path", "format")}
+
+
+def parse_symbol(symbol: str) -> tuple:
+    """(package, member path) of a symbol written in a table."""
+    kind, _, rest = symbol.partition(":")
+    if kind == "global":
+        return "global", tuple(rest.split("."))
+    spec, _, export = rest.rpartition("#")
+    if not spec:
+        spec, export = export, ""
+    return _spec(spec), _path(tuple(export.split(".")) if export else ())
+
+
+def _spec(spec: str) -> str:
+    return spec[5:] if spec.startswith("node:") else spec
+
+
+def _path(path: tuple) -> tuple:
+    while path and path[0] in ("default", "*"):
+        path = path[1:]
+    return path
+
+
+def _within(wanted: tuple, path: tuple) -> bool:
+    it = iter(path)
+    return all(any(x == w for x in it) for w in wanted)
+
+
+def _wild(want: tuple, path: tuple) -> str | None:
+    """`*` stands for any chain of members: "exact" when every one stood for none, "loose" otherwise."""
+    if not want:
+        return "exact" if not path else None
+    if want[0] != "*":
+        return _wild(want[1:], path[1:]) if path and path[0] == want[0] else None
+    for skip in range(len(path) + 1):
+        got = _wild(want[1:], path[skip:])
+        if got:
+            return got if skip == 0 else "loose"
+    return None
+
+
+def match(sym: tuple, wanted: tuple) -> str | None:
+    """"exact", "loose" (through a chain of calls) or None."""
+    spec, path = sym[0], _path(sym[1])
+    if spec != wanted[0]:
+        return None
+    want = wanted[1]
+    if "*" in want:
+        got = _wild(want, path)
+        return got and ("exact" if got == "exact" else "loose")
+    if path == want:
+        return "exact"
+    if not want or not path or path[-1] != want[-1]:
+        return None
+    if want[0] in _OBJECTS and path[0] == want[0]:
+        return "exact"  # `res.status(200).send(..)`
+    return "loose" if spec != "global" and _within(want, path) else None
+
+
+class Calls:
+    def __init__(self, solver, sinks, sanitizers, models):
+        self.solver = solver
+        self.model = solver.model
+        self.program = solver.program
+        self.sinks = [(parse_symbol(s.symbol), s) for s in sinks]
+        self.sanitizers = [(parse_symbol(s.symbol), s) for s in sanitizers]
+        self.models = [(parse_symbol(m.symbol), m) for m in models]
+        self.by_last: dict = {}
+        for wanted, s in self.sinks:
+            self.by_last.setdefault(wanted[1][-1] if wanted[1] else "", []).append((wanted, s))
+        self.packages = {_spec(i.spec) for f in self.model.ir.values() for i in f.imports
+                         if not i.resolved and not i.spec.startswith((".", "/"))}
+        self.patches: set = set()
+        self.exporting: set = set()
+
+    # -- names of other files ---------------------------------------------------
+
+    def outer_name(self, frame, e) -> V.Val:
+        ident, sym = e.get("id", ""), e.get("sym")
+        rel = frame.rel
+        if ident == "this":
+            cls = self.program.class_of(frame.fn.id)
+            return V.Val(cls=frozenset([cls]) if cls else frozenset(), unk="`this`")
+        found = []
+        for imp in self.model.ir[rel].imports:
+            for n in imp.names:
+                if n.get("local") == ident:
+                    found.append(self.imported(frame, imp, n.get("imported", "default")))
+        if found:
+            return V.join_all(found)
+        if sym and sym.startswith("npm:"):
+            spec, _, export = sym[4:].rpartition("#")
+            return V.Val(syms=frozenset([(_spec(spec), _path((export,)))]))
+        cls = self.program.class_named(rel, ident)
+        if cls:
+            return V.Val(cls=frozenset([cls]))
+        if ident in ("undefined", "NaN", "Infinity", "__dirname", "__filename"):
+            return V.CONST
+        return V.Val(syms=frozenset([("global", (ident,))]), unk=f"`{ident}`, which the code does not declare")
+
+    def imported(self, frame, imp, name) -> V.Val:
+        if imp.resolved is None:
+            if imp.spec.startswith((".", "/")):
+                return V.unknown(f"the import `{imp.spec}` is not resolved")
+            return V.Val(syms=frozenset([(_spec(imp.spec), _path((name,)))]))
+        if imp.resolved not in self.model.ir:
+            return V.unknown(f"`{imp.resolved}` is not analysed")
+        if name == "*":
+            return V.Val(syms=frozenset([("module:" + imp.resolved, ())]))
+        return self.exported(frame, imp.resolved, name)
+
+    def exported(self, frame, rel, name, depth=0) -> V.Val:
+        """What the file `rel` exports as `name`."""
+        key = (rel, name)
+        if key in self.exporting or depth > 8 or rel not in self.model.ir:
+            return V.CONST
+        self.exporting.add(key)
+        try:
+            f = self.model.ir[rel]
+            out = [self.solver.read_cell(frame, ("export", rel, name))]
+            found = False
+            for e in f.exports:
+                if e.name != name:
+                    continue
+                if e.value is not None:
+                    found = True
+                    out.append(self.value_in(frame, rel, e.value))
+                elif e.sym:
+                    found = True
+                    local = e.sym.rpartition("@")[0].rpartition("#")[2]
+                    out.append(self.value_in(frame, rel, {"k": "name", "id": e.local or local, "sym": e.sym,
+                                                          "line": e.line}))
+            for imp in f.imports:
+                for n in imp.names:
+                    if n.get("local") is None and n.get("exported") in (name, "*") and imp.resolved in self.model.ir:
+                        found = True
+                        wanted = name if n.get("imported") == "*" and n.get("exported") == "*" else n.get("imported")
+                        if n.get("imported") == "*" and n.get("exported") != "*":
+                            out.append(V.Val(syms=frozenset([("module:" + imp.resolved, ())])))
+                        else:
+                            out.append(self.exported(frame, imp.resolved, wanted, depth + 1))
+            if name != "default":
+                whole = self.solver.read_cell(frame, ("export", rel, "default"))
+                if whole is not V.CONST:
+                    found = True
+                    out.append(self.member(frame, whole, name))
+            got = V.join_all(out)
+            if name == "default" and not found and got is V.CONST:
+                return V.Val(syms=frozenset([("module:" + rel, ())]))
+            return got
+        finally:
+            self.exporting.discard(key)
+
+    def value_in(self, frame, rel, expr) -> V.Val:
+        """The value of an expression of the module body of `rel`, seen from another function."""
+        k = expr.get("k")
+        top = self.program.top(rel)
+        if k == "name":
+            found = self.program.owner(top, expr.get("id", ""), expr.get("sym"))
+            if found is None:
+                return self.outer_name(_Elsewhere(self.program, rel, frame), expr)
+            init = self.program.function_value(*found)
+            if init and self.program.writes(*found) <= 1:
+                return V.Val(funcs=frozenset([init]))
+            return self.solver.read_cell(frame, found)
+        if k == "func":
+            return V.Val(funcs=frozenset([expr.get("ref")]))
+        if k == "obj":
+            fields = {p["key"]: self.value_in(frame, rel, p["value"]) for p in expr.get("props") or []
+                      if p.get("key") is not None and not p.get("spread")}
+            return V.Val(fields=fields, closed=len(fields) == len(expr.get("props") or []))
+        if k == "class":
+            cls = self.program.class_named(rel, expr.get("ref", ""), expr.get("line"))
+            return V.Val(cls=frozenset([cls]) if cls else frozenset())
+        other = _Elsewhere(self.program, rel, frame)
+        return self.solver.eval(other, _state(), expr)
+
+    # -- members ----------------------------------------------------------------
+
+    def member(self, frame, base: V.Val, name: str) -> V.Val:
+        got = V.member(base, name)
+        modules = [s for s in base.syms if s[0].startswith("module:")]
+        if modules:
+            got = got.with_(syms=frozenset(s for s in got.syms if not s[0].startswith("module:")))
+            for spec, path in modules:
+                if not path:
+                    got = V.join(got, self.exported(frame, spec[7:], name))
+        for cls in base.cls:
+            methods = self.program.methods(cls, name)
+            if methods:
+                got = V.join(got, V.Val(funcs=frozenset(methods)))
+            for key in self.program.lineage(cls):
+                got = V.join(got, self.solver.read_cell(frame, ("this", key, name)))
+                for field in self.program.classes[key].fields:
+                    if field.get("name") == name and field.get("init") is not None:
+                        got = V.join(got, self.value_in(frame, key[0], field["init"]))
+        return got
+
+    def this_member(self, frame, name: str) -> V.Val:
+        cls = self.program.class_of(frame.fn.id)
+        if cls is None:
+            return V.unknown(f"`this.{name}`")
+        got = self.member(frame, V.Val(cls=frozenset([cls])), name)
+        typed = self.program.constructor_type(cls, name)
+        if typed and not got.funcs:
+            value = V.Val(cls=frozenset([typed]))
+            got = V.join(got.with_(unk=None), value) if got is not V.CONST else value
+        if got is V.CONST and not any(f.get("name") == name for f in self.program.classes[cls].fields) \
+                and ("this", cls, name) not in self.solver.cells:
+            return V.unknown(f"`this.{name}`, which the class does not set")
+        return got
+
+    def patched(self, base: V.Val, path: list) -> None:
+        for spec, p in base.syms:
+            if all(x is not None for x in path):
+                self.patches.add((spec, _path(p + tuple(path))))
+
+    # -- calls ------------------------------------------------------------------
+
+    def closure(self, frame, state, ref) -> V.Val:
+        """A function literal: what it does with the names around it is done by the function it is in."""
+        if ref not in self.program.functions:
+            return V.CONST
+        solver = self.solver
+        solver.readers.setdefault(("fn", ref), set()).add(frame.fn.id)
+        summary = solver.summaries.get(ref)
+        if summary is not None:
+            def not_own(t):
+                return None if t.src[0] == "p" and t.src[1] == ref else t
+
+            for key, record in summary.records.items():
+                value = V.map_traces(record[3], not_own)
+                if value.traces:
+                    self.handle(frame, key, record[0], record[1], record[2], value.with_(unk=None), record[4])
+            for cell, value in summary.writes.items():
+                value = V.map_traces(value, not_own)
+                if value.traces:
+                    solver.keep_write(frame, cell, value)
+        return V.Val(funcs=frozenset([ref]))
+
+    def arguments(self, frame, state, e) -> list:
+        out = []
+        for a in e.get("args") or []:
+            if a.get("k") == "spread":
+                out.append(V.elements(self.solver.eval(frame, state, a.get("e"))))
+            else:
+                out.append(self.solver.eval(frame, state, a))
+        return [self.solver.poisoned(state, v) for v in out]
+
+    def call(self, frame, state, e) -> V.Val:
+        solver = self.solver
+        callee = e.get("callee") or {}
+        line = e.get("line", 0)
+        args_in = e.get("args") or []
+        literal = args_in[0].get("v") if args_in and args_in[0].get("k") == "str" else None
+        if callee.get("k") == "name" and callee.get("id") in ("require", "import") and not callee.get("sym"):
+            if literal is not None:
+                imps = [i for i in self.model.ir[frame.rel].imports if i.spec == literal]
+                if imps:
+                    return V.join_all(self.imported(frame, i, "default") for i in imps)
+                return V.Val(syms=frozenset([(_spec(literal), ())]))
+        recv, prop = None, None
+        if callee.get("k") == "member":
+            prop = callee.get("prop")
+            computed = callee.get("computed") or {}
+            if prop is None and computed.get("k") == "str":
+                prop = computed["v"]
+            obj = callee.get("obj") or {}
+            recv = solver.eval(frame, state, obj)
+            if prop is None:
+                solver.eval(frame, state, computed)
+                fnv = V.elements(recv).with_(syms=frozenset())
+            elif obj.get("k") == "name" and obj.get("id") == "this":
+                fnv = self.this_member(frame, prop)
+            else:
+                fnv = self.member(frame, recv, prop)
+            recv = solver.poisoned(state, recv)
+        else:
+            fnv = solver.eval(frame, state, callee)
+        args = self.arguments(frame, state, e)
+        name = render(callee)
+
+        if prop in ("call", "apply") and recv is not None and recv.funcs | recv.syms:
+            rest = args[1:] if prop == "call" else ([V.elements(args[1])] * 6 if len(args) > 1 else [])
+            fnv, args, recv, prop = recv, rest, None, None
+        elif prop == "bind" and recv is not None and recv.funcs | recv.syms:
+            return recv
+        if any(spec == "util" and path == ("promisify",) for spec, path in fnv.syms) and args:
+            return args[0]
+
+        self.check_sinks(frame, state, e, fnv, recv, prop, args, name)
+
+        if fnv.funcs:
+            out = V.join_all(self.apply(frame, state, fid, args, line, name, e) for fid in sorted(fnv.funcs))
+            if len(fnv.funcs) + len(fnv.syms) > 1:
+                out = V.doubt(out, f"`{name}` may be more than one function")
+            return out
+        if fnv.cls and (e["k"] == "new" or callee.get("k") == "name" and callee.get("id") == "super"):
+            for cls in fnv.cls:
+                for fid in self.program.constructors(cls):
+                    self.apply(frame, state, fid, args, line, name, e)
+            return V.Val(cls=fnv.cls)
+        if recv is not None and recv.obj is not None and prop:
+            if prop == "on" and len(args) > 1 and args[1].funcs:
+                t = source(frame.rel, line, f"the request body ({name})", V.TEXT)
+                for fid in args[1].funcs:
+                    self.apply(frame, state, fid, [t], line, name, e)
+                return V.CONST
+            got = recv.obj.call(prop, args, line)
+            if got is not None:
+                return solver.poisoned(state, got)
+        if any(spec == "next/headers" and path in (("cookies",), ("headers",)) for spec, path in fnv.syms):
+            return V.Val(obj=Request("koa.cookies" if name.endswith("cookies") else "web", f"{name}()",
+                                     (frame.rel, line)))
+        if ("hono/cookie", ("getCookie",)) in fnv.syms:
+            return source(frame.rel, line, f"{name}(...)", V.TEXT)
+
+        got = self.tables(frame, fnv, recv, args, name)
+        if got is not None:
+            return got
+        everything = V.join_all([recv or V.CONST] + [V.flat(a) for a in args])
+        glob = next((path for spec, path in fnv.syms if spec == "global"), None)
+        if glob:
+            got = self.builtin(frame, state, e, glob, args, name, line)
+            if got is not None:
+                return got
+        if any((spec, path) in _PURE for spec, path in fnv.syms):
+            out = V.as_text(everything) if recv is None or not recv.traces else V.flat(everything)
+            return out.with_(unk=V.join_all(args).unk or V.flatten(V.join_all(args))[1])
+        if prop and not _packaged(fnv):
+            got = self.method(frame, state, e, recv, prop, args, name, line)
+            if got is not None:
+                return got
+        traces, _ = V.flatten(everything)
+        if fnv.syms and not fnv.unk or _packaged(fnv):
+            out = V.Val(traces, f"what `{name}` returns", syms=fnv.syms)
+            return V.doubt(out, f"it passes through `{name}`, whose effect on it is not known")
+        out = V.Val(traces, f"what `{name}` returns")
+        return V.doubt(out, f"the call `{name}` on line {line} could not be followed")
+
+    def tables(self, frame, fnv, recv, args, name) -> V.Val | None:
+        for wanted, s in self.sanitizers:
+            if any(match(sym, wanted) for sym in fnv.syms):
+                everything = V.join_all(V.flat(a) for a in args)
+                if "*" in s.kinds:
+                    return V.CONST
+                return V.clean(V.as_text(everything), s.kinds).with_(unk=everything.unk)
+        for wanted, m in self.models:
+            found = next((x for sym in fnv.syms if (x := match(sym, wanted))), None)
+            if found:
+                if m.passes is None:
+                    values = ([recv] if recv is not None else []) + args
+                else:
+                    values = [recv if i == -1 else args[i] for i in m.passes
+                              if (i == -1 and recv is not None) or 0 <= i < len(args)]
+                out = V.flat(V.join_all(V.flat(v) for v in values))
+                return out.with_(syms=fnv.syms)
+        return None
+
+    def builtin(self, frame, state, e, path, args, name, line) -> V.Val | None:
+        head, tail = path[0], path[-1]
+        everything = V.join_all(V.flat(a) for a in args)
+        first = args[0] if args else V.CONST
+        if head in _NUMERIC or head in ("Math", "Number", "Date", "console", "Reflect") or name == "Array.isArray":
+            return V.CONST
+        if head == "String":
+            return V.as_text(first)
+        if head == "JSON" and tail == "parse":
+            return V.map_traces(V.flat(first), lambda t: t._replace(shape=V.ANY))
+        if head == "JSON" and tail == "stringify":
+            return V.doubt(V.as_text(first), "it is written as JSON first, which quotes it")
+        if head in _ENCODERS:
+            return V.doubt(V.as_text(first), f"`{head}` is applied, which may not be enough for this use")
+        if head == "Promise":
+            if e["k"] == "new":
+                for fid in first.funcs:
+                    self.apply(frame, state, fid, [V.unknown("a promise")] * 2, line, name, e)
+                return V.unknown("what a promise resolves to")
+            return first
+        if head == "Object" and tail == "assign" and args:
+            merged = V.join_all(args)
+            self.write_back(frame, state, (e.get("args") or [None])[0], merged)
+            return merged
+        if head == "Object" and tail == "create":
+            return V.CONST
+        if head in _SAME:
+            if head in ("Set", "Map", "Array", "Object") and first.closed:
+                return first
+            return everything
+        if head in ("setTimeout", "setInterval", "queueMicrotask", "fetch"):
+            out = everything if head == "fetch" else V.CONST
+            return V.Val(out.traces, f"what `{name}` returns") if head == "fetch" else out
+        return None
+
+    def method(self, frame, state, e, recv, prop, args, name, line) -> V.Val | None:
+        """A method of a string, array, collection or promise."""
+        first = args[0] if args else V.CONST
+        holder = (e.get("callee") or {}).get("obj")
+        if prop in _EACH and first.funcs:
+            element = V.elements(recv)
+            got = V.join_all(self.apply(frame, state, f, [element, V.CONST, recv], line, name, e) for f in first.funcs)
+            if prop in ("map", "flatMap"):
+                return V.Val(fields={"*": got}, closed=True)
+            if prop in ("filter", "find", "findLast", "sort"):
+                return V.doubt(recv, f"it is picked by a function given to `{prop}` on line {line}")
+            return V.CONST
+        if prop in ("reduce", "reduceRight") and first.funcs:
+            start = args[1] if len(args) > 1 else V.CONST
+            return V.join(start, V.join_all(
+                self.apply(frame, state, f, [start, V.elements(recv)], line, name, e) for f in first.funcs))
+        if prop in ("then", "catch", "finally") and first.funcs | (args[1].funcs if len(args) > 1 else frozenset()) \
+                or prop in ("catch", "finally") and args:
+            out = [] if prop == "then" else [recv]
+            for i, a in enumerate(args[:2]):
+                given = recv if prop == "then" and i == 0 else V.unknown("an error")
+                out += [self.apply(frame, state, f, [given], line, name, e) for f in a.funcs]
+            return V.join_all(out)
+        if prop in ("join", "concat"):
+            joined = V.join_all([V.flat(recv)] + [V.flat(a) for a in args])
+            return V.as_text(joined) if prop == "join" or recv.fields is None else joined
+        if prop in ("replace", "replaceAll"):
+            got = V.as_text(V.join(V.flat(recv), args[1] if len(args) > 1 else V.CONST))
+            return V.doubt(got, f"the text is rewritten by `{prop}` on line {line}")
+        if prop in _TESTS:
+            seen = V.join_all([V.flat(recv)] + [V.flat(a) for a in args])
+            return V.doubt(V.clean(seen, ["*"]), f"it is tested with `{prop}` on line {line}").with_(unk=None)
+        if prop in _STORES:
+            stored = V.join_all(args)
+            if not recv.cls:
+                self.write_back(frame, state, holder, V.set_path(recv, (None,), stored))
+            return V.CONST
+        if prop in _PASS:
+            if recv.obj is not None:
+                return None
+            out = V.elements(recv) if prop in ("get", "pop", "shift", "at") else V.flat(recv)
+            if prop in ("get", "getAll") and args:
+                out = out.with_(unk=recv.unk)
+            return out
+        return None
+
+    def write_back(self, frame, state, holder, value) -> None:
+        if holder and holder.get("k") in ("name", "member"):
+            self.solver.store(frame, state, holder, value, holder.get("line", 0))
+
+    def tagged(self, frame, state, e, parts) -> V.Val:
+        tag = e.get("tag") or {}
+        value = self.solver.eval(frame, state, tag)
+        out = V.as_text(V.join_all(V.flat(p) for p in parts))
+        name = render(tag)
+        if name.rpartition(".")[2] in ("sql", "$queryRaw", "$executeRaw", "gql"):
+            if value.syms and not value.funcs:
+                return V.clean(out, ["sql"])
+            return V.doubt(out, f"it goes through the template tag `{name}`, which may parameterise it")
+        return V.doubt(out, f"it goes through the template tag `{name}`, whose effect is not known")
+
+    def check_name(self, frame, state, e) -> str | None:
+        name = render(e.get("callee") or {})
+        if _CHECK_NAME.search(name.rpartition(".")[2]):
+            return name
+        callee = e.get("callee") or {}
+        if callee.get("k") == "name":
+            value = self.solver.lookup(frame, state, callee)
+            if any(getattr(self.solver.summaries.get(f), "throws", False) for f in value.funcs):
+                return name
+        return None
+
+    def apply(self, frame, state, fid, args, line, name, e) -> V.Val:
+        """What calling the first-party function `fid` does to its caller."""
+        if fid not in self.program.functions:
+            return V.CONST
+        solver = self.solver
+        _, fn = self.program.functions[fid]
+        summary = solver.summary(frame, fid)
+        if summary is None:
+            return V.CONST
+        given = [V.step(a, frame.rel, line, f"passed to `{name}`") if a.traces or a.fields else a for a in args]
+        for i, p in enumerate(fn.params):
+            if p.rest:
+                rest = given[i:]
+                given[i:] = [V.Val(fields={"*": V.join_all(rest)}, closed=True)] if rest else []
+        for key, record in list(summary.records.items()):
+            value = V.substitute(record[3], fid, given)
+            self.handle(frame, key, record[0], record[1], record[2], value, record[4])
+        for cell, value in list(summary.writes.items()):
+            value = V.substitute(value, fid, given)
+            solver.write_cell(cell, value)
+            solver.keep_write(frame, cell, value)
+        for (index, path), value in list(summary.param_writes.items()):
+            holders = e.get("args") or []
+            if index < len(holders) and holders[index].get("k") == "name":
+                holder = holders[index]
+                base = solver.lookup(frame, state, holder)
+                key = holder.get("sym") if holder.get("sym") in state.env else holder.get("id")
+                new = V.set_path(base, path, V.substitute(value, fid, given))
+                if key in state.env:
+                    state.env[key] = new
+                    if base.obj is not None and len(path) == 1:
+                        solver.write_cell(("req", path[0]), new.fields[path[0]])
+        if summary.throws:
+            frame.thrown.append(V.flat(V.join_all(V.flat(a) for a in given)))
+        out = V.substitute(summary.ret, fid, given)
+        return V.step(out, frame.rel, line, f"returned by `{name}`") if out.traces else out
+
+    # -- sinks ------------------------------------------------------------------
+
+    def check_sinks(self, frame, state, e, fnv, recv, prop, args, name) -> None:
+        hits = []
+        for spec, path in fnv.syms:
+            last = _path(path)[-1] if _path(path) else ""
+            for wanted, sink in self.by_last.get(last, ()):
+                found = match((spec, path), wanted)
+                if not found:
+                    continue
+                doubts = set()
+                if found == "loose":
+                    doubts.add(f"`{name}` is reached through a chain of calls on `{spec}`")
+                if len(fnv.syms) + len(fnv.funcs) > 1:
+                    doubts.add(f"`{name}` may be more than one function")
+                if (spec, _path(path)) in self.patches:
+                    doubts.add(f"`{name}` is replaced somewhere in the code")
+                hits.append((sink, doubts, True))
+        untraced = not (fnv.funcs or recv and recv.funcs) and all(
+            spec == "global" for spec, _ in fnv.syms | (recv.syms if recv else frozenset()))
+        if not hits and prop and recv is not None and untraced:
+            # the object cannot be traced: only request data that is followed is reported, as doubtful
+            if not recv.closed and recv.obj is None and recv.lit is V.NOT_LITERAL \
+                    and not any(t.src[0] == "s" for t in recv.traces.values()):
+                for wanted, sink in self.by_last.get(prop, ()):
+                    spec = wanted[0]
+                    if not wanted[1] or spec == "global" or spec in _NODE_BUILTINS or spec not in self.packages:
+                        continue
+                    if wanted[1][0] == "*" and len(wanted[1]) < 2:
+                        continue
+                    if wanted[1][0] in _OBJECTS and render((e.get("callee") or {}).get("obj") or {}) not in (
+                            "res", "response", "reply", "ctx", "c"):
+                        continue
+                    why = f"the object `{name.rpartition('.')[0]}` is not traced; it is read as `{spec}` from the method name"
+                    hits.append((sink, {why}, False))
+                    break
+        seen = set()
+        for sink, doubts, sure in hits:
+            if sink not in seen:
+                seen.add(sink)
+                self.check_args(frame, state, e, sink, doubts, sure, args)
+
+    def check_args(self, frame, state, e, sink, doubts, sure, args) -> None:
+        if sink.when is not None:
+            option, wanted = sink.when
+            found = None
+            for a in args:
+                if a.fields is None:
+                    continue
+                if option in a.fields:
+                    got = a.fields[option]
+                    if got.lit is V.NOT_LITERAL:
+                        found = "doubt"
+                    elif got.lit == wanted or wanted is True and bool(got.lit):
+                        found = "yes"
+                elif not a.closed and found is None:
+                    found = "doubt"
+            last = args[-1] if len(args) > 1 else None
+            if found is None and last is not None and last.fields is None and not last.funcs \
+                    and last.lit is V.NOT_LITERAL and (last.unk or last.traces):
+                found = "doubt"
+            if found is None:
+                return
+            if found == "doubt":
+                doubts = doubts | {f"whether the option `{option}` is set here cannot be read"}
+        spread = next((i for i, a in enumerate(e.get("args") or []) if a.get("k") == "spread"), None)
+        positions = sink.args or range(len(args))
+        rel, line = frame.rel, e.get("line", 0)
+        for pos in positions:
+            if spread is not None and pos >= spread:
+                pos = spread
+            if pos >= len(args):
+                continue
+            value = self.sink_value(sink, args[pos])
+            expr = (e.get("args") or [])[pos]
+            report = sure
+            if parse_symbol(sink.symbol) in (("global", ("setTimeout",)), ("global", ("setInterval",))) \
+                    and expr.get("k") not in ("tpl", "bin"):
+                report = False  # it is almost always a function
+            key = (rel, line, e.get("col"), sink.rule, sink.kind, sink.symbol, pos)
+            self.handle(frame, key, sink, rel, line, value, frozenset(doubts), report)
+
+    def sink_value(self, sink, v: V.Val) -> V.Val:
+        if sink.kind == "options":  # the object itself, not the values written into one
+            if v.fields is not None:
+                return v.fields.get("*", V.CONST) if v.closed else V.Val(v.traces, v.unk)
+            return V.flat(v)
+        if sink.kind == "sql" and v.fields is not None:
+            for key in ("text", "sql"):
+                if key in v.fields:
+                    return V.flat(v.fields[key])
+        if sink.kind == "nosql":
+            return _operators(v)
+        return V.flat(v)
+
+    def handle(self, frame, key, sink, file, line, value, doubts, report=True) -> None:
+        """A value arrives at a sink, in this function or in one it calls."""
+        solver = self.solver
+        traces, unk = V.flatten(value)
+        scope = self.program.scope(frame.fn.id)
+        keep: dict = {}
+        for t in traces.values():
+            if sink.kind in t.clean or "*" in t.clean:
+                continue
+            if t.src[0] == "s":
+                if solver.collect:
+                    self.emit(key, sink, file, line, t, doubts)
+            elif t.src[1] in scope:
+                V.add(keep, t)
+            else:
+                unk = unk or "a parameter of another function"
+        if keep:
+            old = frame.summary.records.get(key)
+            new = V.Val(keep)
+            if old is not None:
+                new = V.join(old[3], new)
+                doubts = doubts if len(doubts) <= len(old[4]) else old[4]
+            frame.summary.records[key] = (sink, file, line, new, doubts, report)
+        if unk and report and solver.collect:
+            solver.unknown_sites[key[:6]] = (sink, file, line)
+
+    def emit(self, key, sink, file, line, t, doubts) -> None:
+        all_doubts = set(t.doubts) | set(doubts)
+        steps = list(t.steps) + [(file, line, f"reaches `{sink.symbol}`")]
+        if any(project.is_review(self.model, f) for f in {s[0] for s in steps} | {t.source[0]} if f in self.model.ir):
+            all_doubts.add("part of the code was read by the simpler parser, which cannot prove a flow")
+        site = key[:6]
+        found = self.solver.sites.setdefault(site, {})
+        flow = Flow(sink, file, line, t.source, steps, not all_doubts, sorted(all_doubts))
+        old = found.get(t.source)
+        if old is None or (len(flow.doubts), len(flow.steps)) < (len(old.doubts), len(old.steps)):
+            found[t.source] = flow
+
+    def finish(self) -> None:
+        """Parameters that reach a sink in a function no caller of which was followed."""
+        solver = self.solver
+        for fid, summary in solver.summaries.items():
+            if fid in solver.called or fid in solver.entries:
+                continue
+            rel, fn = self.program.functions[fid]
+            for key, (sink, file, line, value, doubts, report) in summary.records.items():
+                for t in value.traces.values():
+                    if t.src[0] != "p" or t.src[1] != fid or sink.kind in t.clean or "*" in t.clean:
+                        continue
+                    name = fn.params[t.src[2]].name if t.src[2] < len(fn.params) else None
+                    if name in _REQUEST_NAMES and t.path and t.path[0] in _REQUEST_PARTS:
+                        text = ".".join((name,) + t.path)
+                        why = f"this function is not known to handle a route; `{name}` is taken as a request from its name"
+                        got = t._replace(src=("s", text), source=(rel, fn.line, text), path=(),
+                                         doubts=t.doubts | {why},
+                                         steps=((rel, fn.line, f"request data read from `{text}`"),) + t.steps)
+                        self.emit(key, sink, file, line, got, doubts)
+                    elif report:
+                        solver.unknown_sites[key[:6]] = (sink, file, line)
+
+
+class _Elsewhere:
+    """A frame for reading an expression of the module body of another file."""
+
+    def __init__(self, program, rel, frame):
+        self.rel = rel
+        self.fn = program.functions[program.top(rel)][1]
+        self.summary = frame.summary
+        self.thrown = []
+        self.depth = frame.depth
+        self.loops = frame.loops
+
+
+def _state():
+    from checks.jsengine.taint import State
+
+    return State()
+
+
+def _packaged(v: V.Val) -> bool:
+    return any(spec != "global" and not spec.startswith("module:") for spec, _ in v.syms)
+
+
+def _operators(v: V.Val, depth: int = 0) -> V.Val:
+    """What in a query filter can be an operator: objects, and any text the server runs (`$where`)."""
+    if v.obj is not None:
+        v = V.flat(v)
+    if v.fields is None:
+        traces = {k: t for k, t in v.traces.items() if t.shape != V.TEXT}
+        return V.Val(traces, v.unk)
+    out = [V.Val({k: t for k, t in v.traces.items() if t.shape != V.TEXT}, v.unk)]
+    for name, field in v.fields.items():
+        if name in ("$where", "$function", "$accumulator"):
+            out.append(V.flat(field))
+        elif depth < V.MAX_DEPTH:
+            out.append(_operators(field, depth + 1))
+    return V.join_all(out)
