@@ -656,3 +656,55 @@ def test_koa_html_on_some_path(tmp_path, js_mode, head, body, expected):
 ])
 def test_hono_html_on_some_path(tmp_path, js_mode, head, body, expected):
     _expect(_hono(tmp_path, head, body), "JS-XSS-001", expected, js_mode)
+
+
+# -- the type set through another name of the response ------------------------------
+
+@pytest.mark.parametrize("body,expected", [
+    ("const r = ctx.response;\nr.type = 'json';\nctx.body = '<b>' + ctx.query.n;", "review"),
+    ("const k = ctx;\nk.type = 'json';\nctx.body = '<b>' + ctx.query.n;", "review"),
+    ("const k = ctx;\nconst r = k.response;\nr.set('Content-Type', 'application/json');\n"
+     "ctx.body = '<b>' + ctx.query.n;", "review"),
+    ("const { response: r } = ctx;\nr.type = 'json';\nctx.body = '<b>' + ctx.query.n;", "review"),
+    ("let r;\nr = ctx.response;\nr.type = 'json';\nctx.body = '<b>' + ctx.query.n;", "review"),
+    ("const r = ctx.response;\nr.type = 'html';\nctx.body = 'Hi <b>' + ctx.query.n;", "review"),
+    ("const r = ctx.response;\nr.type = 'html';\nctx.body = '<b>' + ctx.query.n;", "certain"),
+    ("const r = ctx.response;\nr.set('x-a', '1');\nctx.body = '<b>' + ctx.query.n;", "certain"),
+])
+def test_koa_type_through_an_alias(tmp_path, js_mode, body, expected):
+    _expect(_koa(tmp_path, "", body), "JS-XSS-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("const r = res;\nr.type('json');\nres.send('<h1>' + req.query.n);", "review"),
+    ("const r = res;\nres.type('json');\nr.send('<h1>' + req.query.n);", "review"),
+    ("const r = res;\nr.setHeader('Content-Type', 'text/plain');\nres.end('<h1>' + req.query.n);", "review"),
+    ("const r = res;\nr.locals.type = 'x';\nr.send('<h1>' + req.query.n);", "certain"),
+])
+def test_express_type_through_an_alias(tmp_path, js_mode, body, expected):
+    _expect(_handler(tmp_path, body), "JS-XSS-001", expected, js_mode)
+
+
+def test_alias_type_in_express_middleware(tmp_path, js_mode):
+    head = "app.use((req, res, next) => { const r = res; r.type('json'); next(); });\n"
+    _expect(_handler(tmp_path, "res.send('<h1>' + req.query.n);", head=head), "JS-XSS-001", "review", js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("const r = reply;\nr.type('application/json');\nreply.type('text/html').send('<p>' + request.query.n);",
+     "review"),
+    ("const r = reply;\nr.type('text/html');\nreturn '<p>' + request.query.n;", "review"),
+    ("const r = reply;\nr.type('application/json');\nreturn '<p>' + request.query.n;", None),
+])
+def test_fastify_type_through_an_alias(tmp_path, js_mode, body, expected):
+    code = ("const fastify = require('fastify')();\nfastify.get('/a', async (request, reply) => {\n"
+            + body + "\n});\n")
+    _expect(_scan(tmp_path, {"server.js": code}, routes_fastify.discover), "JS-XSS-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("const h = c;\nh.header('Content-Type', 'application/json');\n" + _HONO_P, None),  # text either way
+    ("const h = c;\nh.header('Content-Type', 'text/html');\n" + _HONO_P, "review"),
+])
+def test_hono_type_through_an_alias(tmp_path, js_mode, body, expected):
+    _expect(_hono(tmp_path, "", body), "JS-XSS-001", expected, js_mode)

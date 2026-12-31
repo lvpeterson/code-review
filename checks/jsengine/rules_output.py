@@ -17,6 +17,7 @@ import re
 from typing import NamedTuple, Optional
 
 from checks.jsengine.bindings import origins, resolve_function
+from checks.jsengine.exprs import pattern_names
 from checks.jsengine.common import read_lines
 from checks.jsengine.findings import js_finding
 from checks.jsengine.ir import _walk, iter_calls, iter_exprs
@@ -617,6 +618,33 @@ def _type_set(scope: Scope, e: dict) -> Optional[str]:
 _DEEPEST = 2  # helpers of helpers
 
 
+def _aliases(fns: list, root: str = "") -> dict:
+    """{other name of a response: the name it was taken from}: `r = res`, `r = ctx.response`,
+    `const { response: r } = ctx`."""
+    pairs = []
+    for fn in fns:
+        for s in _walk(fn.body):
+            if s.get("k") == "var" and s.get("init") is not None:
+                value = render(_strip(s["init"]))
+                if s.get("name"):
+                    pairs.append((s["name"], value))
+                pairs += [(n.get("id"), f"{value}.{keys[0]}") for n, keys, _ in pattern_names(s.get("pattern"))
+                          if len(keys) == 1 and keys[0] in ("response", "res")]
+            elif s.get("k") == "assign" and (s.get("target") or {}).get("k") == "name":
+                pairs.append((s["target"].get("id"), render(_strip(s.get("value") or {}))))
+    known = _ANSWER_NAMES | ({root} if root else set())
+    out: dict = {}
+    grown = True
+    while grown:
+        grown = False
+        for name, value in pairs:
+            base, *rest = value.split(".")
+            if name not in out and name != base and base in known | set(out) and rest in ([], ["response"], ["res"]):
+                out[name] = base
+                grown = True
+    return out
+
+
 def _by_helper(model, file: str, fn, call: dict, roots: set, depth: int) -> list:
     """[(type, whether it is set on every path)] of a function that is given the response."""
     callee = call.get("callee") or {}
@@ -665,7 +693,8 @@ def _middleware_types(model) -> bool:
     cache = model.cache
     if "js_middleware_types" not in cache:
         cache["js_middleware_types"] = any(
-            any(x.kind != HTML_TYPE for x in _settings(model, rel, fn, _ANSWER_NAMES, _DEEPEST))
+            any(x.kind != HTML_TYPE
+                for x in _settings(model, rel, fn, _ANSWER_NAMES | set(_aliases([fn])), _DEEPEST))
             for rel in model.ir for fn in model.ir[rel].functions if any(p.name == "next" for p in fn.params))
     return cache["js_middleware_types"]
 
@@ -683,8 +712,8 @@ def _middleware_html(model) -> bool:
     cache = model.cache
     if "js_middleware_html" not in cache:
         cache["js_middleware_html"] = any(
-            any(x.kind != SAFE_TYPE for x in _settings(model, rel, fn, _ANSWER_NAMES | {fn.params[0].name},
-                                                      writes=True))
+            any(x.kind != SAFE_TYPE for x in _settings(model, rel, fn, _ANSWER_NAMES | {fn.params[0].name}
+                                                      | set(_aliases([fn])), writes=True))
             for rel in model.ir for fn in model.ir[rel].functions if fn.params and _middleware(model, fn))
     return cache["js_middleware_html"]
 
@@ -718,14 +747,50 @@ def _hook_types(model) -> bool:
                 return False
             where, hook = found
             roots = _ANSWER_NAMES | {p.name for p in hook.params[1:2] if p.name}
+            roots |= set(_aliases([hook]))
             return any(x.kind != SAFE_TYPE for x in _settings(model, where, hook, roots))
 
         cache["js_hook_types"] = any(sets(*h) for h in hooks)
     return cache["js_hook_types"]
 
 
+def _alias_types(model, flow, root: str) -> set:
+    """The types set through another name of the response than the one that sends."""
+    places = [(flow.file, flow.line)] + [(f, n) for f, n, text in flow.steps
+                                         if text.startswith("passed to ") and f in model.ir]
+    out: set = set()
+    for file, line in places:
+        fns = Scope(model, file, line).functions
+        aliases = _aliases(fns, root)
+        others = set(aliases) - ({root} if root else _ANSWER_NAMES)
+        if root in aliases:
+            others.add(aliases[root])
+        if not others:
+            continue
+        for fn in fns:
+            here = next((path for s, path, _ in _blocks(fn.body) if s.get("line") == line), ())
+            # not one whose branch leaves the function before the response is sent
+            out |= {x.kind for x in _settings(model, file, fn, others)
+                    if not (x.leaves and x.path and here[:len(x.path)] != x.path)}
+    return out
+
+
 def _response_type(model, flow, sink_expr: Optional[dict], root: str,
                    plain: bool = False) -> tuple[Optional[str], bool]:
+    """`_own_type`, made unknown when the response also gets a type through another name of it."""
+    kind, other = _own_type(model, flow, sink_expr, root, plain)
+    through = _alias_types(model, flow, root)
+    if not through or kind == SAFE_TYPE:
+        return kind, other
+    if through == {HTML_TYPE} and (kind == HTML_TYPE or kind is None and not plain):
+        return kind, other
+    if through == {SAFE_TYPE} and kind is None and plain:
+        return kind, other
+    return UNKNOWN_TYPE, other
+
+
+def _own_type(model, flow, sink_expr: Optional[dict], root: str,
+              plain: bool) -> tuple[Optional[str], bool]:
     """(the type set for the response at the sink, or None when none is set; whether middleware may set
     another one). `plain`: a string without a type is sent as text, so HTML on some path only is not the
     same as no type."""

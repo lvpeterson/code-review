@@ -542,7 +542,8 @@ Server code only.
   does not start with `<`, HTML set on some path, in a hook or in middleware is `REVIEW`), a Koa body that starts with `<`, Hono `c.html`, a `Response` with an HTML header. JSON,
   `text/plain`, redirects, files and objects (literals, whole `req.body`/`req.query`, database lookups on a
   model or `prisma`) are not reported. Only `res.type` and `ctx.response.type` are read as a type, not a
-  `type` kept deeper (`res.locals.type`). `write`/`end` with no type, and a type that cannot be read, are
+  `type` kept deeper (`res.locals.type`). A type set through another name of the response
+  (`const r = ctx.response`) is not trusted: the finding is `REVIEW`. `write`/`end` with no type, and a type that cannot be read, are
   `REVIEW`. JSX, Hono's `html` tag, `escape-html`, `he`, `lodash.escape`, `validator.escape`, DOMPurify,
   `sanitize-html`, `xss` and `encodeURIComponent` count as escaping (wherever the value is then put). A
   function of the project that uses `replace` counts only when it surely replaces every `<` with its entity:
