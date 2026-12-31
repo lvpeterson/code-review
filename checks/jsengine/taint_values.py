@@ -14,8 +14,6 @@ MAX_FIELDS = 40
 MAX_DEPTH = 4
 MAX_WEIGHT = 150  # traces and properties in one value; a heavier one is made coarser
 
-HANDED_WEIGHT = 30  # the same for what a function stores elsewhere, on its way to the callers of its callers
-
 ANY, STRMAP, TEXT = "any", "strmap", "text"  # shape: anything | object of strings | a string
 NOT_LITERAL = object()
 

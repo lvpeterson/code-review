@@ -883,7 +883,6 @@ def test_merged_values_keep_what_reaches_a_sink(tmp_path, js_mode):
 
 def test_too_much_joining_leaves_a_gap(tmp_path, js_mode, monkeypatch):
     monkeypatch.setattr(taint, "JOIN_BUDGET", 50)
-    monkeypatch.setattr(taint, "JOINS_EACH", 0)
     model = _model(tmp_path, {"app.js": _constraints(20)})
     taint.flows(model, routes_express.discover(model)[0], SINKS, sanitizers=SANITIZERS, models=MODELS)
     assert taint.gaps(model)

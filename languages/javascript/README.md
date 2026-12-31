@@ -496,6 +496,11 @@ A finding is certain only when the source, each step and the sink are proven. Ot
 and names the doubt. For SQL, commands and code, a value that is neither a constant nor traced to a
 request is also listed, as `REVIEW`. Without Node everything is `REVIEW`.
 
+On a very large app, with thousands of functions that call each other, the analysis can reach its work
+limit. What was found until then is reported, and each function that was not followed to the end is listed
+as an analysis gap: a flow through it may be missing. Where functions call each other in circles, details
+of large objects are given up after a while, which can make a certain finding `REVIEW`.
+
 Not covered: libraries that are not in the tables, Prisma filter objects, Redis, the name of a view given
 to `render`, and validation by schema libraries other than a direct `zod` number or string.
 

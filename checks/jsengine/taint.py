@@ -26,7 +26,7 @@ MAX_WALKS = 40  # walks of one function before the fixed point gives up on it
 COARSE_WALKS = 10  # after so many its values are kept less precise, so that they settle
 NODE_BUDGET = 4_000_000  # expressions and statements evaluated for one project; more for a very large one
 JOIN_BUDGET = 40_000_000  # traces joined, whatever the number of nodes
-NODES_EACH, JOINS_EACH = 400, 4_000  # and this much for each function, where that is more
+NODES_EACH = 400  # and this many for each function, where that is more
 MAX_EXPR_DEPTH = 120
 MAX_FLOWS_PER_SITE = 20
 _TURNS = {1: 6, 2: 2}  # walks of a loop body, by how deeply it is nested
@@ -122,8 +122,7 @@ class Solver:
         self.walks: dict = {}  # function id -> how often the fixed point walked it
         functions = len(self.program.functions)
         self.node_limit = max(NODE_BUDGET, NODES_EACH * functions)
-        self.join_budget = max(JOIN_BUDGET, JOINS_EACH * functions)
-        self.join_limit = V.Work.done + self.join_budget
+        self.join_limit = V.Work.done + JOIN_BUDGET
         self.queue: list = []  # positions in `order`
         self.queued: set = set()
         self.order = self.program.order()
@@ -177,7 +176,7 @@ class Solver:
             if not self.collect:  # what is known so far is still reported
                 self.collect = True
                 self.nodes = -self.node_limit // 4
-                self.join_limit = V.Work.done + self.join_budget // 4
+                self.join_limit = V.Work.done + JOIN_BUDGET // 4
                 try:
                     for fid in order:
                         self.walk(fid)
