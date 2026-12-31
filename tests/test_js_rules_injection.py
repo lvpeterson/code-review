@@ -388,3 +388,17 @@ def test_sql_text_given_to_an_unknown_package(tmp_path, js_mode):
     f, = _scan(tmp_path / "built", setup, "await db.query('select * from t where id = ' + req.query.id);")
     assert f.confidence == "REVIEW" and "request data" in f.title
     assert not _scan(tmp_path / "bound", setup, "await db.query('select * from t where id = $1', [req.query.id]);")
+
+
+def test_untraced_values_in_test_code_are_one_finding(tmp_path, js_mode):
+    built = _LIBS["pg"] + "\nmodule.exports = (t) => db.query('select * from ' + t);\n"
+    traced = _APP + _LIBS["pg"] + "\napp.get('/b', async (req, res) => { await db.query('select ' + req.query.a); });\n"
+    model = _model(tmp_path, {
+        "a.js": _APP + "const used = require('./used.test');\napp.get('/a', (req, res) => { used(lookup()); res.json({}); });\n",
+        "used.test.js": built, "store.js": built, "test/one.test.js": built, "test/two.test.js": built,
+        "test/app.test.js": traced})
+    routes, _ = routes_express.discover(model)
+    found = rules_injection.check(model, routes)
+    assert sorted(f.file for f in found if "not traced" in f.title) == ["store.js", "test/one.test.js", "used.test.js"]
+    assert "test/two.test.js:" in next(f for f in found if f.file == "test/one.test.js").description
+    assert [f.file for f in found if "request data" in f.title] == ["test/app.test.js"]
