@@ -1454,6 +1454,17 @@ def test_a_field_the_code_also_writes_is_not_said_to_be_the_clients(tmp_path, js
     assert "can then set" not in found.description, found.description
 
 
+def test_the_other_write_of_a_route_is_named(tmp_path, js_mode):
+    body = ("await Order.create(req.body);\nconst data = { ...req.body.profile };\n"
+            "if (!data.role) data.role = 'user';\nawait User.create(data);")
+    found = _expect(_express(tmp_path, _route(body, "post", path="/me")), "JS-AUTHZ-005", "review", js_mode)
+    where = "The route also writes request data to a record at server.js:"
+    assert where in found.description, found.description
+    one = _expect(_express(tmp_path / "one", _route("await User.create(req.body);", "post", path="/me")),
+                  "JS-AUTHZ-005", "review", js_mode)
+    assert "also writes" not in one.description, one.description
+
+
 # -- the one note for routes behind a role check ----------------------------------
 
 _ADMIN = "function admin(req, res, next) { if (req.user.role !== 'admin') return res.sendStatus(403); next(); }\n"

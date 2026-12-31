@@ -599,8 +599,10 @@ Access to single records (`checks/jsengine/rules_records.py` and its `_common`, 
 - **JS-AUTHZ-005** mass assignment: the request body or query, a spread of it, a part of it that holds an
   object (`req.body.user`, `const { data } = await req.json()`), or a loop that copies it field by field
   is written to a record. Every finding is `REVIEW`: what keeps a field out may stand where it is not seen.
-  `high` where the model declares a privileged field that the code was not seen to set itself; check whether
-  the client can set it. Also reported: a schema with no field that gives a right or names an owner; a privileged field (`role`,
+  `high` where the request object goes in as a whole and the model declares a privileged field that the code
+  was not seen to set itself; check whether the client can set it. A loop that copies field by field and a
+  field taken by name are `medium`. One finding for each route, on its most serious write; the text names the
+  others. Also reported: a schema with no field that gives a right or names an owner; a privileged field (`role`,
   `isAdmin`, ...) that the code sets itself on every path before the write (on the body, a copy or the
   record, also with `set` or `Object.assign`), which the text then does not list as the client's; a
   privileged field written only on some paths or from its own value (a default); a call that is given what is

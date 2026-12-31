@@ -764,8 +764,10 @@ def _copied(code: Code, entry: Entry, where: Where) -> list:
 
 def _mass_findings(model, found: list) -> list:
     best: dict = {}
+    places: dict = {}  # route -> where the request is written to a record
     for item in found:
         key = _route_key(item[4])
+        places.setdefault(key, set()).add((item[2], item[3]))
         if key not in best or (item[1] == "high", item[0]) > (best[key][1] == "high", best[key][0]):
             best[key] = item
     sites: dict = {}
@@ -776,6 +778,9 @@ def _mass_findings(model, found: list) -> list:
         _, severity, _, _, route, text = max(items, key=lambda x: (x[1] == "high", x[0]))
         if len(items) > 1:
             text += f" {len(items) - 1} other routes write here too."
+        if also := sorted(places[_route_key(route)] - {(file, line)}):
+            text += " The route also writes request data to a record at " \
+                    + ", ".join(f"{f}:{at}" for f, at in also[:3]) + (", ..." if len(also) > 3 else "") + "."
         out.append(js_finding(
             MASS_RULE, severity, "Mass assignment: the request object is written to a record", text, file, line,
             model=model, route=route, api_surface=bool(route.meta.get("api_surface")),
