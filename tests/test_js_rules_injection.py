@@ -729,3 +729,11 @@ def test_a_slice_of_a_list_of_handlers_is_not_quiet(tmp_path, js_mode, call):
 ])
 def test_a_slice_of_a_list_of_data(tmp_path, js_mode, body, want):
     _judged(tmp_path, js_mode, "", body, want)
+
+
+@pytest.mark.parametrize("run", [
+    "function run(o) { for (const [k, v] of Object.entries(o)) exec(v.join(' ')); }",
+    "function run(o) { Object.entries(o).forEach(([k, v]) => exec(v.join(' '))); }",
+])
+def test_unpacking_what_was_made_of_a_parameter_stays_certain(tmp_path, js_mode, run):
+    _judged(tmp_path, js_mode, run, "run({ c: [req.query.a, 'now'] });", "JS-INJ-003")

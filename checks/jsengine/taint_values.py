@@ -275,7 +275,8 @@ def _one_of(traces: dict, mark: str = "*") -> dict:
     out: dict = {}
     for t in traces.values():
         if t.src[0] == "p" and len(t.path) < MAX_PATH and t.shape not in (TEXT, STRMAP):
-            t = t._replace(path=t.path + (mark,))
+            # in an element of an element, positions are those of the values, not of a list that was handed on
+            t = t._replace(path=t.path + ("*" if mark == "?" and "*" in t.path else mark,))
         elif t.whole:
             t = t._replace(whole=False)
         add(out, t)
