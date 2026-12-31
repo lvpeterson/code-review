@@ -44,8 +44,6 @@ _COPIES = {"clone", "cloneDeep", "pick", "omit", "merge", "assign", "defaults", 
 # methods whose name alone says that they take SQL text: reported on an object that is not traced, too
 _TELLING = {"$queryRawUnsafe", "$executeRawUnsafe", "whereRaw", "andWhereRaw", "orWhereRaw", "orderByRaw",
             "groupByRaw", "havingRaw", "orHavingRaw", "joinRaw", "fromRaw"}
-# how many arguments a rest parameter that is spread again is followed for
-_SPREAD = 8
 # methods that move the elements of a list to other positions
 _MOVES = {"shift", "unshift", "splice", "reverse", "sort", "toSorted", "toReversed", "toSpliced"}
 _UNPLACED = V.UNPLACED
@@ -345,6 +343,8 @@ class Calls:
                 at = len(out) if at is None else at
                 out.append(V.elements(value))
             else:
+                if at is None:
+                    at = len(out) + V.SPREAD  # from here on the positions are not told apart
                 out += placed
         return [self.solver.poisoned(state, v) for v in out], at
 
@@ -364,7 +364,8 @@ class Calls:
         if param is None or not param.rest or param.name != node.get("id") \
                 or self.program.writes(src[1], param.name) > 1:
             return None
-        return [V.member(v, str(k)) for k in range(_SPREAD)]
+        # and, last, whatever there is after them
+        return [V.member(v, str(k)) for k in range(V.SPREAD)] + [_unplaced(V.after_spread(v))]
 
     def call(self, frame, state, e) -> V.Val:
         solver = self.solver
@@ -416,6 +417,8 @@ class Calls:
                     rest = self.positions(frame, args_in[1], args[1])
                     if rest is None:  # the list is made of anything: its parameters are not told apart
                         rest = [_unplaced(V.elements(args[1]))] * 6
+                    else:
+                        at = V.SPREAD
             fnv, args, recv, prop = recv, rest, None, None
         elif prop == "bind" and recv is not None and recv.funcs | recv.syms:
             return recv
@@ -1009,7 +1012,7 @@ class Calls:
                         continue
                     name = fn.params[t.src[2]].name if t.src[2] < len(fn.params) else None
                     if name in _REQUEST_NAMES and t.path and t.path[0] in _REQUEST_PARTS:
-                        text = ".".join((name,) + t.path).replace("?", "*")
+                        text = ".".join((name,) + t.path).replace("?", "*").replace("+", "*")
                         why = f"this function is not known to handle a route; `{name}` is taken as a request from its name"
                         got = t._replace(src=("s", text), source=(rel, fn.line, text), path=(),
                                          doubts=t.doubts | {why},

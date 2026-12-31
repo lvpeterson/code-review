@@ -227,6 +227,7 @@ def member(v: Val, name: str) -> Val:
     return join(got, extra) if extra is not None else got
 
 
+SPREAD = 8  # how many arguments of a rest parameter that is spread again are handed on by position
 UNPLACED = "which argument the spread hands on is not followed"
 
 
@@ -242,6 +243,17 @@ def any_one(v: Val) -> Val:
         got = doubt(got, UNPLACED)
     if not v.closed:
         got = join(got, Val(_one_of(v.traces, "?"), v.unk))
+    return got
+
+
+def after_spread(v: Val) -> Val:
+    """What the list `v` holds after the positions that a spread hands on one by one; of a parameter the
+    caller is asked the same (`+` in the path)."""
+    if v.fields is None:
+        return Val(_one_of(v.traces, "+"), v.unk)
+    got = join_all(f for k, f in v.fields.items() if k == "*" or k.isdigit() and int(k) >= SPREAD)
+    if not v.closed:
+        got = join(got, Val(_one_of(v.traces, "+"), v.unk))
     return got
 
 
@@ -399,7 +411,8 @@ def substitute(v: Val, fid: str, args: list, depth: int = 0, pick=lambda a, whol
     def arg(t):
         a = args[t.src[2]] if t.src[2] < len(args) else CONST
         for name in t.path:
-            a = elements(a) if name == "*" else any_one(a) if name == "?" else member(a, name)
+            a = (elements(a) if name == "*" else any_one(a) if name == "?"
+                 else after_spread(a) if name == "+" else member(a, name))
         return pick(a, t.whole and t.shape == ANY)
 
     if len(v.traces) == 1 and v.fields is None and v.unk is None:

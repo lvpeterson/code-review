@@ -644,3 +644,40 @@ def test_a_list_parameter_that_is_unpacked(tmp_path, js_mode, run):
     _judged(tmp_path / "text", js_mode, run, f"run([{_BUILT}]);", "JS-INJ-001")
     # request data taken from a list of its own is as certain as before
     _judged(tmp_path / "request", js_mode, run, "run(req.body.list);", "JS-INJ-001")
+
+
+_NINE = "'log', '--oneline', '--graph', '--all', '--stat', '-n', '5', '--', req.query.path"
+_EIGHT = "'log', '--oneline', '--graph', '--all', '--stat', '-n', '--', req.query.path"
+_GIT = {
+    "rest": "const git = (...a) => run('git', ...a);",
+    "apply": "function git(...a) { return run.apply(null, a); }",
+    "call": "function git(...a) { return run.call(null, ...a); }",
+    "twice": "const mid = (...m) => run('git', ...m);\nconst git = (...a) => mid('-C', ...a);",
+}
+
+
+@pytest.mark.parametrize("kind", _GIT)
+def test_arguments_after_the_eighth_are_handed_on(tmp_path, js_mode, kind):
+    setup = "function run(...p) { exec(p.join(' ')); }\n" + _GIT[kind]
+    _judged(tmp_path / "nine", js_mode, setup, f"git({_NINE});", "REVIEW")
+    f = _scan(tmp_path / "eight", _HELPED + setup, f"git({_EIGHT});")
+    assert f and all("request data" in x.title for x in f)
+    assert not _scan(tmp_path / "fixed", _HELPED + setup,
+                     "git('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j');")
+
+
+@pytest.mark.parametrize("last", ["j", "k"])
+def test_a_named_parameter_after_the_eighth(tmp_path, js_mode, last):
+    setup = ("function run(a, b, c, d, e, f, g, h, i, j, k) { exec(" + last + "); }\n"
+             "const git = (...all) => run(...all);")
+    given = "'1', '2', '3', '4', '5', '6', '7', '8', '9', req.query.p, req.query.q"
+    _judged(tmp_path, js_mode, setup, f"git({given});", "REVIEW")
+
+
+@pytest.mark.parametrize("run", [
+    "const run = (...args) => send(...args);",
+    "const run = (...args) => send.apply(null, args);",
+])
+def test_bound_values_stay_quiet_behind_a_spread_of_a_spread(tmp_path, js_mode, run):
+    setup = "function send(...a) { db.query(a[0], a[1]); }\n" + run
+    _judged(tmp_path, js_mode, setup, f"run({_BOUND});", None)
