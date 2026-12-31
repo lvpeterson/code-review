@@ -233,6 +233,7 @@ class Where:
 
     def __init__(self, code: Code, handler, fns: list):
         self.code, self.handler, self.fns = code, handler, fns
+        self.seen: dict = {}  # (what, function, name) -> answer, so a name that feeds itself is read once
         self.callers: dict = {}  # fid -> [(function, call)]
         for fn in fns:
             for c in iter_calls(fn):
@@ -244,6 +245,14 @@ class Where:
         """[(function, expr)] given for parameter `index` of `fn` on this route."""
         return [(caller, call["args"][index]) for caller, call in self.callers.get(fn.id, ())
                 if index < len(call.get("args") or [])]
+
+    def once(self, what: str, fn, name: str, default, answer):
+        """`answer()` for one name of one function; `default` while it is being worked out."""
+        key = (what, fn.id, name)
+        if key not in self.seen:
+            self.seen[key] = default
+            self.seen[key] = answer()
+        return self.seen[key]
 
     def request_path(self, fn, e, depth=0) -> Optional[tuple]:
         """The part of the request `e` reads, as names (`("body", "id")`); () is the request itself."""
@@ -270,6 +279,9 @@ class Where:
             return None
         if k != "name":
             return None
+        return self.once("path", fn, e.get("id"), None, lambda: self._named_path(fn, e, depth))
+
+    def _named_path(self, fn, e, depth) -> Optional[tuple]:
         found = self.code.lookup(fn, e.get("id"))
         if found is None:
             return () if e.get("id") in _REQUEST_ROOTS else None
@@ -357,6 +369,9 @@ class Where:
             return bool(args) and self.is_user(fn, args[0], depth + 1)
         if k != "name":
             return False
+        return self.once("user", fn, e.get("id"), False, lambda: self._named_user(fn, e, depth))
+
+    def _named_user(self, fn, e, depth) -> bool:
         found = self.code.lookup(fn, e.get("id"))
         if found is None:
             return False
@@ -1273,6 +1288,7 @@ def _worst(found: list) -> Optional[tuple]:
 class Mass:
     def __init__(self, code: Code, where: Where, entry: Entry):
         self.code, self.where, self.entry = code, where, entry
+        self.seen: dict = {}  # (function, name) -> kind
 
     def kind(self, fn, e, depth=0) -> Optional[tuple]:
         """("whole"|"filtered", why) of a value that is written; None when its keys are chosen by the code."""
@@ -1314,6 +1330,14 @@ class Mass:
             return self._call(fn, e, depth)
         if k != "name":
             return None
+        key = (fn.id, e.get("id"))
+        if key not in self.seen:
+            self.seen[key] = None  # while it is being worked out
+            self.seen[key] = self._named(fn, e, depth)
+        return self.seen[key]
+
+    def _named(self, fn, e, depth) -> Optional[tuple]:
+        code, where = self.code, self.where
         found = code.lookup(fn, e.get("id"))
         if found is None:
             return None
@@ -1336,7 +1360,8 @@ class Mass:
 
     @staticmethod
     def _object_name(name) -> bool:
-        return str(name) in ("data", "user", "profile", "update", "updates", "payload", "attributes", "fields")
+        return str(name) in ("data", "user", "profile", "update", "updates", "payload", "attributes", "fields",
+                             "users", "items", "records", "rows", "entries")
 
     def _call(self, fn, e, depth) -> Optional[tuple]:
         code = self.code

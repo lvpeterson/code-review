@@ -405,3 +405,10 @@ def test_models_or_model_is_one_model(tmp_path, js_mode):
 def test_reading_a_parameter_is_no_param_callback(tmp_path, js_mode):
     code = _route("await Order.findByIdAndDelete(req.param('id', 0));")
     _expect(_express(tmp_path, code), "JS-AUTHZ-004", "certain", js_mode)
+
+
+def test_a_name_that_feeds_itself_ends(tmp_path, js_mode):
+    steps = "".join(f"q = wrap(q, q.a{n}, q);\n" for n in range(40))
+    code = _route("let q = req.query;\n" + steps + "await Order.findByIdAndDelete(req.params.id, q);\n"
+                  "await Order.create(q);")
+    _expect(_express(tmp_path, code), "JS-AUTHZ-004", "certain", js_mode)
