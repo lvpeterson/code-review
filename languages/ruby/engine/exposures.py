@@ -1,14 +1,14 @@
 """decent_exposure: what an `expose` declares, read as a method of the class or concern that declares it.
 
 A block or lambda is the method's body. A bare `expose :post` is a stored record of the model (or what its
-`post_params` build). Whatever cannot be read is a gap and is never certain, and nor is a name the controller also
-assigns with `self.name =`."""
+`post_params` build). Whatever cannot be read is a gap. Never certain: that, a name the controller also assigns with
+`self.name =`, two `expose`s of one name, and any `expose` in a project without the gem."""
 from __future__ import annotations
 
 from dataclasses import replace
 
 from languages.ruby.engine.ir import Expr, MethodIR, Stmt
-from languages.ruby.engine.libraries import EXPOSES, controller_class
+from languages.ruby.engine.libraries import EXPOSES, controller_class, gems
 from languages.ruby.engine.mass_flow import _is_model
 from languages.ruby.engine.taint_values import weaken
 
@@ -106,16 +106,19 @@ def _writable(cls: str, name: str, body: list, file: str, line: int) -> tuple[li
     return [Stmt("if", line, cond=held, then=[Stmt("return", line, expr=held)]), *body], writer
 
 
-def _doubt(project) -> set:
-    return project.cache.setdefault("rb_exposed_doubt", set())
+def _doubt(project) -> dict:
+    """(file, line, name) of a doubtful `expose` -> why its own sinks are doubtful too, or ""."""
+    return project.cache.setdefault("rb_exposed_doubt", {})
 
 
 def doubted(project, result):
-    """`result`, its value never certain where the method that ran is a doubtful `expose`."""
+    """`result`, never certain where the method that ran is a doubtful `expose`."""
     m = result.method
-    if m is None or (m.file, m.line, m.name) not in _doubt(project):
+    why = None if m is None else _doubt(project).get((m.file, m.line, m.name))
+    if why is None:
         return result
-    return replace(result, ret=weaken(result.ret))
+    hits = [replace(h, review=True, why=h.why or why) for h in result.hits] if why else result.hits
+    return replace(result, ret=weaken(result.ret), hits=hits)
 
 
 def exposes(stmts: list) -> list:
@@ -132,6 +135,7 @@ def define(project, members, cls: str, d) -> None:
         stmts += d.body
     found = exposes(stmts)
     written = _assigned(project, cls) if found else set()
+    unsure = "" if not found or "decent_exposure" in gems(project) else "`expose` may not be decent_exposure's here"
     for e in found:
         name = _literal(e.args[0]) if e.args else ""
         if not name:
@@ -156,17 +160,24 @@ def define(project, members, cls: str, d) -> None:
             project.gap(d.file, e.line, f"taint: `expose :{name}`: {why} is not read; what it holds may not be "
                                         "followed")
         if name in members.inst:
+            if name in members.exposed:     # Ruby takes the last one; both are judged, neither is certain
+                first = members.inst[name][0]
+                either = Stmt("if", e.line, cond=Expr("other", e.line, value="which_expose"), then=first.body,
+                              orelse=body)
+                members.inst[name] = [replace(first, body=[either])]
+                members.made.add(name)
+                _doubt(project)[first.file, first.line, name] = "two `expose`s declare this name"
             continue
         if name in written:
             body, writer = _writable(cls, name, body, d.file, e.line)
             members.inst.setdefault(name + "=", [writer])
-            _doubt(project).add((d.file, e.line, name))
+            _doubt(project)[d.file, e.line, name] = ""
         members.inst[name] = [MethodIR(cls, name, False, [], body, d.file, e.line,
                                        block.end_line if block is not None else e.line, "public", d.partial)]
         members.exposed.add(name)
-        if why:
+        if why or unsure:
             members.made.add(name)      # a call of it is never certain
-            _doubt(project).add((d.file, e.line, name))
+            _doubt(project)[d.file, e.line, name] = unsure
 
 
 def method(project, cls: str | None, name: str):

@@ -46,3 +46,11 @@ def test_a_clear_use_gives_one_note(tmp_path, name, files):
 def test_grapes_own_expose_is_not_decent_exposure(tmp_path):
     body = "class PostEntity < Grape::Entity\n  expose :title\nend\n"
     assert counts(notes(tmp_path, {"app/entities/post_entity.rb": body})) == NONE
+
+
+def test_without_the_gem_the_note_does_not_say_the_library_is_used(tmp_path):
+    body = "class PostsController < ApplicationController\n  expose(:tag) { 1 }\n  def show\n  end\nend\n"
+    (note,) = notes(tmp_path, {CTL: body})["decent_exposure"]
+    assert "no decent_exposure gem" in note and "never certain" in note
+    (note,) = notes(tmp_path, {CTL: body}, ("decent_exposure",))["decent_exposure"]
+    assert "no decent_exposure gem" not in note

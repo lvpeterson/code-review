@@ -16,6 +16,7 @@ FORMS = {
 
 
 GEM = {"Gemfile": "gem 'decent_exposure'\n"}
+NO_GEM = {"Gemfile": "gem 'rails'\n"}
 
 
 def run(tmp_path, head, body="", files=None, extra=""):
@@ -191,3 +192,40 @@ def test_another_name_assigned_changes_nothing(tmp_path, body):
 def test_an_assignment_in_an_unrelated_class_changes_nothing(tmp_path):
     model = {"app/models/post.rb": "class Post < ApplicationRecord\n  def a\n    self.u = 1\n  end\nend\n"}
     assert found(tmp_path, "  expose(:u) { params[:u] }", "    system(u)", files=model) == [("RB-INJ-002", None)]
+
+
+@pytest.mark.parametrize("files", [{}, {VIEW: "<%= raw u %>"}], ids=["action", "view"])
+def test_without_the_gem_nothing_is_certain(tmp_path, files):
+    got = found(tmp_path, "  expose(:u) { params[:u] }", "" if files else "    system(u)", files={**NO_GEM, **files})
+    assert got == [("RB-XSS-001" if files else "RB-INJ-002", "REVIEW")]
+
+
+def test_without_the_gem_a_sink_inside_the_block_is_review(tmp_path):
+    got = found(tmp_path, "  before_action :check\n  expose(:u) { system(params[:u]) }\n  def check\n    u\n  end",
+                files=NO_GEM)
+    assert got == [("RB-INJ-002", "REVIEW")]
+
+
+@pytest.mark.parametrize("first, last", [("params[:u]", "'x'"), ("'x'", "params[:u]")], ids=["first", "last"])
+@pytest.mark.parametrize("files", [{}, {VIEW: "<%= raw u %>"}], ids=["action", "view"])
+def test_two_exposes_of_one_name_are_both_judged_as_review(tmp_path, first, last, files):
+    head = f"  expose(:u) {{ {first} }}\n  expose(:u) {{ {last} }}"
+    got = found(tmp_path, head, "" if files else "    system(u)", files=files)
+    assert got == [("RB-XSS-001" if files else "RB-INJ-002", "REVIEW")]
+
+
+def test_two_harmless_exposes_of_one_name_are_quiet(tmp_path):
+    assert found(tmp_path, "  expose(:u) { 'x' }\n  expose(:u) { 'y' }", "    system(u)") == []
+
+
+def test_the_same_name_in_a_parent_is_overridden(tmp_path):
+    base = {"app/controllers/base_controller.rb":
+            "class BaseController < ApplicationController\n  expose(:u) { 'x' }\nend\n"}
+    eng = engine(tmp_path, {**GEM, "config/routes.rb": routes(SHOW), **base,
+                            CTL: controller("    system(u)", head="  expose(:u) { params[:u] }", sup="BaseController")})
+    assert verdicts(taint_of(eng)) == [("RB-INJ-002", None)]
+
+
+def test_an_unread_option_is_review_in_a_view(tmp_path):
+    got = found(tmp_path, "  expose(:u, scope: -> { Post }) { params[:u] }", files={VIEW: "<%= raw u %>"})
+    assert got == [("RB-XSS-001", "REVIEW")]

@@ -805,7 +805,8 @@ controller, a parent or a concern, are read as a helper method of the controller
 views call it. A bare `expose :post` is a stored record of the model (`expose :posts`: its records); where the project
 defines `post_params`, also what those build (REVIEW). With any other option, argument or block parameter, a call of it is
 never certain and a gap names it; so is a name that is not literal, or a bare one with no model. Ownership of the record a
-bare `expose` looks up is not judged. A name that is also set with `self.u =` is read back and never certain.
+bare `expose` looks up is not judged. A name that is also set with `self.u =` is read back and never certain. Nor is a name exposed twice in one class, or any
+`expose` in a project whose Gemfile and lockfile do not name `decent_exposure`.
 
 **Devise path hooks.** With `devise` in the project, every value returned by `after_sign_in_path_for`,
 `after_sign_out_path_for`, `after_sign_up_path_for`, `after_inactive_sign_up_path_for`, `after_update_path_for`,

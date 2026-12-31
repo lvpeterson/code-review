@@ -15,6 +15,10 @@ _NOTES = {
 }
 
 
+_NO_GEM = ("`expose` with no decent_exposure gem in the Gemfile or lockfile: it may be a macro of the project's own, "
+           "so what it declares is never certain: check those by hand")
+
+
 def gems(project) -> frozenset:
     """Every gem a Gemfile or lockfile of the project names."""
     if "rb_gem_names" not in project.cache:
@@ -63,4 +67,6 @@ def library_notes(project) -> None:
                                   ("Draper", "draper")) if gem in named}
     for lib, text in _NOTES.items():
         if lib in used:
+            if lib == "decent_exposure" and lib not in named:
+                text = _NO_GEM
             project.gap(".", 1, f"ruby taint: {text}")
