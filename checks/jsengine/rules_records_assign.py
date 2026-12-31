@@ -485,6 +485,8 @@ def _mass(code, schemas, flow, fn, call, access, routes_of) -> list:
             unsettled = sorted(k for k in _touched(where, fn, call, access.data) - fixed if _PRIVILEGE.match(k))
             if unsettled:
                 certain = False
+                notes.append(f"{', '.join(unsettled)} is also written on some paths or from the client's own value, "
+                             "so what reaches the record was not shown")
             powers = sorted(f for f in schema.fields if _PRIVILEGE.match(f) and f not in fixed)
             owners = [f for f in schema.fields if _OWNER_FIELD.search(f) and f not in fixed]
             if powers:

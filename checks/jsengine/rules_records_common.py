@@ -1118,6 +1118,7 @@ class Entry:
         model = code.model
         self.guard_texts = [*(route.auth_decorators or [])]
         self.guard_shown = {}  # label -> the label with what it is given: `requireRole('seller')`
+        self.guard_given = {}  # a string a check is given -> its label
         fid = route.meta.get("handler_fid")
         self.handler = code.function(fid) if fid else None
         roots = [self.handler] if self.handler else []
@@ -1170,6 +1171,7 @@ class Entry:
     def _show(self, callee, args):
         given = [repr(a.get("v")) if a.get("k") == "str" else render(a) for a in args or []
                  if a.get("k") in ("str", "name", "member")]
+        self.guard_given.update({a.get("v"): render(callee) for a in args or [] if a.get("k") == "str"})
         if given:
             self.guard_shown[render(callee)] = f"{render(callee)}({', '.join(given)})"
 
@@ -1179,7 +1181,8 @@ class Entry:
         for t in self.guard_texts:
             if _GUARD_WORDS.search(t or ""):
                 name = t.split("(")[0]
-                found[name] = self.guard_shown.get(name) or t
+                name = self.guard_given.get(name, name)
+                found[name] = self.guard_shown.get(name) or (name if name != t.split("(")[0] else t)
         return " and ".join(f"`{shown}`" for shown in found.values())
 
 
