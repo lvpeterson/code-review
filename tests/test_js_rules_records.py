@@ -1,19 +1,27 @@
 """JS-AUTHZ-004, -005 and -006 from the source text. Both frontends; the degraded one gives REVIEW only."""
 import pytest
 
-from checks.jsengine import (auth, auth_nestjs, auth_nextjs, project, routes_express, routes_nestjs, routes_nextjs,
-                             rules_records)
+from checks.jsengine import project, routes_express, routes_nestjs, routes_nextjs, rules_records
 
-_HEAD = ("const express = require('express');\nconst passport = require('passport');\n"
+_HEAD = ("const express = require('express');\n"
          "const mongoose = require('mongoose');\nconst app = express();\napp.use(express.json());\n"
          "const userSchema = new mongoose.Schema({ name: String, email: String, password: String, role: String });\n"
          "const User = mongoose.model('User', userSchema);\n"
          "const Order = mongoose.model('Order', new mongoose.Schema({ owner: String, total: Number }));\n"
          "const Product = mongoose.model('Product', new mongoose.Schema({ title: String }));\n"
-         "const login = passport.authenticate('jwt', { session: false });\n")
+         "function login(req, res, next) {\n  if (!req.session.user) return res.sendStatus(401);\n"
+         "  req.user = req.session.user;\n  next();\n}\n")
 
 
-def _scan(tmp_path, files, discover=routes_express.discover, resolve=auth.resolve):
+def _login_state(model, route, context):
+    """What the authentication engine would record: the rules only read it."""
+    text = (model.root / route.source_file).read_text(encoding="utf-8")
+    line = text.splitlines()[route.line - 1]
+    protected = "login" in line or "Guard" in text or "getServerSession" in text
+    route.meta["auth"] = {"state": "protected" if protected else "unprotected", "source": "", "reasons": []}
+
+
+def _scan(tmp_path, files, discover=routes_express.discover, resolve=_login_state):
     for rel, text in files.items():
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -74,6 +82,19 @@ def _route(body, verb="delete", guard="login, ", path="/orders/:id"):
      "review"),
     ("const o = await Order.findById(req.params.id);\nif (!can(req.user, o)) return res.sendStatus(403);\n"
      "await o.deleteOne();", "review"),
+    # a check of something else does not tie this record
+    ("if (req.user === undefined) return res.end();\nawait Order.findByIdAndDelete(req.params.id);", "review"),
+    ("if (req.params.userId !== req.user.id) return res.end();\nawait Order.findByIdAndDelete(req.params.id);",
+     "review"),
+    ("const p = await Product.findById(req.params.pid);\nif (p.owner !== req.user.id) return res.end();\n"
+     "await Order.findByIdAndDelete(req.params.id);", "review"),
+    ("const m = await Product.findOne({ owner: req.user.id, _id: req.body.pid });\nif (!m) return res.end();\n"
+     "await Order.findByIdAndDelete(req.params.id);", "review"),
+    # tied through the record it belongs to, or inside the branch
+    ("const o = await Order.findById(req.params.id);\nconst p = await Product.findById(o.total);\n"
+     "if (p.owner !== req.user.id) return res.end();\nawait o.deleteOne();", None),
+    ("const o = await Order.findById(req.params.id);\nif (o.owner == req.user.id) {\n  await o.deleteOne();\n}\n"
+     "res.end();", None),
     # not an id from the request
     ("await Order.deleteMany({ total: 0 });", None),
     ("await User.findOne({ email: req.body.email });", None),
@@ -151,12 +172,12 @@ def test_a_crud_app_with_correct_checks_is_not_flooded(tmp_path, js_mode):
     ("const { Pool } = require('pg');\nconst pool = new Pool();\n",
      "await pool.query('DELETE FROM orders WHERE id = $1 AND user_id = $2', [req.params.id, req.user.id]);", None),
     ("const knex = require('knex')({ client: 'pg' });\n",
-     "await knex('orders').where({ id: req.params.id }).del();", "review"),
+     "await knex('orders').where({ id: req.params.id }).del();", "certain"),
     ("const knex = require('knex')({ client: 'pg' });\n",
      "await knex('orders').where('id', req.params.id).andWhere('user_id', req.user.id).del();", None),
     ("const { drizzle } = require('drizzle-orm/node-postgres');\nconst { eq, and } = require('drizzle-orm');\n"
      "const db = drizzle(url);\nconst { orders } = require('./schema');\n",
-     "await db.delete(orders).where(eq(orders.id, req.params.id));", "review"),
+     "await db.delete(orders).where(eq(orders.id, req.params.id));", "certain"),
     ("const { drizzle } = require('drizzle-orm/node-postgres');\nconst { eq, and } = require('drizzle-orm');\n"
      "const db = drizzle(url);\nconst { orders } = require('./schema');\n",
      "await db.delete(orders).where(and(eq(orders.id, req.params.id), eq(orders.userId, req.user.id)));", None),
@@ -196,7 +217,7 @@ def _nest(tmp_path, controller, service, extra=None):
         '"typeorm": "0.3.0"}}',
         **(extra or {}),
     }
-    return _scan(tmp_path, files, routes_nestjs.discover, auth_nestjs.resolve)
+    return _scan(tmp_path, files, routes_nestjs.discover)
 
 
 @pytest.mark.parametrize("controller,service,expected", [
@@ -232,7 +253,7 @@ def test_next_app_route(tmp_path, js_mode):
             "data: { title: body.title } });\n  return new Response(null);\n}\n")
     found = _scan(tmp_path, {"app/api/posts/[id]/route.js": code,
                              "package.json": '{"dependencies": {"next": "14.0.0"}}'},
-                  routes_nextjs.discover, auth_nextjs.resolve)
+                  routes_nextjs.discover)
     owned = [f for f in found if f.check_id == "JS-AUTHZ-004"]
     assert len(owned) == 1 and "DELETE" in owned[0].description, [f.description for f in found]
     assert not [f for f in found if f.check_id == "JS-AUTHZ-005"]
@@ -351,9 +372,10 @@ def test_exposure_prisma(tmp_path, js_mode, query, expected):
 
 
 def test_exposure_without_a_schema(tmp_path, js_mode):
-    code = ("const { User, Widget } = require('./models');\n"
+    code = ("const express = require('express');\nconst { User, Widget } = require('./models');\n"
+            "const app = express();\n"
             + _route("res.json(await User.findByPk(req.params.id));", "get", path="/u/:id")
             + _route("res.json(await Widget.findByPk(req.params.id));", "get", path="/w/:id"))
-    found = [f for f in _express(tmp_path, code, {"models.js": "module.exports = load();\n"})
-             if f.check_id == "JS-AUTHZ-006"]
+    files = {"server.js": code, "models.js": "const { Sequelize } = require('sequelize');\nmodule.exports = load();\n"}
+    found = [f for f in _scan(tmp_path, files) if f.check_id == "JS-AUTHZ-006"]
     assert len(found) == 1 and found[0].confidence == "REVIEW", found

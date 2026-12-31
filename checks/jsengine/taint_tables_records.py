@@ -45,7 +45,9 @@ SINKS: tuple = tuple(
        for s in _sinks(p, _ORM)]
     + _sinks("npm:@prisma/client", _PRISMA)
     + _sinks("npm:knex", CHAINS | {"insert", "update"})
-    + _sinks("npm:drizzle-orm", {"where", "values", "set"})
+    + [s for p in ("", "/node-postgres", "/postgres-js", "/mysql2", "/better-sqlite3", "/neon-http",
+                   "/neon-serverless", "/planetscale-serverless", "/libsql", "/vercel-postgres", "/d1",
+                   "/bun-sqlite", "/pglite") for s in _sinks(f"npm:drizzle-orm{p}", {"where", "values", "set"})]
     + [s for p in ("npm:pg", "npm:mysql", "npm:mysql2", "npm:mysql2/promise", "npm:@neondatabase/serverless",
                    "npm:@vercel/postgres", "npm:mariadb") for s in _sinks(p, RAW)]
     + [Sink("global:Object.assign", (), RECORD, OWNERSHIP_RULE)])

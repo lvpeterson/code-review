@@ -55,6 +55,7 @@ _SENSITIVE_WORDS = {"password", "passwd", "pwd", "secret", "salt", "ssn", "mfa",
 _PRIVILEGE = re.compile(r"^(role|roles|isAdmin|is_admin|admin|permissions?|isSuperuser|isStaff|verified|"
                         r"isVerified|balance|credits)$")
 _LISTED = 6
+_ROLE_FIELD = re.compile(r"(?i)role|admin|type|permission|superuser|staff|level|group")
 
 
 def _sensitive(name: str) -> bool:
@@ -943,16 +944,58 @@ class Ties(NamedTuple):
     hidden: Optional[str]  # something on the way that may check, which was not read
 
 
-def _ties(code: Code, where: Where, entry: Entry) -> Ties:
+def _root_of(e) -> Optional[str]:
+    """The name a value is read from: `o.owner.toString()` and `String(o.owner)` are read from `o`."""
+    for _ in range(10):
+        if not isinstance(e, dict):
+            return None
+        k = e.get("k")
+        if k == "name":
+            return e.get("id")
+        if k == "member":
+            e = e.get("obj")
+        elif k == "await":
+            e = e.get("e")
+        elif k == "call" and (e.get("callee") or {}).get("k") == "member":
+            e = e["callee"].get("obj")
+        elif k == "call" and e.get("args"):
+            e = e["args"][0]
+        else:
+            return None
+    return None
+
+
+def _about(code: Code, where: Where, fn, other, keys: set) -> bool:
+    """Is `other` about the record the request names: the key itself, or a field of a record that was
+    not loaded by another id from the request?"""
+    read = where.client_read(fn, other)
+    if read is not None:
+        return read in keys
+    root = _root_of(other)
+    if root in (None, "undefined", "process", "config"):
+        return False
+    found = code.lookup(fn, root)
+    if not found or found[0] != "var":
+        return True
+    loaded = {got for value, _ in found[2] for d in _walk(value or {}) if d.get("k") in ("name", "member")
+              and (got := where.client_read(found[1], d))}
+    return not loaded or bool(loaded & keys)
+
+
+def _ties(code: Code, where: Where, entry: Entry, keys: set, limit: int) -> Ties:
     tied, role, unread, hidden, user_seen = [], None, None, None, False
+    # a login check reads the user too; only what the handler runs counts as looking at them
+    own = {fn.id for fn in code.reach([where.handler])}
     for fn in where.fns:
         returns_count = fn.id in entry.guard_fns or fn.id != where.handler.id
         for s in _walk(fn.body):
             k = s.get("k")
-            if k in ("name", "member", "call") and not user_seen and where.is_user(fn, s):
+            if k in ("name", "member", "call") and not user_seen and fn.id in own and where.is_user(fn, s):
                 user_seen = True
             cond = None
-            if k == "if" and (_leaves(s.get("then")) or _leaves(s.get("else"))):
+            # `if (mine) { change it }` limits the change as much as leaving does
+            if k == "if" and (_leaves(s.get("then")) or _leaves(s.get("else"))
+                              or any(d.get("k") == "call" and d.get("line") == limit for d in _walk(s.get("then")))):
                 cond = s.get("cond")
             elif k == "return" and returns_count:
                 cond = s.get("e")
@@ -969,11 +1012,12 @@ def _ties(code: Code, where: Where, entry: Entry) -> Ties:
                     lu, ru = where.is_user(lf, x), where.is_user(rf, y)
                     if lu == ru:
                         continue
-                    other = y if lu else x
+                    other, of = (y, rf) if lu else (x, lf)
                     kind = (other or {}).get("k")
-                    if kind in ("str", "num", "bool", "null") or kind == "member" and re.match(r"[A-Z]", render(other)):
-                        role = role or f"a check of the user at line {s.get('line')}"
-                    elif kind in ("name", "member", "call"):
+                    if kind in ("str", "num", "bool") or kind == "member" and re.match(r"[A-Z]", render(other)):
+                        if _ROLE_FIELD.search(render(x if lu else y)):
+                            role = role or f"a check of the user at line {s.get('line')}"
+                    elif kind in ("name", "member", "call") and _about(code, where, of, other, keys):
                         tied.append((fn, s.get("line", 0)))
         for c in iter_calls(fn):
             name = _method(c)
@@ -994,7 +1038,7 @@ def _ties(code: Code, where: Where, entry: Entry) -> Ties:
                 access = _access(code, fn, c)
                 if access and not access.alternative and any(where.is_user(f, v) for _, v, f in access.keys) \
                         and any(not where.is_user(f, v) and (v or {}).get("k") in ("member", "name")
-                                for _, v, f in access.keys):
+                                and _about(code, where, f, v, keys) for _, v, f in access.keys):
                     tied.append((fn, c.get("line", 0)))
     return Ties(tied, role, unread, user_seen, hidden)
 
@@ -1091,12 +1135,12 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping) -> lis
         if where.is_user(fn, receiver) or not access.alternative and any(
                 where.is_user(f, v) for _, v, f in access.keys):
             continue
-        ties = _ties(code, where, entry)
         op = access.op
         later = _written_later(fn, call) if op == "read" else None
         if later:
             op = later[0]
         limit = later[1] if later else call.get("line", 0) if op != "read" else 10 ** 9
+        ties = _ties(code, where, entry, {read for _, read in reads}, limit)
         if any(f.id != fn.id or line <= limit for f, line in ties.tied):
             continue
         route = entry.route
@@ -1118,8 +1162,9 @@ def _ownership(code, schemas, flow, fn, call, access, routes_of, scoping) -> lis
         elif state != "protected":
             notes.append("Whether the route needs a login could not be resolved (JS-AUTHZ-001)")
         only_id = len(access.keys) == 1 and not access.alternative
-        doubts = [d for d in flow.doubts if not (traced and ("is not traced" in d or "chain of calls" in d))]
-        certain = (op != "read" and state == "protected" and only_id and traced and not doubts and not role
+        # the sinks name a method on anything of the package, so a chain of calls is how they are all reached
+        doubts = [d for d in flow.doubts if "chain of calls" not in d and not (traced and "is not traced" in d)]
+        certain = (op != "read" and state == "protected" and only_id and not doubts and not role
                    and not ties.unread and not ties.user_seen and not ties.hidden and not scoping and not ties.tied)
         if not certain and not role:
             if ties.user_seen:
@@ -1179,6 +1224,7 @@ def _ownership_findings(model, items: list) -> list:
 # -- mass assignment --------------------------------------------------------------
 
 _WHOLE, _FILTERED = "whole", "filtered"
+_OPEN = "the schema lets unknown keys through"
 _PICKERS = {"pick", "pickBy", "matchedData", "only"}
 _DENIERS = {"omit", "omitBy", "without"}
 _KEEPERS = {"assign", "merge", "defaults", "cloneDeep", "clone", "freeze", "structuredClone", "create",
@@ -1203,6 +1249,11 @@ class Mass:
         k = e.get("k")
         if k in ("await", "spread"):
             return self.kind(fn, e.get("e"), depth + 1)
+        if k == "name" and (found := code.lookup(fn, e.get("id"))) and found[0] == "var":
+            for value, keys in found[2]:  # `const {password, ...rest} = req.body` names what is left out
+                if keys and keys[-1] is None and f"...{e.get('id')}" in code.source_of(found[1]):
+                    inner = self.kind(found[1], value, depth + 1)
+                    return inner and (_FILTERED, "only the named fields are left out")
         path = where.request_path(fn, e)
         if path is not None:
             if path[:1] in (("request",), ("req",)):
@@ -1236,10 +1287,7 @@ class Mass:
         what, owner, got = found
         if what == "var":
             for value, keys in got:
-                if keys:  # `const {password, ...rest} = req.body` names what is left out
-                    if keys[-1] is None and f"...{e.get('id')}" in code.source_of(owner):
-                        inner = self.kind(owner, value, depth + 1)
-                        return inner and (_FILTERED, "only the named fields are left out")
+                if keys:  # a field taken out by name
                     continue
                 inner = self.kind(owner, value, depth + 1)
                 if inner:
@@ -1273,7 +1321,7 @@ class Mass:
             if strips is True or not inner:
                 return None
             if strips is False:
-                return _WHOLE, "the schema lets unknown keys through"
+                return _WHOLE, _OPEN
             return _FILTERED, f"it goes through `{render(e.get('callee') or {})}`, whose schema could not be read"
         if inner is None or name in _PICKERS:
             return None
@@ -1410,10 +1458,11 @@ def _mass(code, schemas, flow, fn, call, access, routes_of) -> list:
             continue
         kind, why = got
         route = entry.route
-        doubts = [d for d in flow.doubts if not (traced and ("is not traced" in d or "chain of calls" in d
-                                                             or "may be the same object" in d))
+        doubts = [d for d in flow.doubts if "chain of calls" not in d
+                  and not (traced and ("is not traced" in d or "may be the same object" in d))
+                  and not (why == _OPEN and "passes through" in d)
                   and not ("has a schema" in d and not route.meta.get("schema"))]
-        certain = kind == _WHOLE and traced and not doubts
+        certain = kind == _WHOLE and not doubts
         schema = schemas.get(name)
         notes = [why[0].upper() + why[1:]] if why else []
         severity = "medium"
