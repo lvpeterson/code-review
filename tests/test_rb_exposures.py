@@ -341,3 +341,12 @@ def test_the_other_model_does_not_hide_a_column(tmp_path):
                                                                   '    t.integer "link"\n  end\n', 1)}
     head = "  expose(:post) { Note.first }\n  expose(:post) { Post.first }"
     assert found(tmp_path, head, "    system(post.link)", files=files) == [("RB-INJ-002", "REVIEW")]
+
+
+@pytest.mark.parametrize("body, confidence", [
+    ("    self.u, b = 'ok', 1\n    system(u)", "REVIEW"),
+    ("    b, self.u = 1, 'ok'\n    system(u)", "REVIEW"),
+    ("    self.other, b = 'ok', 1\n    system(u)", None),
+], ids=["first", "second", "another name"])
+def test_a_name_among_several_assigned_at_once_is_written(tmp_path, body, confidence):
+    assert found(tmp_path, "  expose(:u) { params[:u] }", body) == [("RB-INJ-002", confidence)]

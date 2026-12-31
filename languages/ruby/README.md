@@ -811,8 +811,8 @@ A name may have several values: each `expose` of it anywhere in the hierarchy of
 `self.u =` assigns there. Each is judged by itself, the findings are united, and none is certain; this holds too where
 Ruby would take only one, as when a subclass exposes a parent's name again. Nor is any `expose` certain in a project
 whose Gemfile and lockfile do not name `decent_exposure`. Limits: where one value is a record and another is request
-data, a column read off the name is judged on the request data only; `self.u, other = ..` is not read as an assignment
-of `u`.
+data, a column read off the name is judged on the request data only; what `self.u, other = ..` assigns is not read back
+(the name is not certain, but that value is not followed).
 
 **Devise path hooks.** With `devise` in the project, every value returned by `after_sign_in_path_for`,
 `after_sign_out_path_for`, `after_sign_up_path_for`, `after_inactive_sign_up_path_for`, `after_update_path_for`,

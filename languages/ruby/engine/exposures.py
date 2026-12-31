@@ -84,8 +84,8 @@ def _assigned(project, scope: list) -> set:
     while todo:
         x = todo.pop()
         if isinstance(x, Stmt):
-            if x.kind in ("assign", "opassign"):
-                out.add(_written(x.target))
+            if x.kind in ("assign", "opassign") and x.target is not None:     # `self.u, b = ..` is several
+                out.update(map(_written, x.target.args if x.target.kind == "array" else [x.target]))
             todo += [y for y in (x.target, x.expr, x.cond) if y is not None]
             todo += [*x.then, *x.orelse, *x.ensure, *(s for r in x.rescues for s in r.body)]
             continue
