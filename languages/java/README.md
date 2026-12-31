@@ -354,7 +354,6 @@ Request values are followed inside one method and one call away from a route han
 | JAVA-DES-001 | Signup, checkout, payment, coupon or invite endpoints and no rate limit or CAPTCHA. One per module. A lockout does not count for these. Logins are reported once, by RES-002. | Always. |
 | JAVA-RES-003 | A PageRequest size from the request with no upper bound; a huge page-size setting or default; findAll() returned by an API route (at most 3 per module); GraphQL with no depth or complexity limit. | Always. |
 | JAVA-RES-004 | A request value used as a pattern, or a pattern such as (a+)+ applied to a request value. | The value is checked or wrapped first, comes through another method, or the pattern shape is not proven exponential. |
-| JAVA-RES-005 | new RestTemplate(), URL connections and java.net.http.HttpClient without timeouts, once per client or connection. A URL connection needs both timeouts on that connection, set directly or by a project method it is passed to. | The client is not built and used in a route handler in sight. The connection is handed on, or its variable holds more than one. A RestTemplate is given a request factory with no timeout seen on it. A URL is looked up and opened in one expression, or the type that is opened is not known. |
 | JAVA-RES-006 | A zip or gzip from the request unpacked with no count of bytes or entries. | Always. |
 | JAVA-CONSUME-001 | A RestTemplate, HttpClient, WebClient or RestClient response body that reaches SQL text, a command, a file path or an HTML response in the same method. | Always. |
 | JAVA-CONSUME-002 | Redirect.ALWAYS, LaxRedirectStrategy, or redirect following switched on explicitly. | The setting is a plain true, or the type is not proven. |
@@ -380,16 +379,9 @@ What can be missed or suppressed:
   method and opened by another is not followed.
 - RES-004 does not report a value whose type is a number, id or enum. A restricted or unknown type is REVIEW.
   split, replaceAll and matches on a receiver of unknown type (other than a lambda parameter) are not checked.
-- RES-005 does not report file and class path URLs. A JVM default timeout in a build or start file, or a
-  bounded wait anywhere in the project for HttpClient, makes it REVIEW.
-- RES-005 reads a timeout setter as run when it is written, also inside an `if`. `new RestTemplate(factory)` is
-  not checked. openStream() or openConnection() with no argument on an unknown type is taken as a possible
-  URL, so another library's type can appear as REVIEW.
 - CONSUME-001 follows a StringBuilder that took the value, not other containers.
 - Any comparison of a count or size silences RES-006, without proof that it stops the read.
 - Exponential patterns built from overlapping alternatives, such as (a|aa)+, are not detected.
-- Timeouts of WebClient, Feign, Apache HttpClient and OkHttp are not checked. A client with a connect
-  timeout but no request timeout is not reported.
 - Body limits set in Java code are not checked, and neither are unresolved placeholders.
 - A response returned to the client as JSON, or passed to another method first, is not followed.
 
@@ -398,6 +390,7 @@ What can be missed or suppressed:
 Real gaps, not built this session, worth knowing about explicitly rather
 than assuming silence means "clean":
 
+- **Timeouts** -- network calls without a timeout are not checked.
 - **Custom authorization checks (the tree-sitter engine)** -- a route that
   rests on a custom `AuthorizationManager` (`access(...)`), an
   `AccessDecisionVoter`, a bean check (`@PreAuthorize("@bean.check(#id)")`)

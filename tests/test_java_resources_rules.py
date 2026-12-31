@@ -1,4 +1,4 @@
-"""JAVA-RES-001..006, JAVA-DES-001 and JAVA-CONSUME-001/002."""
+"""JAVA-RES-001..004, RES-006, JAVA-DES-001 and JAVA-CONSUME-001/002."""
 import pytest
 
 from checks.javaengine import rules_auth, rules_resources
@@ -31,7 +31,7 @@ def got(findings):
 
 
 def test_ids_are_mapped():
-    for i in ("RES-001", "RES-002", "RES-003", "RES-004", "RES-005", "RES-006", "DES-001", "CONSUME-001",
+    for i in ("RES-001", "RES-002", "RES-003", "RES-004", "RES-006", "DES-001", "CONSUME-001",
               "CONSUME-002"):
         assert "JAVA-" + i in RULES
     assert any(name == "rules_resources" for name, _c, _m in engine_analyzers.RULE_MODULES)
@@ -179,41 +179,25 @@ def test_res004_uncertain(tmp_path, body):
     assert got(run(tmp_path, handler(body), "JAVA-RES-004")) == [("JAVA-RES-004", "REVIEW")]
 
 
-# -- RES-005
+# -- network calls without a timeout are named as not checked, not reported
 
-def test_res005_local_rest_template_in_a_handler_is_certain(tmp_path):
-    files = java('@GetMapping("/a") public Object a() { RestTemplate r = new RestTemplate(); '
-                 'return r.getForObject("http://x.test", String.class); }')
-    assert got(run(tmp_path, files, "JAVA-RES-005")) == [("JAVA-RES-005", None)]
+NOT_CHECKED = "Network calls without a timeout are not checked."
 
 
-def test_res005_field_that_leaves_the_class_is_review(tmp_path):
-    files = java("RestTemplate make() { return new RestTemplate(); }", ann="")
-    assert got(run(tmp_path, files, "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
+def test_a_plain_url_open_stream_is_not_reported(tmp_path):
+    files = java('@GetMapping("/a") public Object a(@RequestParam String u) throws Exception '
+                 '{ return new java.net.URL(u).openStream(); }')
+    assert "JAVA-RES-005" not in [f.check_id for f in run(tmp_path, files)]
 
 
-def test_res005_timeouts_set(tmp_path):
-    files = java('''@GetMapping("/a") public Object a() throws Exception {
-        RestTemplate r = new RestTemplate(new org.springframework.http.client.SimpleClientHttpRequestFactory());
-        java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL("http://x.test").openConnection();
-        c.setConnectTimeout(1); c.setReadTimeout(1);
-        java.net.http.HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(1)).build();
-        return new java.net.URL("file:/tmp/x").openStream(); }''')
-    assert not run(tmp_path, files, "JAVA-RES-005")
-
-
-def test_res005_url_and_http_client(tmp_path):
-    files = java('''@GetMapping("/a") public Object a(@RequestParam String u) throws Exception {
-        new java.net.URL(u).openConnection().getInputStream();
-        java.net.http.HttpClient h = java.net.http.HttpClient.newHttpClient();
-        h.send(null, null); return null; }''')
-    assert got(run(tmp_path, files, "JAVA-RES-005")) == [("JAVA-RES-005", None)] * 2
-
-
-def test_res005_connection_handed_on_is_review(tmp_path):
-    files = java('''@GetMapping("/a") public Object a(@RequestParam String u) throws Exception {
-        java.net.URLConnection c = new java.net.URL(u).openConnection(); configure(c); return null; }''')
-    assert got(run(tmp_path, files, "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
+def test_timeouts_are_named_as_not_checked_once_per_scan(tmp_path):
+    write_tree(tmp_path, java("void a() {}"))
+    model = fresh_model(tmp_path)
+    routes = engine_analyzers._discover(model)
+    rules_auth.check(model, routes)
+    rules_resources.check(model, routes)
+    rules_resources.check(model, routes)
+    assert model.notes.count(NOT_CHECKED) == 1
 
 
 # -- RES-006
@@ -374,36 +358,6 @@ def test_res003_upper_bound_is_a_cap(tmp_path, guard):
     assert not run(tmp_path, java(body), "JAVA-RES-003")
 
 
-def fetch(body, params="@RequestParam String q"):
-    return java(f'@GetMapping("/a") public Object a({params}) throws Exception {{ {body} }}')
-
-
-@pytest.mark.parametrize("body", [
-    'return new java.io.File("/data/a.txt").toURI().toURL().openStream();',
-    'java.io.File f = new java.io.File(q); java.net.URL u = f.toURI().toURL(); return u.openStream();',
-    'return java.nio.file.Paths.get("a").toUri().toURL().openStream();',
-    'return new java.net.URL("file", "", q).openStream();',
-    'String s = "file:///etc/x"; return new java.net.URL(s).openConnection();'])
-def test_res005_local_files(tmp_path, body):
-    assert not run(tmp_path, fetch(body), "JAVA-RES-005")
-
-
-CLIENT = "java.net.http.HttpClient c = java.net.http.HttpClient.newHttpClient(); "
-
-
-@pytest.mark.parametrize("body", [
-    CLIENT + "return c.sendAsync(null, null).get(5, java.util.concurrent.TimeUnit.SECONDS);",
-    CLIENT + "return c.sendAsync(null, null).orTimeout(5, java.util.concurrent.TimeUnit.SECONDS).join();"])
-def test_res005_bounded_wait_is_review(tmp_path, body):
-    assert got(run(tmp_path, fetch(body), "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
-
-
-def test_res005_jvm_argument_in_the_build_is_review(tmp_path):
-    files = fetch('RestTemplate r = new RestTemplate(); return r.getForObject(q, String.class);')
-    files["build.gradle"] = "bootRun { jvmArgs '-Dsun.net.client.defaultReadTimeout=5000' }\n"
-    assert got(run(tmp_path, files, "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
-
-
 def post(params, body):
     return java(f'@PostMapping("/u") public void u({params}) throws Exception {{ {body} }}', head=UPLOAD)
 
@@ -439,17 +393,6 @@ def test_consume002_lax_instance(tmp_path):
     files = java("void a(Object b) { b.setRedirectStrategy(LaxRedirectStrategy.INSTANCE); }", ann="",
                  head="import org.apache.http.impl.client.LaxRedirectStrategy;")
     assert got(run(tmp_path, files, "JAVA-CONSUME-002")) == [("JAVA-CONSUME-002", None)]
-
-
-def test_res005_a_reassigned_url_is_not_taken_as_local(tmp_path):
-    body = ('java.net.URL u = new java.io.File("a").toURI().toURL(); u = new java.net.URL(q);'
-            ' return u.openStream();')
-    assert got(run(tmp_path, fetch(body), "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
-
-
-def test_res005_bounded_wait_with_a_unit_variable(tmp_path):
-    body = CLIENT + "java.util.concurrent.TimeUnit unit = null; return c.sendAsync(null, null).get(5, unit);"
-    assert got(run(tmp_path, fetch(body), "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
 
 
 # -- an exemption needs positive proof
@@ -497,32 +440,6 @@ def test_res003_filter_does_not_limit_find_all(tmp_path):
     assert got(run(tmp_path, files, "JAVA-RES-003")) == [("JAVA-RES-003", "REVIEW")]
 
 
-@pytest.mark.parametrize("body,extra", [
-    ("return buildUrl(q).openStream();", "java.net.URL buildUrl(String q) throws Exception "
-     "{ return new java.net.URL(q); }"),
-    ("java.net.URL u = buildUrl(q); return u.openConnection().getInputStream();",
-     "java.net.URL buildUrl(String q) throws Exception { return new java.net.URL(q); }"),
-    ("return props.getEndpoint().openConnection().getInputStream();", ""),
-    ("return java.net.URL.of(java.net.URI.create(q), null).openStream();", ""),
-    ("java.net.URL u = URLS.get(q); return u.openStream();", "static java.util.Map<String, java.net.URL> URLS;"),
-    ("java.net.URL u = find(q).orElseThrow(); return u.openStream();", ""),
-    ('return new java.net.URL("ftp://host/" + q).openStream();', ""),
-    ("return getResource(q).openStream();", "java.net.URL getResource(String q) throws Exception "
-     "{ return new java.net.URL(q); }")])
-def test_res005_a_url_of_unknown_origin_is_not_local(tmp_path, body, extra):
-    files = java(extra + f' @GetMapping("/a") public Object a(@RequestParam String q) throws Exception {{ {body} }}')
-    assert "JAVA-RES-005" in [f.check_id for f in run(tmp_path, files)]
-
-
-@pytest.mark.parametrize("body", [
-    'return A.class.getResource("/a").openStream();',
-    'return new org.springframework.core.io.ClassPathResource("a").getURL().openStream();',
-    'return new java.net.URL("file:/tmp/" + q).openStream();'])
-def test_res005_a_known_file_url_is_local(tmp_path, body):
-    files = java(f'@GetMapping("/a") public Object a(@RequestParam String q) throws Exception {{ {body} }}')
-    assert not run(tmp_path, files, "JAVA-RES-005")
-
-
 @pytest.mark.parametrize("body", [
     "store.createBucket(b);", "String n = props.getBucket();", "s3.putObject(bucket, b, b);"])
 def test_res002_a_storage_bucket_is_no_rate_limit(tmp_path, body):
@@ -559,133 +476,3 @@ def test_res006_the_compressed_size_is_no_cap(tmp_path):
     assert got(run(tmp_path, post("MultipartFile f", body), "JAVA-RES-006")) == [("JAVA-RES-006", "REVIEW")]
 
 
-# -- RES-005: jar: URLs, lookups opened in one expression, one connection at a time
-
-def route(body, extra=""):
-    return java(extra + f' @GetMapping("/a") public Object a(@RequestParam String q) throws Exception {{ {body} }}')
-
-
-@pytest.mark.parametrize("body", [
-    'return new java.net.URL("jar:" + new java.io.File("/opt/p.jar").toURI().toURL() + "!/a").openStream();',
-    'java.io.File j = new java.io.File("p.jar"); java.net.URL x = new java.net.URL("jar:" + j.toURI() + "!/a");'
-    ' return x.openStream();',
-    'java.io.File j = new java.io.File("p.jar"); String s = "jar:" + j.toURI().toString() + "!/a";'
-    ' return new java.net.URL(s).openConnection();',
-    'return new java.net.URL("jar:" + "file:/opt/p.jar!/a").openStream();',
-    'return new java.net.URL("jar", "", "file:/opt/p.jar!/a").openStream();'])
-def test_res005_jar_around_a_local_file(tmp_path, body):
-    assert not run(tmp_path, route(body), "JAVA-RES-005")
-
-
-@pytest.mark.parametrize("body", [
-    'return new java.net.URL("jar:" + q + "!/a").openStream();',
-    'return new java.net.URL("jar:" + new java.net.URL(q) + "!/a").openStream();',
-    'return new java.net.URL("jar", "", q).openStream();'])
-def test_res005_jar_around_the_unknown_is_review(tmp_path, body):
-    assert got(run(tmp_path, route(body), "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
-
-
-def test_res005_jar_around_http_is_not_local(tmp_path):
-    body = 'return new java.net.URL("jar:" + "http://h.test/p.jar!/a").openStream();'
-    assert got(run(tmp_path, route(body), "JAVA-RES-005")) == [("JAVA-RES-005", None)]
-
-
-@pytest.mark.parametrize("body,extra", [
-    ("return URLS.get(q).openStream();", "static java.util.Map<String, java.net.URL> URLS;"),
-    ("return find(q).orElseThrow().openStream();",
-     "java.util.Optional<java.net.URL> find(String s) { return java.util.Optional.empty(); }"),
-    ("return mirrors.get(0).openConnection().getInputStream();", "java.util.List<java.net.URL> mirrors;"),
-    ("return mirrors.stream().findFirst().get().openStream();", "java.util.List<java.net.URL> mirrors;"),
-    ("var u = URLS.get(q); return u.openStream();", "static java.util.Map<String, java.net.URL> URLS;"),
-    ("return registry.lookup(q).openStream();", ""),
-    ("return registry.lookup(q).openConnection().getInputStream();", "")])
-def test_res005_a_url_looked_up_and_opened_at_once_is_review(tmp_path, body, extra):
-    assert got(run(tmp_path, route(body, extra), "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
-
-
-@pytest.mark.parametrize("body,extra", [
-    ("return SOURCES.get(q).openStream();", "static java.util.Map<String, ByteSource> SOURCES;"),
-    ("return find(q).orElseThrow().openStream();",
-     "java.util.Optional<ByteSource> find(String s) { return java.util.Optional.empty(); }"),
-    ("return items.get(0).openStream();", "java.util.List<FileItemStream> items;"),
-    ("return Resources.asByteSource(q).openStream();", ""),
-    ("return registry.openConnection(q);", ""),
-    ("return pool.get(q).openConnection();", "java.util.Map<String, Broker> pool;")])
-def test_res005_another_type_with_the_same_method_is_no_url(tmp_path, body, extra):
-    assert not run(tmp_path, route(body, extra), "JAVA-RES-005")
-
-
-SAFE = ('@GetMapping("/s") public Object s() throws Exception { java.net.URLConnection c = '
-        'new java.net.URL("http://a.test").openConnection(); c.setConnectTimeout(1); c.setReadTimeout(1);'
-        ' return c.getInputStream(); } ')
-
-
-@pytest.mark.parametrize("body", [
-    'java.net.URLConnection c = new java.net.URL("http://b.test").openConnection(); return c.getInputStream();',
-    'java.net.URLConnection d = new java.net.URL("http://b.test").openConnection(); return d.getInputStream();',
-    'return new java.net.URL("http://b.test").openConnection().getInputStream();'])
-def test_res005_another_connections_timeouts_silence_nothing(tmp_path, body):
-    out = run(tmp_path, java(SAFE + f'@GetMapping("/b") public Object b() throws Exception {{ {body} }}'),
-              "JAVA-RES-005")
-    assert got(out) == [("JAVA-RES-005", None)]
-
-
-OPEN = 'java.net.URLConnection c = new java.net.URL("http://b.test").openConnection(); '
-TIMED = "c.setConnectTimeout(1); c.setReadTimeout(1); "
-
-
-@pytest.mark.parametrize("body,extra", [
-    (OPEN + "tune(c); return c.getInputStream();",
-     "void tune(java.net.URLConnection x) { x.setConnectTimeout(1); x.setReadTimeout(1); }"),
-    ('return tune(new java.net.URL("http://b.test").openConnection()).getInputStream();',
-     "java.net.URLConnection tune(java.net.URLConnection x) "
-     "{ x.setConnectTimeout(1); x.setReadTimeout(1); return x; }"),
-    (OPEN + "java.net.HttpURLConnection h = (java.net.HttpURLConnection) c; h.setConnectTimeout(1);"
-     " h.setReadTimeout(1); return h.getInputStream();", ""),
-    (OPEN + "if (c instanceof java.net.HttpURLConnection h) { h.setConnectTimeout(1); h.setReadTimeout(1); }"
-     " return c.getInputStream();", ""),
-    ("java.net.URLConnection c = null; try { c = new java.net.URL(\"http://b.test\").openConnection(); "
-     + TIMED + "return c.getInputStream(); } finally {}", ""),
-    (OPEN + TIMED + 'c = new java.net.URL("http://c.test").openConnection(); ' + TIMED
-     + "return c.getInputStream();", ""),
-    ('conn = new java.net.URL("http://b.test").openConnection(); tune(); return conn.getInputStream();',
-     "java.net.URLConnection conn; void tune() { conn.setConnectTimeout(1); conn.setReadTimeout(1); }")])
-def test_res005_timeouts_on_that_connection(tmp_path, body, extra):
-    assert not run(tmp_path, route(body, extra), "JAVA-RES-005")
-
-
-@pytest.mark.parametrize("body,extra", [
-    (OPEN + TIMED + 'c = new java.net.URL("http://c.test").openConnection(); return c.getInputStream();', ""),
-    (OPEN + "tune(c); return c.getInputStream();", "void tune(java.net.URLConnection x) { x.getDate(); }"),
-    (OPEN + "other.apply(c); return c.getInputStream();", ""),
-    ('return other.wrap(new java.net.URL("http://b.test").openConnection());', ""),
-    (OPEN + "Object[] all = { c }; return c.getInputStream();", ""),
-    ('conn = new java.net.URL("http://b.test").openConnection(); return conn.getInputStream();',
-     "java.net.URLConnection conn; void t(java.net.URL u) throws Exception "
-     "{ java.net.URLConnection conn = u.openConnection(); conn.setConnectTimeout(1); conn.setReadTimeout(1); }")])
-def test_res005_a_connection_that_cannot_be_told(tmp_path, body, extra):
-    out = run(tmp_path, route(body, extra), "JAVA-RES-005")
-    assert out and all(f.confidence == "REVIEW" for f in out)
-
-
-FACTORY = "org.springframework.http.client.SimpleClientHttpRequestFactory"
-
-
-@pytest.mark.parametrize("body,extra", [
-    (f"{FACTORY} f = new {FACTORY}(); f.setReadTimeout(1); RestTemplate r = new RestTemplate();"
-     " r.setRequestFactory(f); return r;", ""),
-    ("RestTemplate r = new RestTemplate(); r.setRequestFactory(factory()); return r;",
-     f"{FACTORY} factory() {{ {FACTORY} f = new {FACTORY}(); f.setReadTimeout(1); return f; }}"),
-    ("RestTemplate r = new RestTemplate(); r.setRequestFactory(shared); return r;",
-     f"{FACTORY} shared = new {FACTORY}(); void init() {{ shared.setConnectTimeout(1); }}")])
-def test_res005_rest_template_with_the_timed_factory(tmp_path, body, extra):
-    assert not run(tmp_path, route(body, extra), "JAVA-RES-005")
-
-
-@pytest.mark.parametrize("body", [
-    f"{FACTORY} f = new {FACTORY}(); f.setReadTimeout(1); RestTemplate r = new RestTemplate();"
-    f" r.setRequestFactory(new {FACTORY}()); return r.getForObject(q, String.class);",
-    f"{FACTORY} f = new {FACTORY}(); f.setReadTimeout(1); {FACTORY} g = new {FACTORY}();"
-    " RestTemplate r = new RestTemplate(); r.setRequestFactory(g); return r.getForObject(q, String.class);"])
-def test_res005_rest_template_with_another_factory_is_review(tmp_path, body):
-    assert got(run(tmp_path, route(body), "JAVA-RES-005")) == [("JAVA-RES-005", "REVIEW")]
