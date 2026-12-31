@@ -549,8 +549,45 @@ _GIVEN = "const u = new URL(req.query.u);\n"
     (_FIXED_URL + "u.href = u.href + req.query.q;\nfetch(u);", "JS-SSRF-001", "review"),
     (_GIVEN + "u.href = `https://api.example.com/u/${req.query.id}`;\nfetch(u);", "JS-SSRF-001", "review"),
     (_GIVEN + "if (req.query.a) u.href = API;\nfetch(u);", "JS-SSRF-001", "certain"),
+    # a base address with the host written in the code
+    ("axios.get('/users', { baseURL: `https://api.example.com/tenants/${req.params.t}` });", "JS-SSRF-001", "review"),
+    ("axios.post('/items', {}, { baseURL: `${API}/t/${req.query.t}` });", "JS-SSRF-001", "review"),
+    ("axios.get('/users', { baseURL: `${API}/t/${encodeURIComponent(req.query.t)}` });", "JS-SSRF-001", None),
+    ("axios.get('/users', { baseURL: `https://${req.query.t}.example.com` });", "JS-SSRF-001", "certain"),
+    ("axios.get('/users', { baseURL: 'https://' + req.query.t });", "JS-SSRF-001", "certain"),
 ])
-def test_writes_to_an_object(tmp_path, js_mode, body, rule, expected):
+def test_writes_and_bases(tmp_path, js_mode, body, rule, expected):
+    _expect(_handler(tmp_path, body, _HOSTS), rule, expected, js_mode)
+
+
+@pytest.mark.parametrize("body,rule,expected", [
+    (_GIVEN + "const ok = ALLOWED.includes(u.hostname);\nif (!ok) return res.end();\nfetch(u);",
+     "JS-SSRF-001", "review"),
+    (_GIVEN + "const h = u.hostname;\nconst ok = ALLOWED.includes(h);\nconst no = !ok;\nif (no) return res.end();\n"
+     "fetch(u);", "JS-SSRF-001", "review"),
+    (_GIVEN + "let ok;\nok = ALLOWED.includes(u.hostname);\nif (!ok) return res.end();\nfetch(u);",
+     "JS-SSRF-001", "review"),
+    (_GIVEN + "switch (u.hostname) { case 'api.example.com': break; default: return res.end(); }\nfetch(u);",
+     "JS-SSRF-001", "review"),
+    (_GIVEN + "const safe = u.hostname === 'me.example';\nif (!safe) return res.end();\nres.redirect(u.href);",
+     "JS-REDIR-001", "review"),
+    (_GIVEN + "const safe = u.hostname === 'me.example';\nres.redirect(safe ? u.href : '/');",
+     "JS-REDIR-001", "review"),
+    (_GIVEN + "const safe = u.hostname === 'me.example';\nconst to = safe ? u.href : '/';\nres.redirect(to);",
+     "JS-REDIR-001", "review"),
+    ("const { hostname } = new URL(req.query.u);\nconst ok = hostname === 'a';\nif (!ok) return res.end();\n"
+     "fetch(req.query.u);", "JS-SSRF-001", "review"),
+    # looks like a check only
+    (_GIVEN + "const ok = ALLOWED.includes(u.hostname);\nfetch(u);", "JS-SSRF-001", "certain"),
+    (_GIVEN + "const ok = ALLOWED.includes(new URL(req.query.other).hostname);\nif (!ok) return res.end();\n"
+     "fetch(u);", "JS-SSRF-001", "certain"),
+    (_GIVEN + "const h = u.hostname;\nif (!h) return res.end();\nfetch(u);", "JS-SSRF-001", "certain"),
+    (_GIVEN + "const ok = ALLOWED.includes(u.protocol);\nif (!ok) return res.end();\nfetch(u);",
+     "JS-SSRF-001", "certain"),
+    (_GIVEN + "switch (u.protocol) { case 'https:': break; default: return res.end(); }\nfetch(u);",
+     "JS-SSRF-001", "certain"),
+])
+def test_host_checks_kept_in_a_constant(tmp_path, js_mode, body, rule, expected):
     _expect(_handler(tmp_path, body, _HOSTS), rule, expected, js_mode)
 
 

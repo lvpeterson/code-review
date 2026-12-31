@@ -179,7 +179,7 @@ class _Decls:
         if k in ("if", "cond", "switch"):
             test = d.get("cond") or d.get("test") or d.get("e")
             if test:
-                self.conditions.append(test)
+                self.conditions.append((k, test))
 
     def _write(self, obj: dict, prop, value, op: str, line: int) -> None:
         name = obj.get("id") if obj.get("k") == "name" else None
@@ -744,16 +744,52 @@ def _names_of(scope: Scope, e, depth: int = 0) -> set:
     """The texts that stand for the address `e` or for what its URL object is made from."""
     if not isinstance(e, dict) or depth > 4:
         return set()
-    out = {render(e)} - {"?"}
+    out = set() if _is_url(e) else {render(e)} - {"?"}  # every `new URL(x)` is written `URL()`
     if _is_url(e):
         for a in (e.get("args") or [])[:1]:
             out |= _names_of(scope, a, depth + 1)
     elif e.get("k") == "name":
         init, _ = scope.binding(e.get("id"))
         out |= _names_of(scope, init, depth + 1)
+    elif e.get("k") == "cond" or e.get("k") == "bin" and e.get("op") in ("||", "??", "&&"):
+        for x in (e.get("then"), e.get("else")) if e.get("k") == "cond" else (e.get("l"), e.get("r")):
+            out |= _names_of(scope, x, depth + 1)
     else:
         out |= _names_of(scope, _inner(e), depth + 1)
     return out
+
+
+def _set_to(scope: Scope, name: str) -> list:
+    """Every expression the name is declared or set with."""
+    init, decls = scope.binding(name)
+    values = [init, *(a.get("value") for a in _reassigned(decls, name))]
+    return [v for v in values if isinstance(v, dict)]
+
+
+def _tested_exprs(scope: Scope, test: dict, depth: int = 0) -> list:
+    """What a condition tests, for names what they are set to: a test of a bare member is left out, as it
+    only asks whether there is a host."""
+    while test.get("k") == "unary" and test.get("op") == "!":
+        test = test.get("e") or {}
+    if test.get("k") == "member":
+        return []
+    if test.get("k") == "name":
+        _tick(scope.model)
+        return [x for v in _set_to(scope, test.get("id")) for x in _tested_exprs(scope, v, depth + 1)] \
+            if depth < 4 else []
+    return [test]
+
+
+def _members_read(scope: Scope, e: dict, seen: set, depth: int = 0):
+    """The member expressions that `e` reads, also through the constants it names."""
+    for d in iter_exprs([e]):
+        _tick(scope.model)
+        if d["k"] == "member":
+            yield d
+        elif d["k"] == "name" and d.get("id") not in seen and depth < 4:
+            seen.add(d.get("id"))
+            for v in _set_to(scope, d.get("id")):
+                yield from _members_read(scope, v, seen, depth + 1)
 
 
 def _tests_of_hosts(scope: Scope, fn) -> list:
@@ -761,20 +797,15 @@ def _tests_of_hosts(scope: Scope, fn) -> list:
     cache = _cache(scope.model).setdefault("tested", {})
     if fn.id not in cache:
         out = cache[fn.id] = []
-        for test in _decls(scope.model, fn).conditions:
-            while test.get("k") == "unary" and test.get("op") == "!":
-                test = test.get("e") or {}
-            if test.get("k") in ("name", "member"):
-                continue  # only that there is a host
-            for d in iter_exprs([test]):
-                _tick(scope.model)
-                if d["k"] == "name":
-                    d = scope.binding(d.get("id"))[0]  # `const {hostname} = new URL(t)`
-                if not isinstance(d, dict) or d.get("k") != "member" or d.get("prop") not in _HOST_BEARING:
-                    continue
-                made = scope.follow(d.get("obj"))
-                if _is_url(made) and made.get("args"):
-                    out.append((d.get("obj"), made))
+        seen: set = set()
+        for kind, test in _decls(scope.model, fn).conditions:
+            for e in [test] if kind == "switch" else _tested_exprs(scope, test):
+                for d in _members_read(scope, e, seen):
+                    if d.get("prop") not in _HOST_BEARING:
+                        continue
+                    made = scope.follow(d.get("obj"))
+                    if _is_url(made) and made.get("args"):
+                        out.append((d.get("obj"), made))
     return cache[fn.id]
 
 
@@ -845,7 +876,7 @@ def _judge_options(model, scope, flow, options: dict) -> Optional[tuple]:
     return None
 
 
-def _judge_base(scope, flow, url, options: dict) -> Optional[tuple]:
+def _judge_base(model, scope, flow, url, options: dict) -> Optional[tuple]:
     """`axios.get('/x', {baseURL})`: the doubts, or None when the options do not move the call."""
     if options.get("k") != "obj":
         return None
@@ -855,9 +886,10 @@ def _judge_base(scope, flow, url, options: dict) -> Optional[tuple]:
     first = parts(scope, url)
     if first and isinstance(first[0], str) and re.match(r"([a-z][a-z0-9+.-]*:)?//", first[0], re.I):
         return None  # an absolute address does not use it
-    if free(scope, url):
-        return ()
-    return ("an absolute address as the first argument would not use `baseURL`",)
+    got = _judge_address(model, scope, flow, base)  # a host written in the code stays where it is
+    if got is None or free(scope, url):
+        return got
+    return got or ("an absolute address as the first argument would not use `baseURL`",)
 
 
 def _judge_ssrf(model, flow, call) -> Optional[Verdict]:
@@ -872,7 +904,7 @@ def _judge_ssrf(model, flow, call) -> Optional[Verdict]:
     if target.get("k") == "func":
         return None
     if pos and symbol.startswith("npm:axios#"):
-        got = _judge_base(scope, flow, args[0], target)
+        got = _judge_base(model, scope, flow, args[0], target)
         return None if got is None else Verdict("JS-SSRF-001", "high" if not got else "medium", got)
     if target.get("k") == "obj":
         got = _judge_options(model, scope, flow, target)
