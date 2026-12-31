@@ -373,7 +373,7 @@ takes the printed URL apart, is reported.
 Two cases are silent in the Java rules: a builder kept in a variable whose path
 is replaced afterwards (`b.replacePath(value)`; `sendRedirect` still has the
 older redirect finding), and a method of the project that cuts the printed URL
-it is handed.
+it is handed or reads from a field.
 
 Not checked: cookie values handed to `addCookie`, `ResponseEntity` headers other than `Location`, and a
 returned `ResponseEntity<?>` or `ResponseEntity<Object>` body (XSS).
