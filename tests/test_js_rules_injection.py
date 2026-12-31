@@ -164,6 +164,9 @@ _LIBS = {
     "knex": "const db = require('knex')({ client: 'pg' });",
     "sequelize": "const { Sequelize } = require('sequelize');\nconst db = new Sequelize('u');",
     "prisma": "const { PrismaClient } = require('@prisma/client');\nconst db = new PrismaClient();",
+    "generated": "const { PrismaClient } = require('../generated/prisma/client');\nconst db = new PrismaClient();",
+    "alias": "import { PrismaClient } from '@/generated/client';\nconst db = new PrismaClient();",
+    "clickhouse": "const { createClient } = require('@clickhouse/client');\nconst db = createClient({});",
     "typeorm": "const { DataSource } = require('typeorm');\nconst db = new DataSource({});",
     "mongoose": "const mongoose = require('mongoose');\nconst User = mongoose.model('User', new mongoose.Schema({}));",
     "mongodb": "const { MongoClient } = require('mongodb');\nconst client = new MongoClient('mongodb://x');\n"
@@ -187,6 +190,9 @@ _REPORTED = [
     ("knex", "await db.raw('select ' + req.query.a);", "JS-INJ-001"),
     ("sequelize", "await db.query('select ' + req.query.a);", "JS-INJ-001"),
     ("prisma", "await db.$queryRawUnsafe('select ' + req.query.a);", "JS-INJ-001"),
+    ("generated", "await db.$queryRawUnsafe('select ' + req.query.a);", "JS-INJ-001"),
+    ("alias", "await db.$executeRawUnsafe('select ' + req.query.a);", "JS-INJ-001"),
+    ("clickhouse", "await db.query({ query: 'select ' + req.query.a, format: 'JSON' });", "JS-INJ-001"),
     ("typeorm", "await db.query('select ' + req.query.a);", "JS-INJ-001"),
     ("mongoose", "await User.find({ name: req.body.name });", "JS-INJ-002"),
     ("mongoose", "await User.findOne(req.body);", "JS-INJ-002"),
@@ -217,6 +223,8 @@ _QUIET = [
     ("sequelize", "await db.query('select ?', { replacements: [req.query.a] });"),
     ("sequelize", "await db.query({ query: 'select ?', values: [req.query.a] });"),
     ("prisma", "await db.$queryRaw`select ${req.query.a}`;"),
+    ("generated", "await db.$queryRaw`select ${req.query.a}`;"),
+    ("clickhouse", "await db.query({ query: 'select {a:String}', query_params: { a: req.query.a } });"),
     ("mongoose", "await User.find({ name: String(req.body.name) });"),
     ("mongoose", "await User.findOne({ name: `${req.body.name}` });"),
     ("cp", "cp.execFile('ls', [req.query.d]);"),
@@ -238,7 +246,7 @@ def test_safe_forms_are_quiet(tmp_path, js_mode, lib, body):
     assert not _scan(tmp_path, _LIBS[lib], body)
 
 
-@pytest.mark.parametrize("lib,body,rule", [_REPORTED[i] for i in (0, 2, 6, 8, 10, 14, 19)])
+@pytest.mark.parametrize("lib,body,rule", [_REPORTED[i] for i in (0, 2, 6, 8, 9, 11, 13, 17, 22)])
 def test_direct_flows_are_certain_with_the_helper(tmp_path, js_mode, lib, body, rule):
     f, = _scan(tmp_path, _LIBS[lib], body)
     assert (f.confidence == "REVIEW") == (js_mode == "degraded"), f.description
@@ -258,3 +266,64 @@ def test_the_analyzer_reports_injection(tmp_path, js_mode):
     f, = [f for f in result.findings if f.check_id == "JS-INJ-003"]
     assert f.route.path == "/a" and f.line == 5
     assert not [f for f in result.findings if f.check_id == "CMD-001"]
+
+
+def test_a_telling_method_name_counts_on_an_object_that_is_not_traced(tmp_path, js_mode):
+    model = _model(tmp_path, {
+        "db.js": "function run(client, sql) { return client.$queryRawUnsafe(sql); }\n"
+                 "function fixed(client) { return client.$queryRawUnsafe('select 1'); }\n"
+                 "function other(list, f) { return list.find(f); }\n"
+                 "module.exports = { run, fixed, other };\n",
+        "sort.js": "module.exports = function sorted(q, by) { return q.orderByRaw(by); };\n"})
+    found = rules_injection.check(model, [])
+    assert [(f.check_id, f.file, f.line, f.confidence) for f in found] == [
+        ("JS-INJ-001", "db.js", 1, "REVIEW"), ("JS-INJ-001", "sort.js", 1, "REVIEW")]
+
+
+def test_an_ordinary_name_on_an_untraced_object_needs_request_data_through_a_helper_too(tmp_path, js_mode):
+    helper = ("const { createClient } = require('@clickhouse/client');\nconst db = createClient({});\n"
+              "function match(route, path) { return route.pattern.exec(path); }\n")
+    assert not _scan(tmp_path / "unknown", helper, "match(load(), process.env.P);")
+    f, = _scan(tmp_path / "request", helper, "match(load(), req.query.p);")
+    assert f.confidence == "REVIEW"
+
+
+_WRAP = ("class Db {\n  constructor(pool) { this.pool = pool; }\n"
+         "  async query(statement, options) {\n    const t = options || statement;\n    return this.pool.query(statement);\n  }\n}\n"
+         "const wrapped = new Db(db);\nfunction run(s) { return wrapped.query(s, { a: 1 }); }\n")
+
+
+@pytest.mark.parametrize("body,reported", [
+    ("await run({ text: 'select $1', values: [req.body.a] });", False),
+    ("await run({ text: `select ${req.body.a}`, values: [] });", True),
+    ("await run('select ' + req.body.a);", True),
+    ("await run(req.body.a ? 'select ' + req.body.a : { text: 'select 1', values: [] });", True),
+    ("await run(req.body);", True),
+    ("await run({ ...req.body, values: [] });", True),
+])
+def test_a_statement_object_goes_through_helpers(tmp_path, js_mode, body, reported):
+    found = _scan(tmp_path, _LIBS["pg"] + "\n" + _WRAP, body)
+    assert bool(found) == reported, found
+    assert all("request data" in f.title for f in found)
+
+
+@pytest.mark.parametrize("call,reported", [
+    ("this.db.query(`SELECT * FROM t WHERE id = ${id}`)", True),
+    ("this.db.query({ text: `select * from t where id = ${id}`, values: [] })", True),
+    ("this.db.execute('DELETE FROM t WHERE id = ' + id)", True),
+    ("this.db.query({ text: 'SELECT * FROM t WHERE id = $1', values: [id] })", False),
+    ("this.db.query('SELECT 1')", False),
+    ("this.client.query({ query: gql`query { a(id: ${id}) }` })", False),
+    ("this.list.get('selected ' + id)", False),
+])
+def test_built_sql_text_on_an_object_that_is_not_traced(tmp_path, js_mode, call, reported):
+    model = _model(tmp_path, {"a.js": "class Repo {\n  constructor(db) { this.db = db; }\n  find(id) {\n"
+                                      f"    return {call};\n  }}\n}}\nmodule.exports = Repo;\n"})
+    found = rules_injection.check(model, [])
+    assert [(f.check_id, f.line, f.confidence) for f in found] == ([("JS-INJ-001", 4, "REVIEW")] if reported else [])
+
+
+def test_untraced_sql_is_one_finding_for_a_file(tmp_path, js_mode):
+    body = "".join(f"  f{i}(db, a) {{ const q = `SELECT * FROM ${{a}}`; return db.query(q); }}\n" for i in range(15))
+    f, = rules_injection.check(_model(tmp_path, {"a.js": "class R {\n" + body + "}\nmodule.exports = R;\n"}), [])
+    assert f.line == 2 and "lines 3, 4, 5," in f.description and "and 2 more" in f.description

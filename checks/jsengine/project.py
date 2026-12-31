@@ -443,6 +443,10 @@ def _build(root: Path, node: Path | None, strict: bool) -> ProjectModel:
     if redo:
         model.ir.update(frontend_ts.lower_files(model, redo))
         for rel in sorted(redo):
+            if rel in model.ir and model.ir[rel].broken:
+                model.cache.setdefault("js_unread", {})[(rel, model.ir[rel].broken, (
+                    "this file has code that could not be read, from this line on or around it; routes, checks "
+                    "and data flows in it may be missing"))] = None
             model.notes.append(
                 f"{rel}: TypeScript helper could not process this file ({reasons[rel]}); "
                 "analysed with tree-sitter, findings are REVIEW")
