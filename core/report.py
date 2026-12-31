@@ -8,12 +8,13 @@ from dataclasses import asdict
 from pathlib import Path
 
 from core.models import Finding, ScanResult
-from core.unknown_auth import summary_lines
+from core.unknown_auth import count_text, from_tests, summary_lines
 
 _SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
 
-_ROUTE_MARKS = (("methods_unknown", "methods incomplete"), ("path_unknown", "address may lack a prefix"))
+_ROUTE_MARKS = (("methods_unknown", "methods incomplete"), ("path_unknown", "address may lack a prefix"),
+                ("test_code", "from test code"))
 
 
 def _owasp_labels(finding: Finding) -> list[str]:
@@ -32,22 +33,24 @@ def print_console(results: list[ScanResult]) -> None:
         print(f"\n{header}")
         if result.degraded:
             print(f"DEGRADED: {result.degraded}")
-        print(f"routes found: {len(result.routes)}")
+        print(f"routes found: {len(result.routes)}{count_text(result.routes)}")
         if result.analysis_gaps:
             print(f"ANALYSIS GAPS: {len(result.analysis_gaps)}")
             for gfile, gline, greason in result.analysis_gaps[:10]:
                 print(f"  gap: {gfile}:{gline} -- {greason}")
             if len(result.analysis_gaps) > 10:
                 print(f"  ... {len(result.analysis_gaps) - 10} more (all gaps are in the JSON and HTML reports)")
-        auth_states = [(r.meta.get("auth") or {}).get("state") for r in result.routes
-                       if isinstance(r.meta, dict) and not r.meta.get("auth_state")]
-        if any(auth_states):
+        for title, tests in (("auth states", False), ("auth states of test code", True)):
+            auth_states = [(r.meta.get("auth") or {}).get("state") for r in result.routes
+                           if isinstance(r.meta, dict) and not r.meta.get("auth_state") and from_tests(r) == tests]
+            if not any(auth_states):
+                continue
             counts = {s: auth_states.count(s) for s in ("protected", "anonymous", "unprotected", "unknown")}
-            print("auth states: " + ", ".join(f"{s} {n}" for s, n in counts.items() if n))
+            print(f"{title}: " + ", ".join(f"{s} {n}" for s, n in counts.items() if n))
         for line in summary_lines(result.routes):
             print(line)
 
-        for route in result.routes:
+        for route in sorted(result.routes, key=from_tests):
             methods = ",".join(route.methods) or "?"
             auth = ",".join(route.auth_decorators) if route.auth_decorators else "-"
             # An analyzer that could not resolve auth (ASP.NET Core) says so: "?" is not "unprotected".

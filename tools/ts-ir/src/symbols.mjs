@@ -37,6 +37,7 @@ export function createSession(ts, request) {
   const groupOfRel = new Map();
   const groups = [];
   const resolveCache = new Map();
+  const alsoIn = new Map(); // rel -> options of the other tsconfigs that include the file
   const bindingSyms = new Map();
   const skipped = new Set(); // keys of the files left out as nested too deeply
 
@@ -72,6 +73,11 @@ export function createSession(ts, request) {
   const parsedFiles = new Map();
   const optionsKey = (options) => JSON.stringify([...ts.sourceFileAffectingCompilerOptions.map((o) => o.name),
     "jsxImportSource", "strict"].map((name) => options[name] ?? null));
+
+  // Options that decide which file an import stands for.
+  const resolutionKey = (options) => JSON.stringify(["baseUrl", "paths", "pathsBasePath", "rootDirs", "moduleSuffixes",
+    "moduleResolution", "module", "customConditions", "preserveSymlinks", "resolvePackageJsonImports",
+    "resolvePackageJsonExports"].map((name) => options[name] ?? null));
 
   function makeHost(options, tooDeep = new Set()) {
     const shared = optionsKey(options);
@@ -184,10 +190,16 @@ export function createSession(ts, request) {
       } catch {
         continue;
       }
-      const files = parsed.fileNames.map(relOfFile).filter((r) => r && !claimed.has(r));
+      const options = { ...parsed.options, ...base };
+      const included = parsed.fileNames.map(relOfFile).filter(Boolean);
+      const files = included.filter((r) => !claimed.has(r));
+      const how = { options, key: resolutionKey(options) };
+      for (const r of included) {
+        if (!claimed.has(r)) alsoIn.set(r, [how]);
+        else if (!alsoIn.get(r).some((o) => o.key === how.key)) alsoIn.get(r).push(how);
+      }
       if (!files.length) continue;
       files.sort((a, b) => order.get(a) - order.get(b));
-      const options = { ...parsed.options, ...base };
       for (const k of ["composite", "incremental", "declaration", "declarationMap", "emitDeclarationOnly", "tsBuildInfoFile"]) delete options[k];
       files.forEach((r) => claimed.add(r));
       groups.push({ id: groups.length, options, files, program: null });
@@ -238,6 +250,25 @@ export function createSession(ts, request) {
     if (!r) r = isRelativeSpec(spec) ? { kind: "none", resolved: null } : { kind: "npm", resolved: null };
     resolveCache.set(ck, r);
     return r;
+  }
+
+  /** Every file `spec` may stand for: the one of resolveSpec first, then those that the other tsconfigs
+   * including the file make of it. A tsconfig that finds no file for it says nothing. */
+  function resolveAll(group, spec, fromRel) {
+    const first = resolveSpec(group, spec, fromRel).resolved;
+    const found = new Set([first]);
+    for (const other of (alsoIn.get(fromRel) || []).slice(1)) {
+      if (!other.host) other.host = makeHost(other.options);
+      let m;
+      try {
+        m = ts.resolveModuleName(spec, abs(fromRel), other.options, other.host).resolvedModule;
+      } catch {
+        continue;
+      }
+      if (!m || m.isExternalLibraryImport || !insideRoot(m.resolvedFileName) || key(m.resolvedFileName).includes("/node_modules/")) continue;
+      found.add(relOfFile(m.resolvedFileName) ?? norm(m.resolvedFileName).slice(root.length + 1));
+    }
+    return [...found];
   }
 
   const implementations = new Map(); // statement list -> {name: function declaration with a body}
@@ -339,5 +370,5 @@ export function createSession(ts, request) {
 
   buildGroups();
   const nestedTooDeep = (rel) => skipped.has(key(abs(rel)));
-  return { root, abs, groups, nestedTooDeep, entry, relOfFile, resolveSpec, declSym, importSym };
+  return { root, abs, groups, nestedTooDeep, entry, relOfFile, resolveAll, declSym, importSym };
 }

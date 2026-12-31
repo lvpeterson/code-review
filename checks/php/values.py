@@ -9,8 +9,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
-from checks.php.tables import (ALL_USES, CODE_OPTIONS, OBJECT_MARKS, REPLY, SAFE_PROGRAMS, SHELL_CODE, SHELLS,
-                               SQL_TEXT, Use)
+from checks.php.tables import (ALL_USES, CHOSEN_REPLY, CODE_OPTIONS, OBJECT_MARKS, REPLY, SAFE_PROGRAMS,
+                               SHELL_CODE, SHELLS, SQL_TEXT, Use)
 
 TAINTED, PLAIN, UNKNOWN_STATE = "tainted", "plain", "unknown"
 _RANK = {PLAIN: 0, UNKNOWN_STATE: 1, TAINTED: 2}
@@ -27,6 +27,7 @@ _PLACED = _CONTEXT_USES | _URLS | {Use.PATH_READ, Use.INCLUDE, Use.REGEX, Use.PH
 _KEPT_MARKS = frozenset({"mixed", "lost", "quotes", "dbconn", "process", "guessed"}) | OBJECT_MARKS
 # A redirect whose constant start cannot lead to another host, whatever follows (the design, added after the Task 5
 # review): one "/" and the start of a path, or a relative file name and "?".
+_IN_QUERY = re.compile(r"\0no[^?#]*[?#]")      # of an address: a value, then constant text that begins a query
 _SAME_SITE = re.compile(r"/[^/\\\s\x00-\x1f]|(?:[\w~-]+/)*[\w~-][\w.~-]*\.[A-Za-z0-9]+\?")
 
 
@@ -70,8 +71,11 @@ _NO_LINK = re.compile(r"php://input\b|\$_SERVER\['HTTP_(?!REFERER|HOST|COOKIE)")
 
 
 def reach(source: str | None) -> int:
-    """Who chooses what comes from a source: 0 any site that the user opens, 1 the client itself, 2 another server."""
-    return 2 if (source or "").startswith(REPLY) else 1 if _NO_LINK.match(source or "") else 0
+    """Who chooses what comes from a source: 0 any site that the user opens, 1 the client itself, 2 another server,
+    3 a server that the request is not known to choose."""
+    if (source or "").startswith(CHOSEN_REPLY):
+        return 2
+    return 3 if (source or "").startswith(REPLY) else 1 if _NO_LINK.match(source or "") else 0
 
 
 def easiest(values) -> tuple[str | None, bool]:
@@ -232,6 +236,9 @@ def collapse(value: Value) -> Value:
         marks |= leaf.marks & ({"mixed", "lost", "quotes", "guessed"} if open_ else {"mixed", "lost", "guessed"})
     if SQL_TEXT.search(const_text(value)):
         marks |= {"sql"}
+    inputs = [leaf for leaf in leaves if leaf.state == TAINTED and "num" not in leaf.marks]
+    if inputs and all("called" in leaf.marks for leaf in inputs):     # all of it came out of an unknown function
+        marks |= {"called"}
     built = not value.either or "built" in value.marks or any(c.parts and not c.either for c in value.parts)
     return Value(worst(rest), value.source, safe=safe, params=value.params, maybe=maybe,
                  marks=marks | {"folded"} | ({"built"} if built else set()), keys=value.keys, fields=value.fields,
@@ -426,7 +433,7 @@ def _after_leaf(use: Use, context: tuple, leaf: Value) -> tuple:
         if tail == "" and leaf.state == PLAIN:
             tail = "\0base"             # a host that the operator set
         elif tail not in ("\0fixed",):
-            tail = "\0no"
+            tail = "\0no?" if _IN_QUERY.match(tail) else "\0no"
     elif use in (Use.PATH_READ, Use.INCLUDE, Use.REGEX):
         tail = tail if use is Use.REGEX else ""
     return quote, tail
@@ -453,7 +460,8 @@ def _leaf_safe(leaf: Value, use: Use, context: tuple, after: Value | None) -> tu
     if use in _URLS:
         if tail == "\0fixed":
             return True, soft
-        return use in leaf.safe and tail == "", soft
+        # behind a value and then a "?": which address it is was already decided, as far as that value allows
+        return use in leaf.safe and tail == "", soft or bool(_IN_QUERY.match(tail))
     if use in (Use.PATH_READ, Use.INCLUDE) and "base" in leaf.marks:
         ext = after.const if after is not None else None
         return (tail.endswith("/") and ext is not None and re.match(r"\.\w", ext) is not None), soft

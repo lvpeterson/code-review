@@ -406,11 +406,100 @@ What can be missed:
   a Java level written as an unresolved property are not reported. Gradle
   verification metadata and Maven checksum policy are not checked.
 
+## Resource, business flow and consumption rules
+
+Request values are followed inside one method and one call away from a route handler.
+
+| Id | Reports | REVIEW when |
+|---|---|---|
+| JAVA-RES-001 | A production body or upload size of -1 or over 1 GB in the config. Framework defaults are bounded and not reported. | The value is the default of a placeholder. |
+| JAVA-RES-002 | Login, token, password reset or one-time code endpoints and no rate limit, CAPTCHA or lockout anywhere. One per module. | Always. |
+| JAVA-DES-001 | Signup, checkout, payment, coupon or invite endpoints and no rate limit or CAPTCHA. One per module. A lockout does not count for these. Logins are reported once, by RES-002. | Always. |
+| JAVA-RES-003 | A PageRequest size from the request with no upper bound; a huge page-size setting or default; findAll() returned by an API route (at most 3 per module); GraphQL with no depth or complexity limit. | Always. |
+| JAVA-RES-004 | A request value used as a pattern, or a pattern such as (a+)+ applied to a request value. | The value is checked or wrapped first, comes through another method, or the pattern shape is not proven exponential. |
+| JAVA-RES-006 | A zip or gzip from the request unpacked with no count of bytes or entries. | Always. |
+| JAVA-CONSUME-001 | A RestTemplate, HttpClient, WebClient or RestClient response body that reaches SQL text, a command, a file path or an HTML response in the same method. | Always. |
+| JAVA-CONSUME-002 | Redirect.ALWAYS, LaxRedirectStrategy, or redirect following switched on explicitly. | The setting is a plain true, or the type is not proven. |
+
+What can be missed or suppressed:
+
+- Limits at a proxy, gateway outside the project or WAF cannot be seen. A name silences RES-002 and DES-001
+  (for the whole project) only when its words say rate limit, throttle, CAPTCHA, login attempts or
+  lockout, or it is a Bucket4j type, and it is in use: an annotation; a login or flow handler or one call away from it; a filter,
+  interceptor, aspect or authentication handler; web.xml; a gateway or bucket4j filter setting. Whether it
+  covers the endpoint is not checked. Other such names are listed in the finding. A limiter reached only
+  through two or more calls is listed, not trusted.
+- Login through web.xml form login or HTTP Basic alone is not counted as a login endpoint.
+- A login counter kept with Redis in a class or method whose name does not say login or auth, and a
+  lockout written in an ApplicationListener for failed logins, are not recognised: RES-002 is still reported.
+- A page size counts as capped only when an upper bound is seen (an if, a loop, Math.min, @Max, a project
+  method that does one of these) or a method that cannot be read is named clamp, cap, limit or restrict.
+  Any other wrapper is REVIEW.
+- A page size changed by another method, or a value passed through two or more methods, is not followed.
+- Paging helpers other than PageRequest (PageHelper and similar), and URL reads through library calls
+  such as ImageIO.read(url), are not checked.
+- RES-006 follows an upload copied or written to a file inside one method only. A file written by one
+  method and opened by another is not followed.
+- RES-004 does not report a value whose type is a number, id or enum. A restricted or unknown type is REVIEW.
+  split, replaceAll and matches on a receiver of unknown type (other than a lambda parameter) are not checked.
+- CONSUME-001 follows a StringBuilder that took the value, not other containers.
+- Any comparison of a count or size silences RES-006, without proof that it stops the read.
+- Exponential patterns built from overlapping alternatives, such as (a|aa)+, are not detected.
+- Body limits set in Java code are not checked, and neither are unresolved placeholders.
+- A response returned to the client as JSON, or passed to another method first, is not followed.
+
+## Logging and error handling
+
+These rules run on every Java project. Most look inside one method only.
+
+| Rule | Reports | REVIEW when | Can be missed |
+|---|---|---|---|
+| `JAVA-LOG-001` | a `String` request parameter or `getParameter`/`getHeader` value logged uncleaned, once per method | always (low) | values passed to another method, fields of a request object. Not reported where every message pattern of the logback or log4j2 file escapes line breaks or writes JSON (a scan note says so) |
+| `JAVA-LOG-002` | a password, secret, token, API key or `Authorization` header logged or printed; a whole request body, header map or object that prints its secret field | the name is a bare `token`, the holder or type is not clear, the whole body or object is logged, or it is in `main` | secrets under other names, values passed to another method first. Named constants are not reported (hardcoded secrets are another rule's job), nor masks and a few system settings (`user.dir`, `user.home`, `user.name`, `java.*`, `os.*`, the separators, `PWD`, `HOME`, `PATH`). Key material is left to `JC-016` |
+| `JAVA-LOG-003` | a failure handler, 401/403 answer or login with no log call, and no failure event listener; once per module | always | logging by a called service is only seen as far as the class itself |
+| `JAVA-LOG-004` | `${ctx:...}` or `${jndi:...}` in a log4j2 file | always | layouts built in code; the Log4j version is not checked here |
+| `JAVA-ERR-001` | a `catch` that is empty or only calls `printStackTrace()`, in a handler, filter, interceptor or security class | it is not empty, has a comment, catches a narrow type, or the class is only guessed to matter | a `catch` that does other work but never logs; helper classes. `InterruptedException`, `NumberFormatException` and `close()` (also behind `if`) are skipped |
+| `JAVA-ERR-002` | exception text or stack trace put in the response or returned by a handler; `server.error.include-*` in production | the exception type is narrow, the text goes through a project method or into a page model, or the setting is `on-param`, or the method is under a dev-only `@Profile` or tests the profile or a dev/debug flag, or the text is set on a field or through a getter of a local object | text returned by a helper or service; messages of the project's own and validation exceptions are by design and skipped, and so is what `contains`, `equals`, `length` and the like say about a message; an object filled through another local or a helper |
+| `JAVA-ERR-003` | a `catch` in an access check that grants access (`return true`, granted, authenticated token). Certain only in a bean method a security expression calls, a voter, provider, permission or authorization manager, or an interceptor that can also refuse | the request only goes on after the `catch` or from it (filters), the interceptor shows only half of the proof or refuses only in a `catch`, the method is only a check by its name, or an anonymous token is returned | checks split over several methods, reactive chains. An interceptor that never refuses (in a `catch` or outside) and checks no credential, and a filter that sets the authentication and carries on, are not reported. Under `!@bean.method()` a `return false` from a `catch` is not seen |
+| `JAVA-ERR-004` | an API with no `@ControllerAdvice`, `ExceptionMapper`, error page or `server.error` setting; once per module | always (low) | a handler added by a library |
+
+## Configuration rules
+
+`checks/javaengine/rules_config.py`, for every Java project. Settings are read
+per module as production would see them. A profile expression (`!`, `&`, `|`,
+brackets) is left out only when it cannot be true in production: dev, develop,
+test, local, it, ci, e2e and mock names (whole or as a word, `local-dev`) are
+off, prod, production, prd and live are on, every other name may be either. A
+name holding not, non, no or a production word counts as unknown. A finding is
+certain only when it holds for a plain `prod` whatever else is active; one that
+needs prd, live, another name (cloud, not-dev) or such a name to be off is
+REVIEW. The same goes for `@Profile` in code and `<beans profile>` in XML.
+A profile that the base settings switch on (`spring.profiles.include`) is still
+treated as unknown: what only its settings show is REVIEW, and a scan note says so.
+Two endpoint lists that only partly overlap (`env,beans` in the base settings and
+`env,mappings` under `!docker`) are REVIEW as well, even though `env` is open both
+ways, and the older certain `AUTH-004` on that line gives way; a scan note says so.
+
+| Rule | Reports | REVIEW when | Can be missed |
+|---|---|---|---|
+| `JAVA-CFG-001` CORS | any origin (or `null`) with credentials, or a reflected `Origin` header with credentials; `@CrossOrigin`, registry and `CorsConfiguration` code, response headers, actuator, gateway, Quarkus and XML settings | any origin without credentials, `"*"` origins with credentials (Spring 5.3+ rejects it), origins or credentials that cannot be read, a weak origin check, a call that takes the `Origin`, or takes the request before the header is written, and could not be read (it may be the allow-list; logging and header reads do not count), an allow-list on a variable other than the one written, a condition, an application whose chains are all token-only. A null or empty test is not a check | `web.xml` CORS filters, an allow-list check that does not guard the write, origins from `@ConfigurationProperties` without credentials in the same place, settings split across methods |
+| `JAVA-CFG-002` headers | all headers or frame options turned off (Java and XML) | no HTML found, a condition, another framing rule that could not be read, HTML pages with no Content-Security-Policy (once per module) | Nothing is reported where the same method sets another frame rule (`frame-ancestors`, an `X-Frame-Options` writer). Headers removed by a filter; a missing CSP without Spring Security |
+| `JAVA-CFG-003` actuator | sensitive endpoints exposed and reachable without login, health details shown to all | login cannot be told, placeholder values, own management port, no actuator dependency found, `show-values=always` behind a login, only `heapdump` with no setting for it (closed by default from Spring Boot 3.5). Endpoints turned off by `enabled` or `access` settings are not reported | `EndpointRequest` matchers give REVIEW; settings made in code; Quarkus management endpoints. The older `AUTH-004` and `AUTH-005` checks do not read the settings that turn an endpoint off |
+| `JAVA-CFG-004` dev features | H2 console, `debug`/`trace`, an H2 server open to others | devtools as a runtime dependency, remote devtools or Quarkus remote development, H2 not found in the build, `debug` with no Spring Boot in the build | other dev tools |
+| `JAVA-CSRF-001` | CSRF off (or `/**` exempted) on a chain with form, OAuth2, SAML or remember-me login | the login cannot be told, HTTP Basic, client certificates, a filter that reads cookies, a condition (on turning CSRF off or the login on), a session login with no CSRF defence at all. A STATELESS or bearer-token chain is not reported | custom `requireCsrfProtectionMatcher`, narrower exemptions, a matcher object of the project's own, a token filter that reads a cookie through another class |
+| `JAVA-INV-001` | API description, GraphiQL or introspection on in production (certain only when a setting turns it on and no login guards it) | on by default, or login unknown | UIs added by hand, springdoc or springfox declared only in a parent build (a child's `enabled=true` is not read: REVIEW), Quarkus `/q/openapi` |
+| `JAVA-INV-002` | the same route mapped under an older version; debug and test controllers (always REVIEW) | always | versions in headers or parameters |
+| `JAVA-CRY-002` | HSTS turned off, requests forced to HTTP | no login found, a condition, plain HTTP required for some paths only; form or Basic login with no TLS setting or redirect (once per application) | TLS set up in `web.xml`, the container or a proxy (the reason it is REVIEW) |
+
+`AUTH-003..005` and `CONFIG-002` are dropped only where one of these findings
+sits on the same line.
+
 ## What's not covered at all
 
 Real gaps, not built this session, worth knowing about explicitly rather
 than assuming silence means "clean":
 
+- **Timeouts** -- network calls without a timeout are not checked.
 - **Custom authorization checks (the tree-sitter engine)** -- a route that
   rests on a custom `AuthorizationManager` (`access(...)`), an
   `AccessDecisionVoter`, a bean check (`@PreAuthorize("@bean.check(#id)")`)

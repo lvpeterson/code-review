@@ -11,7 +11,7 @@ from collections import namedtuple
 from checks.php.flow import Hit
 from checks.php.parse import _preorder
 from checks.php.project import _CLASSES, _INCLUDES, Project
-from checks.php.sinks import lead
+from checks.php.sinks import address_in_doubt, lead, unchosen_reply
 from checks.php.tables import REPLY, SUPERGLOBALS, XML_FLAGS, Use
 from checks.php.values import PLAIN, TAINTED, const_text, is_built, judge, safe_for
 from core.models import Finding
@@ -43,8 +43,6 @@ CMP = Rule("PHP-CMP-001", "Loose comparison of a secret", "", "high")
 LOWER = {"high": "medium", "medium": "low"}
 _RAISED = {"medium": "high", "low": "medium"}
 _PUBLIC = re.compile(r"(?:^|/)(?:public|public_html|htdocs|www|wwwroot|webroot|uploads?|images?|media)/", re.I)
-# an address that stays on this site, whatever follows: not on the list of safe forms, so never certain
-_RELATIVE = re.compile(r"(?:/(?![/\\])[^\s]|[?#]|\.{1,2}/|[\w.~-]+[/?#]|[\w-]+\.php)")
 _OWN_ADDRESS = re.compile(r"HTTP_HOST|PHP_SELF|REQUEST_URI")
 _PATHS = frozenset({Use.PATH_READ, Use.PATH_WRITE, Use.UPLOAD, Use.PHAR})
 
@@ -56,16 +54,10 @@ def reply_only(hit: Hit) -> bool:
     return bool(certain) and all((leaf.source or "").startswith(REPLY) for leaf in certain)
 
 
-def _based(value) -> bool:
-    """Whether every way to the address begins with something that is neither written here nor the client's."""
-    if value.either:
-        return all(_based(choice) for choice in value.parts if choice.state == TAINTED)
-    if not value.parts:
-        return False
-    first = value.parts[0]
-    if first.either and all(choice.const is not None for choice in first.parts):
-        return False        # every base is written here, and the walk has judged each
-    return first.state != TAINTED and first.const is None
+def unchosen_only(hit: Hit) -> bool:
+    """Whether what certainly reaches the call is only replies of servers that the request is not known to choose."""
+    certain = [leaf for leaf, soft in judge(hit.value, hit.use) if leaf.state == TAINTED and not soft]
+    return bool(certain) and all(unchosen_reply(leaf.source) for leaf in certain)
 
 
 def _doubtful(hit: Hit, bad: list) -> bool:
@@ -85,11 +77,8 @@ def _doubtful(hit: Hit, bad: list) -> bool:
     if use is Use.SORT:
         return hit.kind != ""
     if use in (Use.URL, Use.HEADER):
-        start = lead(value)
-        if start and _RELATIVE.match(start):
+        if address_in_doubt(value):      # relative, or one that the program set, which may or may not end in "/"
             return True
-        if _based(value):
-            return True         # an address the program set, which may or may not end in "/"
         return use is Use.HEADER and all(_OWN_ADDRESS.search(leaf.source or "") for leaf in leaves)
     return use is Use.LOG and reply_only(hit)
 
