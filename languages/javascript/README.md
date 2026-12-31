@@ -461,6 +461,7 @@ slow (3,000 methods in one class, or 1,500 documentation mounts, take 10 to 15 s
   reasons listed).
 - **JS-AUTHZ-002** (A01): auth-looking middleware on which no path denies a request
   (no 401/403, no thrown auth error, no redirect to login, no `next(error)`).
+- **JS-AUTHZ-004, -005, -006**: see "Records (data layer)".
 - **JS-NODE-001**: see "Plain Node servers".
 - **JS-CFG-001** (Web 2025 A02): CORS configured for any origin (`cors()` with no options,
   `origin: true`, `'*'`, a match-all regex, an origin callback that reflects the request),
@@ -558,6 +559,32 @@ Server code only.
 
 Not covered: browser DOM sinks, `res.locals` in templates, values that reach `dangerouslySetInnerHTML`
 through a function or component, template engines not named above, and `pino-pretty`.
+
+## Records (data layer)
+
+Access to single records (`checks/jsengine/rules_records.py`, tables in
+`checks/jsengine/taint_tables_records.py`): Mongoose, MongoDB, Sequelize, TypeORM, Prisma, Knex, Drizzle,
+`pg` and `mysql`. There is at most one finding for each route.
+
+- **JS-AUTHZ-004** ownership: a record is loaded, changed or deleted by an id from the request, and nothing
+  ties it to the signed-in user. Quiet: the filter also holds the user (`where: {id, userId: req.user.id}`),
+  a field of the record (or the id) is compared with the user and the request is refused, a second query
+  asks for both, or the query is on the user's own object. It cannot be proven from code, so it is `REVIEW`;
+  the exception (`medium`) is a route behind a login that changes or deletes by the id alone, where the
+  handler looks at the user nowhere. Reads are `low`, one for each model. Routes behind an admin or role
+  check are one `low` `REVIEW` for each file.
+- **JS-AUTHZ-005** mass assignment: the request body or query, or a spread of it, is written to a record.
+  Quiet: named fields, `pick`, a `zod` object schema (not `passthrough`), `joi` with `stripUnknown`, a Nest
+  DTO behind a global `ValidationPipe` with `whitelist`, a Fastify body schema with
+  `additionalProperties: false`. A filter whose effect cannot be read is `REVIEW`.
+- **JS-AUTHZ-006** exposure: a whole record with a secret field (password, hash, token, secret, salt, ...)
+  is sent. The schema is read from Mongoose, Sequelize, TypeORM, Prisma (`*.prisma`) and Drizzle
+  definitions. Quiet: `select`/`omit`/`exclude`, `select: false`, a `toJSON` transform, `@Exclude` with
+  `ClassSerializerInterceptor`, or a serializer. A `User` or `Account` whose schema was not found is `REVIEW`.
+
+Not covered: ids that were not traced to a request (also `+req.params.id`), ownership rules set up in the
+database or in a query hook (these turn certain findings into `REVIEW`), `req.user` sent as it is, records
+sent by Next.js pages, raw SQL other than a fixed `WHERE`, and keys that are not named like an id.
 
 ## What still needs a human
 

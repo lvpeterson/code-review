@@ -8,7 +8,7 @@ order of that table: all discoveries first, then the resolutions, so no result d
 which analyzer is asked first. Results are cached on `model.cache`.
 
 Findings tied to a framework's routes (JS-AUTHZ-001, IDOR-001) go to that framework's
-analyzer. Project-wide findings (JS-AUTHZ-002, JS-CFG-001, JS-INJ-*, JS-PATH-001, JS-SSRF-001,
+analyzer. Project-wide findings (JS-AUTHZ-002, JS-AUTHZ-004 to -006, JS-CFG-001, JS-INJ-*, JS-PATH-001, JS-SSRF-001,
 JS-REDIR-001, JS-XSS-*, JS-LOG-001, JS-NODE-001)
 go to the owner, the first JS analyzer that runs in the scan, whatever the detector found,
 so a forced `--framework` never drops them.
@@ -25,7 +25,7 @@ from checks import idor as idor_checks
 from checks.jsengine import (auth, auth_fastify, auth_nestjs, auth_nextjs, project, routes_express, routes_fastify,
                              routes_hono, routes_koa, routes_nestjs, routes_nextjs, routes_node, rules_auth,
                              rules_cors, rules_injection, rules_node, rules_output,
-                             rules_places, taint)
+                             rules_places, rules_records, taint)
 from checks.jsengine.common import mark_test_routes, unrun
 from checks.jsengine.exprs import is_test_file
 from checks.jsengine.project import ProjectModel
@@ -146,6 +146,9 @@ def _results(model: ProjectModel, target: Path) -> dict:
         "paths, outbound addresses, redirects and headers were not checked")
     shared += _guarded(model, "rules_output", lambda: rules_output.check(
         model, [r for fw in _FRAMEWORKS for r in out[fw][0]]), [], "cross-site scripting and logs were not checked")
+    shared += _guarded(model, "rules_records", lambda: rules_records.check(
+        model, [r for fw in _FRAMEWORKS for r in out[fw][0]]), [],
+        "ownership of records, mass assignment and exposed fields were not checked")
     _guarded(model, "mark_test_routes", lambda: mark_test_routes(
         model, [r for fw in _FRAMEWORKS for r in out[fw][0]]), None)
     for fw in _FRAMEWORKS:
