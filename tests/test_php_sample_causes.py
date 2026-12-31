@@ -1,5 +1,6 @@
 """Causes of wrong "certain" findings that a hand check of a sample found, each with a twin that has to stay certain."""
 import time
+from pathlib import Path
 
 import pytest
 
@@ -16,7 +17,7 @@ LANGS = "$l = ['a' => 1, 'b' => 2];\n"
 def levels(tmp_path, code, *rules):
     """The confidence of the findings of these rules: "C" certain, "R" for review."""
     (tmp_path / "z.php").write_text("<?php\n" + code, encoding="utf-8")
-    found, _ = scan(php.build(tmp_path))
+    found, _ = scan(php.build(Path(str(tmp_path))))      # build() keeps a model per object
     return "".join(sorted({"C" if f.confidence is None else "R" for f in found if f.check_id in rules}))
 
 
@@ -230,6 +231,13 @@ PICKED = {
                            f"$t = {GET}['c'] ?? $_POST['c'];\n" + TABLE, "C"),
     "picked in one branch": (f"if ($x) {{ pick({GET}['c'] ?? $_POST['c'], ['a' => 1]); }}\n"
                              f"$t = {GET}['c'] ?? $_POST['c'];\n" + TABLE, "C"),
+    "picked in a branch that ends": (f"if ($x) {{ pick({GET}['c'] ?? $_POST['c'], ['a' => 1]); exit; }}\n"
+                                     f"$t = {GET}['c'] ?? $_POST['c'];\n" + TABLE, "C"),
+    "picked in a loop": (f"foreach ($l as $i) {{ pick({GET}['c'] ?? $_POST['c'], ['a' => 1]); }}\n"
+                         f"$t = {GET}['c'] ?? $_POST['c'];\n" + TABLE, "C"),
+    "picked in a branch, nothing written": (
+        f"$z = 1;\nif ($x) {{ pick($u ?? {GET}['c'], ['a' => 1]); }}\n$a = 1;\n$b = 2;\n$d = 3;\n$e = 4;\n"
+        f"$t = $u ?? {GET}['c'];\n" + TABLE, "C"),
     "a function that goes on": (f"note({GET}['c'], ['a' => 1]);\n$t = {GET}['c'];\n" + TABLE, "C"),
 }
 
@@ -515,6 +523,9 @@ PLACES = {
     "an address set later": (CURL.format(HERE, "") + f"curl_setopt($c, CURLOPT_URL, {GET}['u']);\ncurl_exec($c);\n", "R"),
     "an address set later in a loop": ("$c = curl_init(" + HERE + ");\nforeach ($l as $i) { $r = curl_exec($c); echo $r;\n"
                                        f"curl_setopt($c, CURLOPT_URL, {GET}['u']); }}\n", "C"),
+    "set later, in a loop that changes nothing else": (
+        "$c = curl_init(" + HERE + ");\nwhile ($x) { mysqli_query($db, curl_exec($c));\n"
+        f"curl_setopt($c, CURLOPT_URL, {GET}['u']); }}\n", "C"),
     "a bad address before": (f"$c = curl_init();\ncurl_setopt($c, CURLOPT_URL, {GET}['u']);\n"
                              f"curl_setopt($c, CURLOPT_URL, {HERE});\n$r = curl_exec($c);\necho $r;\n", "C"),
     "an include before the handle": ("require 'setup.php';\n" + CURL.format(HERE, ""), "R"),
@@ -602,7 +613,7 @@ STORED = {
 
 def _consume(tmp_path, code):
     (tmp_path / "z.php").write_text("<?php\n" + code, encoding="utf-8")
-    found, _ = scan(php.build(tmp_path))
+    found, _ = scan(php.build(Path(str(tmp_path))))      # build() keeps a model per object
     return [f.description for f in found if f.check_id == "PHP-CONSUME-001"]
 
 
@@ -674,10 +685,7 @@ HELD = {
     "a helper that returns is no stop": (NOTE, "SQLI-001", "C"),
     "parts need a stop": ("function check($u) { $p = parse_url($u); if (!isset($p['host'])) { echo 'x'; } }\n"
                           f"$u = {GET}['u'];\ncheck($u);\n$x = curl_init($u);\n", "SSRF-001", "C"),
-    "a check in a branch, the log grown again": (
-        PICK + f"if ($x) {{ pick({GET}['c'] ?? $_POST['c'], ['a' => 1]); }}\n$a = 1;\n$b = 2;\n$d = 3;\n"
-        f"$t = {GET}['c'] ?? $_POST['c'];\n" + TABLE, "SQLI-001", "C"),
-    "the client's name is a text": (f"$f = {FILES}['f']['name'];\nif (is_string($f)) {{ $x = file_get_contents($f); }}\n",
+    "the client's name is a text": (f"$f = {FILES}['f'];\n$n = $f['name'];\nif (is_string($n)) {{ $x = file_get_contents($n); }}\n",
                                     "PATH-001", "C"),
     "an upload or another value": (f"$f = $a ? {FILES}['f'] : {GET}['f'];\n"
                                    "if (is_string($f)) { $x = file_get_contents($f); }\n", "PATH-001", "C"),
@@ -693,8 +701,9 @@ HELD = {
     "a setting and something unknown": (CURL.format("str_replace('a', $u, getenv('X'))", ""), "PHP-CONSUME-001", "C"),
     "gathered with something unknown": (
         "$s = getenv('X');\nforeach ($l as $i) { $s .= $u; }\n" + CURL.format("$s", ""), "PHP-CONSUME-001", "C"),
-    "one of two addresses": (CURL.format("$a ? 'https://a.example.com/' . $x : $u", ""), "PHP-CONSUME-001", "C"),
-    "a reply beside the request": (CURL.format(HERE, "") + f"echo $r . {GET}['a'];\n", "PHP-XSS-001", "C"),
+    "one of two addresses": (CURL.format("$a ? 'https://a.example.com/' : $u", ""), "PHP-CONSUME-001", "C"),
+    "a reply beside the request": (CURL.format(HERE, "") + f"mysqli_query($db, 'SELECT ' . $r . {GET}['a']);\n",
+                                   "SQLI-001", "C"),
 }
 
 

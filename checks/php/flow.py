@@ -2532,8 +2532,7 @@ class _Walker(Sinks):
             return known, known
         # functions of one name, all listed: a check when every one of them is. A method that only has the same name
         # as one of another class says nothing: which one runs is not known
-        if target.candidates and not target.cut and node.type == "function_call_expression" \
-                and all(f.node.type == "function_definition" for f in target.candidates):
+        if target.candidates and all(f.node.type == "function_definition" for f in target.candidates):
             tested = frozenset.intersection(*(self.guards_of(f)[1] for f in target.candidates))
             known = [(self._guard_key(a), a, "maybe") for i, a in enumerate(args) if i in tested and self._guard_key(a)]
             return known, known
@@ -2649,6 +2648,7 @@ class _Walker(Sinks):
         if found is None:
             return False
         place, last, entries = found
+        # the log is cut back where a branch ends, so the place of the check is gone with it
         return (len(self.env.log) >= place and self.env.log[place - 1] is last
                 and all(self.env.data.get(name) is entry for name, entry in entries))
 
@@ -3284,7 +3284,7 @@ class _Walker(Sinks):
             out = changed(made(values))
             return replace(out, safe=frozenset({Use.URL_AFTER, Use.URL_AFTER_SINGLE}),
                            maybe=out.maybe | tables.FILTER_DOUBT)
-        numbers = "num" in first.marks or name in tables.SELECTORS and is_number(first)
+        numbers = "num" in first.marks or name in tables.SELECTORS
         if name in tables.KEEP_ESCAPED and values and not numbers and all(v.state == PLAIN for v in values[1:]):
             kept = safe_uses(first) & _HTML_FAMILY if first.state != PLAIN else frozenset()
             if Use.HTML in kept:
