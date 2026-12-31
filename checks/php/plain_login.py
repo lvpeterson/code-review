@@ -19,7 +19,7 @@ from checks.php.harmless import (CLIENT, HARMLESS_CALLS, HARMLESS_CLASSES, HARML
 from checks.php.login import EFFECT, PROOF, UNKNOWN, Login, Step, judge
 from checks.php.login_seen import LoginSeen
 from checks.php.nodes import _EXITS, _children, _exits, _named_call, _operator
-from checks.php.pages import Page, framework_files, inert, pages
+from checks.php.pages import Page, framework_files, inert, not_served, pages
 from checks.php.parse import _preorder, node_text
 from checks.php.project import (_CALLS, _CLASSES, _INCLUDES, Budget, Func, PhpFile, Project, _arguments, _bare,
                                 _literal, _value)
@@ -1627,6 +1627,11 @@ def findings(project: Project, found: list[_Judged], made: list[Route], others: 
         if skipped:
             notes[-1] += (f" Files that boot Laravel or Symfony are not judged ({len(skipped)}): "
                           f"{', '.join(skipped[:5])}.")
+        outside_root = not_served(project)
+        if outside_root:
+            notes[-1] += (f" Files of a Laravel or Symfony application outside its web root ({len(outside_root)}) are "
+                          "not pages, unless the server hands out more than that folder: "
+                          f"{', '.join(outside_root[:5])}{', ...' if len(outside_root) > 5 else ''}.")
         other = _other_includes(project)
         if other:
             notes[-1] += (f" Includes of files with another extension, whose PHP is not read, writes of the session "

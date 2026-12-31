@@ -16,6 +16,7 @@ _PRINTS = frozenset({"printf", "vprintf", "print_r", "var_dump", "readfile", "fp
 # boots Laravel or Symfony: the routes are the framework's, the file is no page
 _FRONT = re.compile(rb"bootstrap/app\.php|autoload_runtime\.php|Illuminate\\(?:Contracts\\)?(?:Http|Foundation)"
                     rb"|Symfony\\Component\\HttpKernel|\bApp\\Kernel\b|\bnew\s+\\?AppKernel\b")
+_FRONT_FILES = frozenset({"index.php", "app.php"})
 _SETTINGS = frozenset({"getenv", "dirname", "define", "array"})
 # functions that only compute, which a `define` of settings may call
 _COMPUTES = _SETTINGS | frozenset({"realpath", "rtrim", "trim", "ltrim", "str_replace", "basename", "strtolower",
@@ -46,7 +47,35 @@ _OWN = "?"          # nor this one: whether the project has a `defined` of its o
 
 
 def pages(project: Project) -> list[Page]:
+    return _pages(project)[0]
+
+
+def not_served(project: Project) -> list[str]:
+    """The files that would be pages, but that lie in a Laravel or Symfony application outside its web root."""
+    return _pages(project)[1]
+
+
+def _served(project: Project) -> dict[str, str]:
+    """The folder of each application of a framework -> its web root, where the file that boots the framework is."""
+    out: dict[str, str] = {}
+    for rel in framework_files(project):
+        parts = rel.split("/")
+        if len(parts) > 1 and parts[-2].lower() in WEB_ROOTS and parts[-1].lower() in _FRONT_FILES:
+            out["".join(p + "/" for p in parts[:-2])] = "/".join(parts[:-1]) + "/"
+    return out
+
+
+def _pages(project: Project) -> tuple[list[Page], list[str]]:
+    known = getattr(project, "_page_files", None)
+    if known is None:
+        known = project._page_files = _find(project)
+    return known
+
+
+def _find(project: Project) -> tuple[list[Page], list[str]]:
     included = _included(project)
+    served = _served(project)
+    hidden = []
     known: dict = {}        # a file -> whether it only defines things
     out = []
     for rel, file in sorted(project.files.items()):
@@ -61,10 +90,15 @@ def pages(project: Project) -> list[Page]:
         read, prints, defines = _top(project, file, known if root is None else None)
         if defines or root is None and rel in included and not read & _REQUEST:
             continue
+        app = max((a for a in served if rel.startswith(a)), key=len, default=None)
+        # one that reads the request itself was written to be opened, wherever it lies
+        if app is not None and not rel.startswith(served[app]) and root is None and not read & _REQUEST:
+            hidden.append(rel)
+            continue
         address = "/" + "/".join(parts if root is None else parts[root + 1:])
         methods = ("GET", "POST") if re.search(rb"\$(?:_POST|_REQUEST|_FILES|HTTP_POST_VARS)\b", text) else ("GET",)
         out.append(Page(rel, address, methods))
-    return out
+    return out, hidden
 
 
 def framework_files(project: Project) -> list[str]:
