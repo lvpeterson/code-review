@@ -578,7 +578,8 @@ export function lowerFile(ts, S, entry, rel) {
           : [{ k: "assign", line: line(n.initializer), target: ex(n.initializer), value: iter, op: "=" }];
         // `for await` lets the caller go on, like any `await`
         const head = n.awaitModifier ? { k: "await", line: line(n), e: iter } : iter;
-        return [{ k: "loop", line: line(n), head: [head], body: [...bound, ...body(n.statement)] }];
+        const each = n.kind === K.ForOfStatement ? { of: bound.length } : {};
+        return [{ k: "loop", line: line(n), ...each, head: [head], body: [...bound, ...body(n.statement)] }];
       }
       case K.SwitchStatement:
         return [{
