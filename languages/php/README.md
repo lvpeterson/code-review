@@ -211,8 +211,8 @@ care. The findings are those of the version before the fixes that came out of it
 | `php / code` | `LANG-COV-001`; AUTH-001, PHP-AUTHZ-004 (plain PHP pages); PHP-XSS-001, PHP-XSS-002 (plain PHP and HTML output); SQLI-001, CMD-001, PHP-INJ-001 (code), PHP-INJ-002 (include), PHP-INJ-003 (LDAP, XPath, MongoDB), PHP-INJ-004 (variable overwrite), PHP-INJ-005 (templates); PATH-001, PHP-UPL-001, DESER-001, SSRF-001, XML-001, REDIRECT-001, SORT-001, PHP-CMP-001, PHP-LOG-001, PHP-RES-002, PHP-CONSUME-001; SECRET-001..006 over PHP and `.env` files |
 | `crypto / php` | PHP-001..015, see `languages/crypto/README.md` |
 
-Not checked: the routes, login and permission checks of Symfony and other
-frameworks (those of Laravel and WordPress: see below), roles and ownership, mass assignment, Blade and Twig
+Not checked: the routes, login and permission checks of other
+frameworks (those of Laravel, Symfony and WordPress: see below), roles and ownership, mass assignment, Blade and Twig
 templates, CSRF protection, sessions and error handling, configuration,
 mail headers, links built from the `Host` header, Composer dependencies.
 Run `--sca` for known-vulnerable packages in `composer.lock`.
@@ -252,6 +252,35 @@ is not judged.
 - **Missed:** a check under a name of its own that shows no stop in the handler
   or a helper reads as unprotected; model events and observers that refuse; a
   status or rule that is held in a variable or passed to a helper.
+
+## Symfony: routes
+
+- **Listed:** the routes of attributes, annotations, and YAML, XML and PHP route
+  files, also those that a directory or glob import takes from outside
+  `config/`. Routes that could not be listed (of bundles, of other route
+  libraries, in files that cannot be read) are named in one REVIEW finding.
+- **No route is called protected.** It is unknown, with the place named, when an
+  `access_control` rule, `IsGranted` or `denyAccessUnlessGranted` asks for a
+  login, and when something on the way may stop the request: in the handler,
+  the constructor, what they call, or a listener. A call whose target is not
+  known counts as such. Only a plain 404 in the handler does not count, for a
+  record that `find()` did not return for a part of the path, or for an entity
+  parameter. It is unprotected when nothing of the kind was seen.
+- **An open route that changes data is high and for review, never certain.** So
+  is a route that stays unknown only because of the redirect after its own
+  submitted form, when no login or permission check is named and nothing in the
+  form type looks at who is asking. The text names the redirect to look at.
+- **Low** is given only where a login is asked for by something that can have an
+  effect: a firewall with security on covers the path, or `IsGranted` is that
+  of Symfony 6.2 or later, or Sensio's with its bundle and its security
+  annotations not switched off.
+- **A voter that always grants** is certain only when everything it calls was
+  read and cannot throw; otherwise it is for review.
+- **Missed:** a service of a package that itself refuses; callbacks given to a
+  few rare PHP functions, such as `register_shutdown_function`; a check of the
+  user's password in a form type extension, a validation file or a data class
+  that only the controller names (the route then reads high, not quieter). An
+  access rule with a regular expression is not taken as a proven login.
 
 ## WordPress plugins and themes: entry points
 
