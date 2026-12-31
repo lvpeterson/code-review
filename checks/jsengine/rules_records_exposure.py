@@ -28,6 +28,8 @@ _RAW = ("_doc", "dataValues")
 _SECRET_MAKERS = re.compile(r"^(hash|hashSync|sign|randomBytes|randomUUID|uuid|uuidv4|nanoid|generateToken|"
                             r"createHash|createHmac|digest|toString)$")
 _BLANK, _SECRET, _OTHER = "blank", "secret", "other"
+# calls that are given a record and leave it as it is
+_LEAVES_IT = _SENDS | {"save", "insert", "stringify"}
 
 
 _COMPARISONS = {"==", "===", "!=", "!==", "<", ">", "<=", ">="}
@@ -39,6 +41,7 @@ class Rec(NamedTuple):
     sure: bool
     line: int
     live: bool  # a document: `delete` and a rest copy do not take a field out of it
+    why: str = ""  # what was seen that may take a field out, when that is not certain
 
 
 class Exposure:
@@ -165,63 +168,164 @@ class Exposure:
         return self.leaked(fn, inner, depth + 1)
 
     def _without(self, fn, name, found, since=0) -> list:
-        """What is left of the records held by `name` after what `fn` does to them."""
-        gone, deleted, unsure, doubt = set(), set(), set(), False
+        """What is left of the records held by `name` after what `fn` does to them. A field is out only when it
+        is taken out on every path, from the object itself, before that is sent; anything else that looks like
+        taking it out makes the record uncertain."""
+        gone, deleted, unsure, doubts = set(), set(), set(), []  # doubts: (fields or None, only a plain one, why)
 
-        def takes(f, held, after=0):
-            for into, more in zip((gone, deleted, unsure), self._takes(f, held, after)):
-                into.update(more)
-        aliases = {name}
+        def takes(f, held, after=0, outer=None):
+            written, removed, unread, doubtful = self._takes(f, held, after)
+            for field, is_delete, why in doubtful:
+                doubts.append(({field}, is_delete, why))
+            if outer:  # the loop or the call that runs the removals is itself not on every path
+                for fields, is_delete in ((written, False), (removed, True)):
+                    if fields:
+                        doubts.append((fields, is_delete, outer))
+            else:
+                gone.update(written)
+                deleted.update(removed)
+            unsure.update(unread)
+        aliases = {}  # the name of a loop or a callback for the elements -> why its removals do not count
         for d in _walk(fn.body):
             if d.get("k") == "call" and _method(d) in ("forEach", "map") and d.get("args") \
                     and ((d.get("callee") or {}).get("obj") or {}).get("id") == name:
                 each = self.code.function(d["args"][0].get("ref")) if d["args"][0].get("k") == "func" else None
                 if each and each.params and _method(d) == "forEach":
-                    takes(each, each.params[0].name)
+                    takes(each, each.params[0].name, outer=self._not_plain(fn, d, name))
             elif d.get("k") == "loop" and d.get("of") and d.get("body") \
                     and ((d.get("head") or [{}])[0] or {}).get("id") == name:
-                aliases.add(d["body"][0].get("name"))
-        for alias in aliases - {None}:
-            takes(fn, alias, since if alias == name else 0)
+                aliases[d["body"][0].get("name")] = d
+        for alias, loop in aliases.items():
+            if alias is None:
+                continue
+            body = loop["body"]
+            written, removed, unread, doubtful = self._takes(fn, alias, 0, ((id(fn.body), id(body)), 10 ** 9), body)
+            doubts.extend(({field}, is_delete, why) for field, is_delete, why in doubtful)
+            outer = self._not_plain(fn, loop, name)
+            for fields, is_delete, into in ((written, False, gone), (removed, True, deleted)):
+                if outer and fields:
+                    doubts.append((fields, is_delete, outer))
+                elif not outer:
+                    into.update(fields)
+            unsure.update(unread)
+        takes(fn, name, since)
         for c in iter_calls(fn):
-            at = [i for i, a in enumerate(c.get("args") or []) if a.get("id") == name]
-            if not at:
+            args = c.get("args") or []
+            at = [i for i, a in enumerate(args) if a.get("id") == name]
+            inside = [i for i, a in enumerate(args) if _raw_of(a) == name]
+            if not at and not inside:
                 continue
             targets = self.code.called(fn, c)
             for t in targets:
-                if at[0] < len(t.params):
-                    takes(t, t.params[at[0]].name)
-                    doubt = doubt or self._picks_keys(t)
-            if not targets and self._first_party(fn, c):
-                doubt = True  # it is handed to code that was not read, which may take fields out
+                if at and at[0] < len(t.params):
+                    takes(t, t.params[at[0]].name, outer=self._not_plain(fn, c, name))
+                    if self._picks_keys(t):
+                        doubts.append((None, False, f"`{render(c.get('callee') or {})}` takes out keys that are "
+                                                    "only known as it runs"))
+            if (not targets or inside) and self._may_change(c, at + inside):
+                doubts.append((None, False, f"`{render(c.get('callee') or {})}` is given the record, and what it "
+                                            "does to it was not read"))
+        for other in self._other_names(fn, name):
+            if self._changed(fn, other):
+                doubts.append((None, False, f"`{other}` is another name for the record and is changed"))
         out = []
         for r in found:
             fields = r.fields - gone - (set() if r.live else deleted)
-            if fields:
-                out.append(r._replace(fields=fields, sure=r.sure and not doubt and not fields & unsure))
+            if not fields:
+                continue
+            why = next((w for hit, is_delete, w in doubts
+                        if (hit is None or hit & fields) and not (is_delete and r.live)), "")
+            sure = r.sure and not why and not fields & unsure
+            out.append(r._replace(fields=fields, sure=sure, why=r.why or why))
         return out
 
-    def _puts(self, fn, value) -> str:
+    def _may_change(self, call, at) -> bool:
+        """Can the call, whose code was not read, change the record that stands at `at` in its arguments?"""
+        label = render(call.get("callee") or {})
+        if _method(call) in _LEAVES_IT or label.startswith("console."):
+            return False
+        return label != "Object.assign" or 0 in at
+
+    def _other_names(self, fn, name) -> set:
+        """`const d = user._doc`: the other names of the record."""
+        out = set()
+        for d in _walk(fn.body):
+            value = d.get("init") if d.get("k") == "var" else d.get("value") if d.get("k") == "assign" else None
+            other = d.get("name") if d.get("k") == "var" else (d.get("target") or {}).get("id")
+            value = value or {}
+            if other and other != name and (value.get("id") == name or _raw_of(value) == name):
+                out.add(other)
+        return out
+
+    def _changed(self, fn, name) -> bool:
+        written, deleted, unsure, doubtful = self._takes(fn, name, 0)
+        if written or deleted or unsure or doubtful:
+            return True
+        return any(self._may_change(c, at) for c in iter_calls(fn)
+                   if (at := [i for i, a in enumerate(c.get("args") or []) if a.get("id") == name]))
+
+    def _refs(self, fn, name) -> list:
+        """[(blocks, line)] of where the record leaves `fn`: the send, the callback that sends, or the returns."""
+        if self.at:
+            chain = self.code.chain(self.at[0])
+            if chain[0] is fn:
+                return [(self.at[1], self.at[2])]
+            for child, parent in zip(chain, chain[1:]):
+                if parent is fn:
+                    node = next((d for d in _walk(fn.body) if d.get("k") == "func" and d.get("ref") == child.id), None)
+                    if node is not None:
+                        _, blocks, line = _place(fn, node)
+                        return [(blocks, line)]
+        found = [(blocks, s.get("line", 0)) for blocks, s in _statements(fn.body)
+                 if s.get("k") == "return" and any(x.get("k") == "name" and x.get("id") == name
+                                                   for x in _walk(s.get("e") or {}))]
+        return found or [((id(fn.body),), 10 ** 9)]
+
+    def _not_plain(self, fn, node, name, ref=None) -> str:
+        """"" when `node` runs on every path before the record leaves `fn`, else what keeps it from that."""
+        _, blocks, line = _place(fn, node)
+        for around, last in [ref] if ref else self._refs(fn, name):
+            if line > last:
+                return f"the field is taken out after it is sent (line {line})"
+            if blocks != around[:len(blocks)] or _under_condition(fn, node):
+                return f"the field is taken out only on some paths (line {line})"
+        return ""
+
+    def _puts(self, fn, value, depth=0) -> str:
         """What a value written to a secret field leaves in it: nothing of it, a new secret, or what cannot
-        be told."""
-        f, v = _value_of(self.code, fn, value)
-        v = v or {}
+        be told. A name with several values is judged by all of them."""
+        v = value or {}
+        for _ in range(5):
+            while v.get("k") == "await":
+                v = v.get("e") or {}
+            found = v.get("k") == "name" and self.code.lookup(fn, v.get("id"))
+            if not found or found[0] != "var" or any(keys for _, keys in found[2]):
+                break
+            values = [x for x, _ in found[2] if x is not None]
+            if len(values) == 1:
+                fn, v = found[1], values[0]
+                continue
+            if values and depth < 3:
+                kinds = {self._puts(found[1], x, depth + 1) for x in values}
+                return kinds.pop() if len(kinds) == 1 else _SECRET if _SECRET in kinds else _OTHER
+            break
         k = v.get("k")
         if k in ("null", "str", "num", "bool") or k == "name" and v.get("id") == "undefined" \
                 or k == "unary" and v.get("op") in ("!", "void") \
                 or k == "bin" and v.get("op") in _COMPARISONS:
             return _BLANK
         if k == "cond":
-            found = {self._puts(f, v.get("then")), self._puts(f, v.get("else"))}
+            found = {self._puts(fn, v.get("then"), depth + 1), self._puts(fn, v.get("else"), depth + 1)}
             return found.pop() if len(found) == 1 else _OTHER
         if k == "call" and (_method(v) == "Boolean" or _SECRET_MAKERS.match(_method(v))):
             return _BLANK if _method(v) == "Boolean" else _SECRET
-        return _SECRET if self.where.client_read(f, v) else _OTHER
+        return _SECRET if self.where.client_read(fn, v) else _OTHER
 
-    def _takes(self, fn, name, since=0) -> tuple:
-        """(fields written over, fields deleted, fields given a value that could not be told) of `name`."""
-        written, deleted, unsure = set(), set(), set()
-        for d in _walk(fn.body):
+    def _takes(self, fn, name, since=0, ref=None, within=None) -> tuple:
+        """(fields written over, fields deleted, fields given a value that could not be told, [(field, is it a
+        delete, why it does not count)]) of `name`. The last write of a field is the one that stands."""
+        events = []  # (line, field, "written" | "deleted" | "secret" | "unread", node, the object it is in)
+        for d in _walk(within if within is not None else fn.body):
             if d.get("k") == "unary" and d.get("op") == "delete":
                 if d.get("line", since) < since:  # taken out of what the name held before
                     continue
@@ -234,8 +338,7 @@ class Exposure:
                 pairs = [(first.get("v"), d["args"][1])] if first.get("k") == "str" and len(d["args"]) > 1 else \
                     [(p.get("key"), p.get("value")) for p in first.get("props") or []]
                 for key, given in pairs:
-                    puts = self._puts(fn, given or {})
-                    (written if puts == _BLANK else unsure if puts == _OTHER else set()).add(key)
+                    events.append((d.get("line", 0), key, self._puts(fn, given or {}), d, [name]))
                 continue
             elif d.get("k") == "assign":
                 target, value = d.get("target") or {}, d.get("value") or {}
@@ -247,14 +350,30 @@ class Exposure:
             if path[0] != name:
                 continue
             if value is None:  # a delete from the plain object under a document takes effect
-                (written if path[1:2] and path[1] in _RAW else deleted).add(_key_of(target))
+                raw = path[1:] and path[1] in _RAW
+                events.append((d.get("line", 0), _key_of(target), "written" if raw else "deleted", d, path))
                 continue
-            puts = self._puts(fn, value)
-            if puts == _BLANK:
-                written.add(_key_of(target))
-            elif puts == _OTHER:
-                unsure.add(_key_of(target))
-        return written, deleted, unsure
+            events.append((d.get("line", 0), _key_of(target), self._puts(fn, value), d, path))
+        written, deleted, unsure, doubtful = set(), set(), set(), {}
+        for _, field, kind, node, path in sorted(events, key=lambda x: x[0]):
+            if kind in (_BLANK, "written", "deleted"):
+                nested = path[1:] and not (len(path) == 2 and path[1] in _RAW)
+                why = f"the field is taken out of a nested object, `{'.'.join(path)}`" if nested \
+                    else self._not_plain(fn, node, name, ref)
+                if why:
+                    if field not in written | deleted:
+                        doubtful[field] = (kind == "deleted", why)
+                    continue
+                (deleted if kind == "deleted" else written).add(field)
+                unsure.discard(field)
+            else:  # a value that is not blank puts the field back
+                written.discard(field)
+                deleted.discard(field)
+                if kind == _OTHER:
+                    unsure.add(field)
+                else:
+                    doubtful.pop(field, None)
+        return written, deleted, unsure, [(f, d, w) for f, (d, w) in doubtful.items() if f not in written | deleted]
 
     def _picks_keys(self, fn) -> bool:
         """Does the helper take keys out that are only known as it runs?"""
@@ -754,8 +873,9 @@ _REWRITES = (r"\b(?:res|response|express\.response)\.(?:json|send)\s*=(?!=)", r"
              r"\bset(?:ReplySerializer|SerializerCompiler)\b")
 
 
-def _schema_names(code: Code, fn, e, depth=0) -> Optional[set]:
-    """The properties a JSON schema lets out, however deep; None when not all of it can be read."""
+def _schema_names(code: Code, fn, e, depth=0) -> Optional[tuple]:
+    """(the properties of the value itself, or of each item of a list; those at any depth) that a JSON schema
+    lets out; None when not all of it can be read."""
     fn, e = _held(code, fn, e)
     if (e or {}).get("k") != "obj" or depth > 6:
         return None
@@ -767,21 +887,23 @@ def _schema_names(code: Code, fn, e, depth=0) -> Optional[set]:
     if "items" in given:
         return _schema_names(code, fn, given["items"], depth + 1)
     if "properties" not in given:
-        return set() if kind in ("string", "number", "integer", "boolean", "null") else None
+        return (set(), set()) if kind in ("string", "number", "integer", "boolean", "null") else None
     f, props = _held(code, fn, given["properties"])
     if (props or {}).get("k") != "obj":
         return None
-    out = set()
+    top, deep = set(), set()
     for p in props.get("props") or []:
         inner = _schema_names(code, f, p.get("value"), depth + 1) if p.get("key") else None
         if inner is None:
             return None
-        out |= inner | {p["key"]}
-    return out
+        top.add(p["key"])
+        deep |= inner[1] | {p["key"]}
+    return top, deep
 
 
-def _response_schema(code: Code, route) -> tuple:
-    """(the names the response schema of the route lets out, or None; whether there is one that was not read)."""
+def _response_schema(code: Code, route, statuses: Optional[set]) -> tuple:
+    """(what the response schema lets out of an answer with one of these statuses, as `_schema_names` gives
+    it, or None when not every status has one; whether there is one that was not read)."""
     for fn, call in code.calls_by_line.get((route.file, route.line), ()):
         for a in call.get("args") or []:
             f, options = _held(code, fn, a)
@@ -797,18 +919,65 @@ def _response_schema(code: Code, route) -> tuple:
             f, response = _held(code, *found)
             if (response or {}).get("k") != "obj":
                 return None, True
-            names = set()
-            for p in response.get("props") or []:
-                key = str(p.get("key"))
-                if p.get("key") is None:
+            given = {str(p.get("key")).lower(): p.get("value") for p in response.get("props") or []}
+            if "none" in given or statuses is None:
+                return None, True
+            top, deep = set(), set()
+            for status in statuses:
+                key = next((k for k in (str(status), f"{status // 100}xx", "default") if k in given), None)
+                if key is None:
+                    return None, False  # this status is sent whole
+                inner = _schema_names(code, f, given[key])
+                if inner is None:
                     return None, True
-                if key.startswith("2") or key == "default":
-                    inner = _schema_names(code, f, p.get("value"))
-                    if inner is None:
-                        return None, True
-                    names |= inner
-            return names, False
+                top |= inner[0]
+                deep |= inner[1]
+            return (top, deep), False
     return None, False
+
+
+def _status_of(call) -> Optional[int]:
+    args = call.get("args") or []
+    v = args[0].get("v") if args and args[0].get("k") == "num" else None
+    return int(v) if v is not None else None
+
+
+def _statuses(code: Code, entry: Entry, fn, e) -> Optional[set]:
+    """The statuses `e` may be sent with: the one on its own send, else what the handler sets beside it, 200
+    when it sets none. None when a status is not written out."""
+    params = entry.handler.params
+    replies = {"reply", "res", "response"} | ({params[1].name} if len(params) > 1 and params[1].name else set())
+
+    def sets(c):
+        holder = (c.get("callee") or {}).get("obj") or {}
+        return _method(c) in ("code", "status") and re.split(r"[.(]", render(holder))[0] in replies
+    chained, standalone, top = set(), [], None  # calls that stand before a send
+    functions = [entry.handler] + ([fn] if fn is not entry.handler else [])
+    for f in functions:
+        for c in iter_calls(f):
+            if _method(c) in _SENDS:
+                before = [x for x in _links((c.get("callee") or {}).get("obj")) if sets(x)]
+                chained |= {id(x) for x in before}
+                if before and any(a is e for a in c.get("args") or []):
+                    status = _status_of(before[0])
+                    return None if status is None else {status}
+        for blocks, s in _statements(f.body):
+            for d in _walk(s):
+                if d.get("k") == "assign" and render(d.get("target") or {}).endswith(".statusCode"):
+                    v = d.get("value") or {}
+                    standalone.append((None, int(v["v"]) if v.get("k") == "num" else None))
+        standalone += [(c, _status_of(c)) for c in iter_calls(f) if sets(c)]
+    found = [status for c, status in standalone if c is None or id(c) not in chained]
+    if not found:
+        return {200}
+    if None in found:
+        return None
+    for blocks, s in _statements(entry.handler.body):
+        # a status set on every path before the answer replaces 200
+        if len(blocks) == 1 and s.get("k") not in ("if", "loop", "switch", "try", "return"):
+            top = next((status for c, status in standalone
+                        if c is not None and id(c) not in chained and any(x is c for x in _walk(s))), top)
+    return {top} if top is not None else {200, *found}
 
 
 def _exposure_findings(code: Code, schemas: Schemas, entries: list, wheres: dict) -> list:
@@ -821,24 +990,35 @@ def _exposure_findings(code: Code, schemas: Schemas, entries: list, wheres: dict
         found = []
         for fn, e, line in _sent(code, entry):
             judge.at = _place(fn, e)
-            found += [(x, fn, line) for x in judge.leaked(fn, e) if x.fields]
+            found += [(x, fn, line, e) for x in judge.leaked(fn, e) if x.fields]
         framework = entry.route.meta.get("framework")
         layers = _nest_layers(code, entry) if found and framework == "nestjs" else []
         doubt = f"`{layers[0]}`" if layers else "Code that rewrites the response" if rewrites else None
         if found and framework == "fastify":
-            names, unread = _response_schema(code, entry.route)
-            if names is not None:
-                found = [(x._replace(fields=x.fields & names), fn, line) for x, fn, line in found if x.fields & names]
-            elif unread:
-                doubt = doubt or "The response schema of the route"
+            kept = []
+            for x, fn, line, e in found:
+                names, unread = _response_schema(code, entry.route, _statuses(code, entry, fn, e))
+                if names is not None:
+                    top, deep = names
+                    x = x._replace(fields=x.fields & deep)
+                    wrapped = (_value_of(code, fn, e)[1] or {}).get("k") == "obj"
+                    if x.fields and (wrapped or not x.fields <= top):
+                        x = x._replace(sure=False, why=x.why or "the response schema names the field, and it was "
+                                                                "not matched to where the record stands")
+                elif unread:
+                    x = x._replace(sure=False, why=x.why or "the response schema of the route may take it out, "
+                                                            "and it could not be read")
+                if x.fields:
+                    kept.append((x, fn, line, e))
+            found = kept
         if not found:
             continue
-        best, fn, line = max(found, key=lambda x: (x[0].sure, -x[2]))
-        others = sorted({x.model for x, _, _ in found} - {best.model})
+        best, fn, line, _ = max(found, key=lambda x: (x[0].sure, -x[2]))
+        others = sorted({x.model for x, _, _, _ in found} - {best.model})
         sites.setdefault((code.rel(fn), line, best.model),
-                         (best.fields, best.sure and not doubt, entry.route, others, doubt))
+                         (best.fields, best.sure and not doubt, entry.route, others, doubt, best.why))
     out = []
-    for (rel, line, name), (fields, sure, route, others, doubt) in sorted(sites.items(), key=lambda x: x[0]):
+    for (rel, line, name), (fields, sure, route, others, doubt, why) in sorted(sites.items(), key=lambda x: x[0]):
         many = len(fields) > 1
         text = (f"A whole {name} record is sent in the response, with the field{'s' if many else ''} "
                 f"{', '.join(sorted(fields))}. No select, exclude, toJSON transform or serializer was found that "
@@ -847,6 +1027,8 @@ def _exposure_findings(code: Code, schemas: Schemas, entries: list, wheres: dict
             text += f" The same route also sends records with secret fields of {', '.join(others)}."
         if doubt:
             text += f" {doubt} may take fields out of what is sent, and what it does was not read."
+        elif why:
+            text += f" Not certain: {why}."
         elif not sure:
             text += " The schema, the model or what changes the record on the way could not be fully read."
         if _state(route) == "unprotected":
@@ -856,3 +1038,30 @@ def _exposure_findings(code: Code, schemas: Schemas, entries: list, wheres: dict
             model=code.model, route=route, api_surface=bool(route.meta.get("api_surface")),
             confidence=None if sure else "REVIEW"))
     return out
+
+
+def _raw_of(e) -> Optional[str]:
+    """The name of the record whose plain object `e` is: `user._doc`."""
+    if (e or {}).get("k") == "member" and e.get("prop") in _RAW:
+        return (e.get("obj") or {}).get("id")
+    return None
+
+
+def _under_condition(fn, node) -> bool:
+    """Is `node` behind `&&`, `||`, `??` or `?:` in its statement?"""
+    def walk(e, under):
+        if e is node:
+            return under
+        if isinstance(e, list):
+            return next((got for x in e if (got := walk(x, under)) is not None), None)
+        if not isinstance(e, dict):
+            return None
+        for key, value in e.items():
+            if isinstance(value, (dict, list)):
+                behind = e.get("k") == "cond" and key in ("then", "else") \
+                    or e.get("k") == "bin" and e.get("op") in ("&&", "||", "??") and key == "r"
+                got = walk(value, under or behind)
+                if got is not None:
+                    return got
+        return None
+    return bool(walk(fn.body, False))

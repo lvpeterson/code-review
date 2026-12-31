@@ -1238,3 +1238,92 @@ def test_role_checks_are_one_review_for_the_app(tmp_path, js_mode):
 ])
 def test_what_of_the_user_can_tie_a_record(tmp_path, js_mode, body, expected):
     _expect(_express(tmp_path, _route(body)), "JS-AUTHZ-004", expected, js_mode)
+
+
+# -- a schema lets out what the status that is sent declares ----------------------
+
+_FASTIFY = ("const fastify = require('fastify')();\nconst mongoose = require('mongoose');\n"
+            "const User = mongoose.model('User', new mongoose.Schema({ name: String, password: String, "
+            "refreshToken: String }));\n")
+_SHAPE = "{ type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' } } }"
+_FIND = "return User.findById(request.params.id);"
+
+
+@pytest.mark.parametrize("response,body,expected", [
+    ("{ 404: " + _SHAPE + " }", _FIND, "certain"),
+    ("{ 201: " + _SHAPE + " }", _FIND, "certain"),
+    ("{ 201: " + _SHAPE + " }", "reply.code(201);\n  " + _FIND, None),
+    ("{ 200: " + _SHAPE + " }", "reply.code(201);\n  " + _FIND, "certain"),
+    ("{ '2xx': " + _SHAPE + " }", "reply.code(201);\n  " + _FIND, None),
+    ("{ default: " + _SHAPE + " }", _FIND, None),
+    ("{ 400: " + _SHAPE + " }", "const u = await User.findById(request.params.id);\n"
+     "  if (!u) return reply.code(400).send({ error: 'no' });\n  return reply.send(u);", "certain"),
+    ("{ 200: " + _SHAPE + " }", "const u = await User.findById(request.params.id);\n"
+     "  if (!u) return reply.code(404).send({ error: 'no' });\n  return reply.send(u);", None),
+    ("{ 200: " + _SHAPE + " }", "reply.code(request.params.id);\n  " + _FIND, "review"),
+    # names are matched where the record stands
+    ("{ 200: { type: 'object', properties: { refreshToken: { type: 'string' }, user: " + _SHAPE + " } } }",
+     "const user = await User.findById(request.params.id);\n  return { refreshToken: 'x', user };", "review"),
+    ("{ 200: { type: 'object', properties: { password: { type: 'string' } } } }", _FIND, "certain"),
+])
+def test_a_schema_counts_for_the_status_that_is_sent(tmp_path, js_mode, response, body, expected):
+    code = (_FASTIFY + f"fastify.get('/users/:id', {{ schema: {{ response: {response} }} }}, "
+            f"async (request, reply) => {{\n  {body}\n}});\n")
+    _expect(_scan(tmp_path, {"server.js": code}, routes_fastify.discover), "JS-AUTHZ-006", expected, js_mode)
+
+
+# -- a field is out only when it is taken out on every path, before the send -----
+
+_TOOLS = ("const bcrypt = require('bcrypt');\nconst jwt = require('jsonwebtoken');\nconst _ = require('lodash');\n")
+
+
+@pytest.mark.parametrize("body,expected", [
+    # every value of a name is judged, and a later write puts the field back
+    ("let hash = null;\nif (req.body.password) hash = await bcrypt.hash(req.body.password, 10);\n"
+     + _ID + "u.password = hash;\nawait u.save();\nres.json(u);", "certain"),
+    ("let token = null;\ntry { token = jwt.sign({ a: 1 }, 'k'); } catch (e) { return res.sendStatus(500); }\n"
+     + _ID + "u.password = token;\nres.json(u);", "certain"),
+    (_ID + "u.password = '';\nif (req.body.password) u.password = await bcrypt.hash(req.body.password, 10);\n"
+     "res.json(u);", "certain"),
+    ("let none = null;\nif (req.query.x) none = '';\n" + _ID + "u.password = none;\nres.json(u);", None),
+    (_ID + "u.password = await bcrypt.hash('x', 10);\nu.password = undefined;\nres.json(u);", None),
+])
+def test_what_a_field_is_left_with(tmp_path, js_mode, body, expected):
+    _expect(_express(tmp_path, _TOOLS + _route(body, "get", path="/me")), "JS-AUTHZ-006", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,expected,seen", [
+    (_LEAN + "if (u) delete u.password;\nres.json(u);", "review", "on some paths"),
+    (_ID + "if (req.query.x) {\n  u.password = undefined;\n}\nres.json(u);", "review", "on some paths"),
+    (_LEAN + "if (req.query.x) {\n  delete u.password;\n  return res.json(u);\n}\nres.json(u);", "review",
+     "on some paths"),
+    ("const us = await User.find().lean();\nfor (const u of us) {\n  if (u.name) delete u.password;\n}\n"
+     "res.json(us);", "review", "on some paths"),
+    ("const us = await User.find().lean();\nus.forEach((u) => { if (u.name) delete u.password; });\n"
+     "res.json(us);", "review", "on some paths"),
+    (_LEAN + "res.json(u);\ndelete u.password;", "review", "after it is sent"),
+    (_LEAN + "Object.assign(u, { password: undefined });\nres.json(u);", "review", "Object.assign"),
+    (_LEAN + "_.unset(u, 'password');\nres.json(u);", "review", "_.unset"),
+    (_ID + "const d = u._doc;\ndelete d.password;\nres.json(u);", "review", "another name"),
+    (_LEAN + "delete u.profile.password;\nres.json(u);", "review", "nested"),
+    # plain: no condition, on what is sent, before it is sent
+    ("const us = await User.find().lean();\nfor (const u of us) {\n  delete u.password;\n}\nres.json(us);", None, ""),
+    ("const us = await User.find().lean();\nus.forEach((u) => { delete u.password; });\nres.json(us);", None, ""),
+    (_LEAN + "if (req.query.x) {\n  delete u.password;\n  return res.json(u);\n}\nreturn res.sendStatus(404);",
+     None, ""),
+    (_ID + "u.password = undefined;\nif (req.query.x) return res.status(201).json(u);\nres.json(u);", None, ""),
+    (_LEAN + "delete u.password;\nconsole.log(u);\nJSON.stringify(u);\nres.json(u);", None, ""),
+])
+def test_a_removal_that_is_not_plain_is_review(tmp_path, js_mode, body, expected, seen):
+    found = _expect(_express(tmp_path, _TOOLS + _route(body, "get", path="/me")), "JS-AUTHZ-006", expected, js_mode)
+    if found:
+        assert seen in found.description, found.description
+
+
+@pytest.mark.parametrize("helper,expected", [
+    ("delete u.password;", None),
+    ("if (u.name) delete u.password;", "review"),
+])
+def test_a_helper_that_takes_the_field_out(tmp_path, js_mode, helper, expected):
+    code = f"function strip(u) {{ {helper} }}\n" + _route(_LEAN + "strip(u);\nres.json(u);", "get", path="/me")
+    _expect(_express(tmp_path, code), "JS-AUTHZ-006", expected, js_mode)
