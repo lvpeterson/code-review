@@ -543,6 +543,8 @@ Server code only.
   model or `prisma`) are not reported. `write`/`end` with no type, and a type that cannot be read, are
   `REVIEW`. JSX, Hono's `html` tag, `escape-html`, `he`, `lodash.escape`, `validator.escape`, DOMPurify,
   `sanitize-html`, `xss` and `encodeURIComponent` count as escaping (wherever the value is then put).
+  A `raw()` of Hono that is not written directly into the `html` sent (in a helper, a `.map` callback or
+  JSX) and is given something that is not surely a constant makes the finding `REVIEW`.
   `dangerouslySetInnerHTML` that visibly reads the request is `REVIEW`. A value that was not traced is
   listed only when it is put into text with a tag in it.
 - **JS-XSS-002** unescaped template output: ejs `<%- %>`, handlebars and mustache `{{{ }}}` and `{{& }}`,

@@ -302,6 +302,75 @@ def _markup(model, flow, e: dict, scope: Optional[Scope] = None) -> bool:
                    for a in _raws(model, scope, e))
 
 
+def _raw_in(model, scope: Scope, node) -> bool:
+    """Does `raw()` of Hono get something that is not surely a constant, in `node` or in the first-party
+    functions it names?"""
+    imported = [(n.get("local"), n.get("imported")) for i in model.ir[scope.rel].imports
+                if i.spec in ("hono/html", "hono/utils/html") for n in i.names]
+    names = {local for local, name in imported if name == "raw"}
+    spaces = {f"{local}.raw" for local, name in imported if name in ("*", "default")}
+    seen = model.cache.setdefault("js_raw_seen", {})
+    called: set = set()
+    for d in iter_exprs(node):
+        k = d.get("k")
+        if k == "call" and (render(d.get("callee")) in names | spaces):
+            called.add(id(d.get("callee")))
+            if not all(free(scope, a) for a in (d.get("args") or [])[:1]):
+                return True
+            continue
+        if id(d) in called:
+            continue
+        if k in ("name", "member") and render(d) in names | spaces:
+            return True  # handed on as a function
+        found = None
+        if k == "func":
+            fn = model.ir[scope.rel].function(d.get("ref"))
+            found = (scope.rel, fn) if fn else None
+        elif k in ("name", "member") and scope.functions:
+            found = resolve_function(model, scope.rel, d, scope.functions[0])
+        if found:
+            if _raw_in_function(model, *found):
+                return True
+        elif k == "name":
+            key = (scope.rel, scope.functions[0].id if scope.functions else "", d.get("id"))
+            if key not in seen:
+                seen[key] = False  # while it is read
+                init, _ = scope.binding(d.get("id"))
+                seen[key] = isinstance(init, dict) and _raw_in(model, scope, init)
+            if seen[key]:
+                return True
+    return False
+
+
+def _raw_in_function(model, rel: str, fn) -> bool:
+    seen = model.cache.setdefault("js_raw_seen", {})
+    if (rel, fn.id) not in seen:
+        seen[rel, fn.id] = False  # while it is read
+        inner = Scope(model, rel, fn.line)
+        inner.functions = [fn] + [f for f in inner.functions if f.id != fn.id]
+        seen[rel, fn.id] = _raw_in(model, inner, fn.body)
+    return seen[rel, fn.id]
+
+
+def _raw_on_the_way(model, flow, value) -> bool:
+    """Is there a `raw()` that is not proven harmless where the flow passes: in what is sent, or in a
+    function the flow goes through?"""
+    if flow.source is None:
+        return False
+    if _raw_in(model, Scope(model, flow.file, flow.line), value):
+        return True
+    for file, line in [(f, n) for f, n, _ in flow.steps] + [(flow.file, flow.line)]:
+        if file not in model.ir:
+            continue
+        scope = Scope(model, file, line)
+        if _raw_in(model, scope, _statements(model, file, line)):
+            return True
+        fn = next(iter(scope.functions), None)
+        if fn and fn.id != model.ir[file].top and _raw_in_function(model, file, fn):
+            return True
+    return False
+
+
 def _through_markup(model, flow) -> bool:
     for file, line, _ in flow.steps:
         for s in _statements(model, file, line):
@@ -686,11 +755,13 @@ def _judge_one(model, flow, expr, value) -> Optional[list]:
     scope = Scope(model, flow.file, flow.line)
     text_body = _text_body(model)
     target = _strip(scope.follow(value))
+    doubts: list = []
     if _markup(model, flow, target, scope) or _through_markup(model, flow):
-        return None
+        if not _raw_on_the_way(model, flow, value):
+            return None
+        doubts.append("`raw()` writes a value unescaped that is not proven to be a constant")
     raws = _raws(model, scope, target)
     root = _root(expr)
-    doubts: list = []
     if symbol == "return:nestjs":
         sent, kind = _nest_type(model, flow, scope.functions[0])
         if not sent or not _texty(model, flow, scope, value):

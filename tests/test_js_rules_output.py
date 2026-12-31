@@ -432,3 +432,36 @@ def test_type_set_elsewhere(tmp_path, js_mode, head, body, expected):
 ])
 def test_log_format_specifiers(tmp_path, js_mode, body, expected):
     _expect(_handler(tmp_path, body + "\nres.json(1);"), "JS-LOG-001", expected, js_mode)
+
+
+_HONO = "import { Hono } from 'hono';\nimport { html, raw } from 'hono/html';\nconst app = new Hono();\n"
+_LAYOUT = ("import { html, raw } from 'hono/html';\n"
+           "export const Layout = (content: string) => html`<body>${raw(content)}</body>`;\n")
+
+
+@pytest.mark.parametrize("head,body,files,expected", [
+    ("const Layout = (content) => html`<body>${raw(content)}</body>`;\n",
+     "return c.html(Layout(c.req.query('n')));", {}, "review"),
+    ("function Layout(t, content) { return html`<body title=\"${t}\">${raw(content)}</body>`; }\n",
+     "const n = c.req.query('n');\nreturn c.html(Layout('t', n));", {}, "review"),
+    ("import { Layout } from './layout';\n", "return c.html(Layout(c.req.query('n')));", {"layout.ts": _LAYOUT},
+     "review"),
+    ("", "const q = c.req.queries('n') || [];\n"
+         "return c.html(html`<ul>${q.map((i) => html`<li>${raw(i)}</li>`)}</ul>`);", {}, "review"),
+    ("", "const rows = [];\n(c.req.queries('n') || []).forEach((i) => rows.push(html`<li>${raw(i)}</li>`));\n"
+         "return c.html(html`<ul>${rows}</ul>`);", {}, "review"),
+    ("", "return c.html(<div>{raw(c.req.query('n'))}</div>);", {}, "review"),
+    ("const Box = ({ v }) => <div>{raw(v)}</div>;\n", "return c.html(<Box v={c.req.query('n')} />);", {},
+     "review"),
+    ("const Layout = (content) => html`<body>${content}</body>`;\n",
+     "return c.html(Layout(c.req.query('n')));", {}, None),
+    ("const Layout = (content) => html`<body>${raw('<br>')}${content}</body>`;\n",
+     "return c.html(Layout(c.req.query('n')));", {}, None),
+    ("", "const q = c.req.queries('n') || [];\n"
+         "return c.html(html`<ul>${q.map((i) => html`<li>${i}</li>`)}</ul>`);", {}, None),
+    ("", "return c.html(<div>{raw('<br>')}{c.req.query('n')}</div>);", {}, None),
+])
+def test_hono_raw_anywhere(tmp_path, js_mode, head, body, files, expected):
+    code = _HONO + head + "app.get('/a', (c) => {\n" + body + "\n});\n"
+    found = _scan(tmp_path, {"server.tsx": code, **files}, routes_hono.discover)
+    _expect(found, "JS-XSS-001", expected, js_mode)
