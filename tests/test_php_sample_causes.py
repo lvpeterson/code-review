@@ -323,6 +323,7 @@ NO_CHECK = {
     "checked only in an else": "if ($_GET['x']) { } else { if ($u['host'] != 'a.com') die(); }",
     "a throw that is caught": "try { if ($u['host'] != 'a.com') throw new Exception(); } catch (Exception $e) { }",
     "a return that stops nothing": "if ($u['host'] != 'a.com') { return 1; }",
+    "a return, and a die under another condition": "if ($u['host'] != 'a.com') { return 1; } if ($_GET['x']) die();",
 }
 
 
@@ -574,6 +575,8 @@ STALE = {
     "foreach": f"$c = curl_init({ASK});\ncurl_exec($c);\nforeach (mk() as $c) {{ echo curl_exec($c); }}\n",
     "a reference to it": _later(f"$d = &$c;\ncurl_setopt($d, CURLOPT_URL, {FIXED});"),
     "a reference of it": _later("$c = &$other;"),
+    "a copy through ??": _later("s($c ?? null);"),
+    "an array in a constant": _later("curl_setopt_array($c, OPTIONS);"),
     "a copy of the name": _later(f"$d = $c;\ncurl_setopt($d, CURLOPT_URL, {FIXED});"),
     "global": "function f() {\nglobal $c;\n" + _later("") + "}\n",
     "global elsewhere": _later("s();", f"function s() {{ global $c; curl_setopt($c, CURLOPT_URL, {FIXED}); }}\n"),

@@ -160,8 +160,8 @@ class Sinks:
         parent = up[at]
         kind = parent.type
         if kind == "assignment_expression":     # a new handle under the name
-            return parent.child_by_field_name("left") == node \
-                and self._plain_call(parent.child_by_field_name("right")) == "curl_init"
+            # the handle is the left side: a `curl_init` call on the right is not the handle itself
+            return self._plain_call(parent.child_by_field_name("right")) == "curl_init"
         if kind == "unary_op_expression":
             return self.text(parent).startswith("!")
         if kind == "binary_expression":

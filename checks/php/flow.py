@@ -2792,7 +2792,7 @@ class _Walker(Sinks):
                             after = way(statement) or after
                         later[block.id] = found
                     rest = later[block.id].get(up[anchor].start_byte, "")
-                ends = "ends" in ways or rest == "ends" and bool(ways & {"returns", "no"})
+                ends = "ends" in ways or rest == "ends"          # `rest` is looked at only where a branch returns
                 no = ends or "no" in ways or rest == "no" and "returns" in ways
                 for names, out in ((places, ending), (taken, parts)):
                     found = self._tested(condition, names) if ends else set()
