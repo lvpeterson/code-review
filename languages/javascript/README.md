@@ -178,7 +178,7 @@ no framework is detected at all.
   positive login test. Middleware that denies only for some requests (some methods or paths, an
   optional token, an environment switch) is `unknown`.
 - **Project-wide findings** (JS-AUTHZ-002, JS-CFG-001, the injection and
-  address rules, JS-NODE-001) are reported
+  address rules, the output and log rules, JS-NODE-001) are reported
   once, by the first JavaScript analyzer that runs in the scan (also under a forced
   `--framework`). Route findings
   (JS-AUTHZ-001, IDOR-001) go to the analyzer owning the route.
@@ -468,6 +468,7 @@ slow (3,000 methods in one class, or 1,500 documentation mounts, take 10 to 15 s
 - **JS-INJ-001 to -005 and -007**: see "Injection rules".
 - **IDOR-001**: id-like path or body parameter, as for the other languages.
 - **JS-PATH-001, JS-SSRF-001, JS-REDIR-001, JS-INJ-006**: see "Places and addresses".
+- **JS-XSS-001, JS-XSS-002, JS-LOG-001**: see "Output and logs".
 
 A crash in one rule module does not stop the scan: it becomes a scan note
 (`<module> failed (<Type>); its findings are missing`).
@@ -540,6 +541,49 @@ package together with a value that is not a constant.
 
 Not covered: browser redirects (`location.href`); `headers.set` on a response made with `new Response`;
 an archive entry name handed to another function.
+
+## Output and logs (data flow)
+
+The same data-flow analysis (`checks/jsengine/taint_tables_output.py`, `checks/jsengine/rules_output.py`).
+Server code only.
+
+- **JS-XSS-001** request data in an HTML response. HTML is: a type that says so, Express `res.send(string)`
+  with no type (a string without one is text in Fastify and Hono `c.body`; there, and for a Koa body that
+  does not start with `<`, HTML set on some path, in a hook or in middleware is `REVIEW`), a Koa body that starts with `<`, Hono `c.html`, a `Response` with an HTML header. JSON,
+  `text/plain`, redirects, files and objects (literals, whole `req.body`/`req.query`, database lookups on a
+  model or `prisma`) are not reported. Only `res.type` and `ctx.response.type` are read as a type, not a
+  `type` kept deeper (`res.locals.type`). A type set through another name of the response
+  (`const r = ctx.response`), also in a helper that is given it, or in Koa a type other than HTML set after
+  the body, is not trusted: the finding is `REVIEW`. Not seen: in Koa, an HTML type set after a body that
+  does not start with `<` (`ctx.body = 'Hi <b>' + q; ctx.type = 'html'`). `write`/`end` with no type, and a type that cannot be read, are
+  `REVIEW`. JSX, Hono's `html` tag, `escape-html`, `he`, `lodash.escape`, `validator.escape`, DOMPurify,
+  `sanitize-html`, `xss` and `encodeURIComponent` count as escaping (wherever the value is then put). A
+  function of the project that uses `replace` counts only when it surely replaces every `<` with its entity:
+  a global pattern for that one character (or a class that has it, or `replaceAll('<', ..)`), and the entity
+  as text, from a table written out, or from the character code.
+  A `raw()` of Hono that is not written directly into the `html` sent (in a helper, a `.map` callback or
+  JSX) and is given something that is not surely a constant makes the finding `REVIEW`.
+  `dangerouslySetInnerHTML` that visibly reads the request is `REVIEW`. A value that was not traced is
+  listed only when it is put into text with a tag in it.
+- **JS-XSS-002** unescaped template output: ejs `<%- %>`, handlebars and mustache `{{{ }}}` and `{{& }}`,
+  pug `!=` and `!{}`, nunjucks `| safe` or autoescape off. A render call with request data under a name the
+  template (or one it includes) writes this way is one finding at the call. Other unescaped outputs are
+  one `REVIEW` for each template; include, partial, layout and `body` calls are quiet. Vendored,
+  generated, linked, minified and large files are not read. In the template itself, a `replace`, a call
+  of another function or helper (also one from `app.locals`) or another nunjucks filter makes the finding
+  `REVIEW`, however complete the escaping looks. It stays certain through string methods that keep
+  markup (called on the value, not given it, as in `helpers.trim(q)`), a `replace` whose pattern cannot
+  match `<`, `String` and `JSON.stringify`, and where the value, not a number made of it, is also joined in
+  unchanged with `+`.
+- **JS-LOG-001** (`low`) log injection: `console`, `log4js`, Nest's `Logger`, and `winston` when the project
+  sets up a text format. There is one finding for each file, which lists the other lines. Quiet: pino,
+  bunyan and the Fastify and request loggers (JSON), objects and whole request parts, `JSON.stringify`,
+  headers and the address (no line break can be in them), and values that were not traced. A `replace`
+  removes line breaks only when it is global, covers both `\r` and `\n` in one pattern and puts in text
+  without them.
+
+Not covered: browser DOM sinks, `res.locals` in templates, values that reach `dangerouslySetInnerHTML`
+through a function or component, template engines not named above, and `pino-pretty`.
 
 ## What still needs a human
 

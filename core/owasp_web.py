@@ -432,6 +432,8 @@ _add(["JS-NODE-001"], "A01", "A01", "API9", "always")
 _add(["JS-INJ-006"], "A05", "A03", "API8")
 _add(["JS-PATH-001", "JS-REDIR-001"], "A01", "A01", None)
 _add(["JS-SSRF-001"], "A01", "A10", "API7", "always")
+_add(["JS-XSS-001", "JS-XSS-002"], "A05", "A03", None)
+_add(["JS-LOG-001"], "A09", "A09", None)
 
 # Ruby (languages/ruby)
 _add(["RB-AUTHN-001", "RB-AUTHN-002", "RB-AUTHZ-001", "RB-AUTHZ-002", "RB-AUTHZ-003", "RB-AUTHZ-004"], "A01", "A01", "API5")

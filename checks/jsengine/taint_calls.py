@@ -666,6 +666,8 @@ class Calls:
         value = self.solver.eval(frame, state, tag)
         out = V.as_text(V.join_all(V.flat(p) for p in parts))
         name = render(tag)
+        if value.syms == {("hono/html", ("html",))} and not value.funcs:
+            return out  # Hono's own: it writes each value, escaped unless `raw()` made it
         if name.rpartition(".")[2] in ("sql", "$queryRaw", "$executeRaw", "gql"):
             if value.syms and not value.funcs:
                 return V.clean(out, ["sql"])
