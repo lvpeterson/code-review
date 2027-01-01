@@ -25,14 +25,16 @@ older checks run without a web layer too. Each route is listed by one analyzer.
   `JAVA-XSS-001` (injection, see below), `JAVA-XXE-001`, `JAVA-DESER-001`,
   `JAVA-XSS-002`, `JAVA-VALID-001`, `JAVA-INT-001` (see "Parsers, templates,
   validation and page tags"), `JAVA-FW-001` (routes not extracted) and `JAVA-PARSE-001` (parse
-  problems).
+  problems). Also the session, secret, dependency, object, configuration,
+  resource, logging and error handling rules, each in its own section below.
 - **New with the engine**: JAX-RS and servlet applications, WebFlux, and
   Quarkus and Camel projects (through JAX-RS or the fallback) get analysis where
   they got none before. Camel routes themselves are reported, not listed.
 - **Spring only**: IDOR-001, VALID-001/002, MASS-001, SORT-001, XML-001,
   PROXY-001, DESER-001, CMD-001, PATH-001, SSRF-001, SQLI-001, REDIRECT-001,
   CONFIG (CORS and framework version) and AUTH-003..006 (CSRF, actuator, cookie
-  flags). Non-Spring code gets none of these; the scan says so in a note, or in
+  flags). Non-Spring code gets none of these older checks, though the `JAVA-*`
+  rules cover many of the same flaws there; the scan says so in a note, or in
   a `JAVA-FW-001` finding when there is nothing else to show.
 - **Replaced**: AUTH-001 by `JAVA-AUTHZ-001` and AUTH-002 by `JAVA-AUTHZ-003`.
   CMD-001, PATH-001, SSRF-001 and SQLI-001 only where the engine reports the
@@ -107,11 +109,16 @@ The older rules that remain:
   apply. Still flagged (never silently dropped) even then, since this is a
   same-method-only check: a session established by a *different*
   `SecurityFilterChain`, or a token that ends up riding in on a cookie
-  instead of a header, are both invisible to it.
+  instead of a header, are both invisible to it. It is REVIEW, with the
+  reason in its text, where the engine read the same chain and found no login a
+  browser sends by itself (every added filter being a class of the project), or
+  the chain is not used in production.
 - **AUTH-004/005** -- Actuator hygiene. AUTH-004 fires when
   `management.endpoints.web.exposure.include` names a sensitive endpoint
   (`env`, `heapdump`, `beans`, `configprops`, `shutdown`, `mappings`,
-  `threaddump`, `httptrace`, `loggers`, or `*`). AUTH-005 fires when a
+  `threaddump`, `httptrace`, `loggers`, or `*`). AUTH-004 is REVIEW where the
+  engine read the same setting and every such endpoint needs a login, is
+  switched off or excluded, or the management port is off. AUTH-005 fires when a
   regex reading of the `SecurityFilterChain` matcher rules resolves the
   Actuator's *actual* base path (`management.endpoints.web.base-path`,
   defaulting to `/actuator`) to `permitAll()`.
@@ -191,6 +198,7 @@ side for exactly this reason.
   method, which bypasses Spring's AOP proxy entirely and silently never
   evaluates the annotation. The same "annotation present, enforcement
   mechanism never triggered" shape as `JAVA-AUTHZ-003`, just at the call-site level.
+  The engine reports it too, as `JAVA-AUTHZ-005`.
   Severity `high` if an auth annotation is involved, `medium` for
   `@Transactional`-only.
 - **CONFIG-002 (CORS)** -- a bare `@CrossOrigin` or explicit `origins="*"`.
@@ -778,7 +786,7 @@ ways, and the older certain `AUTH-004` on that line gives way; a scan note says 
 |---|---|---|---|
 | `JAVA-CFG-001` CORS | any origin (or `null`) with credentials, or a reflected `Origin` header with credentials; `@CrossOrigin`, registry and `CorsConfiguration` code, response headers, actuator, gateway, Quarkus and XML settings | any origin without credentials, `"*"` origins with credentials (Spring 5.3+ rejects it), origins or credentials that cannot be read, a weak origin check, a call that takes the `Origin`, or takes the request before the header is written, and could not be read (it may be the allow-list; logging and header reads do not count), an allow-list on a variable other than the one written, a condition, an application whose chains are all token-only. A null or empty test is not a check | `web.xml` CORS filters, an allow-list check that does not guard the write, origins from `@ConfigurationProperties` without credentials in the same place, settings split across methods |
 | `JAVA-CFG-002` headers | all headers or frame options turned off (Java and XML) | no HTML found, a condition, another framing rule that could not be read, HTML pages with no Content-Security-Policy (once per module) | Nothing is reported where the same method sets another frame rule (`frame-ancestors`, an `X-Frame-Options` writer). Headers removed by a filter; a missing CSP without Spring Security |
-| `JAVA-CFG-003` actuator | sensitive endpoints exposed and reachable without login, health details shown to all | login cannot be told, placeholder values, own management port, no actuator dependency found, `show-values=always` behind a login, only `heapdump` with no setting for it (closed by default from Spring Boot 3.5). Endpoints turned off by `enabled` or `access` settings are not reported | `EndpointRequest` matchers give REVIEW; settings made in code; Quarkus management endpoints. The older `AUTH-004` and `AUTH-005` checks do not read the settings that turn an endpoint off |
+| `JAVA-CFG-003` actuator | sensitive endpoints exposed and reachable without login, health details shown to all | login cannot be told, placeholder values, own management port, no actuator dependency found, `show-values=always` behind a login, only `heapdump` with no setting for it (closed by default from Spring Boot 3.5). Endpoints turned off by `enabled` or `access` settings are not reported | `EndpointRequest` matchers give REVIEW; settings made in code; Quarkus management endpoints. The older `AUTH-005` check does not read the settings that turn an endpoint off |
 | `JAVA-CFG-004` dev features | H2 console, `debug`/`trace`, an H2 server open to others | devtools as a runtime dependency, remote devtools or Quarkus remote development, H2 not found in the build, `debug` with no Spring Boot in the build | other dev tools |
 | `JAVA-CSRF-001` | CSRF off (or `/**` exempted) on a chain with form, OAuth2, SAML or remember-me login | the login cannot be told, HTTP Basic, client certificates, a filter that reads cookies, a condition (on turning CSRF off or the login on), a session login with no CSRF defence at all. A STATELESS or bearer-token chain is not reported | custom `requireCsrfProtectionMatcher`, narrower exemptions, a matcher object of the project's own, a token filter that reads a cookie through another class |
 | `JAVA-INV-001` | API description, GraphiQL or introspection on in production (certain only when a setting turns it on and no login guards it) | on by default, or login unknown | UIs added by hand, springdoc or springfox declared only in a parent build (a child's `enabled=true` is not read: REVIEW), Quarkus `/q/openapi` |
@@ -790,8 +798,8 @@ sits on the same line.
 
 ## What's not covered at all
 
-Real gaps, not built this session, worth knowing about explicitly rather
-than assuming silence means "clean":
+Real gaps, worth knowing about explicitly rather than assuming silence means
+"clean":
 
 - **Timeouts** -- network calls without a timeout are not checked.
 - **Custom authorization checks (the tree-sitter engine)** -- a route that
@@ -911,21 +919,11 @@ than assuming silence means "clean":
   with arguments inside a packaging block (also when the helper is declared
   in another module's build file), and any mention of a packaging task in a
   form the scanner does not read (the scan note gives the file and line).
-- **SpEL/LDAP/XPath injection** -- same shape of problem as SQL injection
-  (structure vs. data) but none of these have a dedicated check.
-- **Custom/hand-rolled JWT validation** (`Jwts.parser()`, a bespoke
-  `JwtDecoder`) -- algorithm-confusion and signature-bypass bugs live here;
-  verifying correctness needs real semantic understanding, not a pattern
-  scan.
-- **Hardcoded secrets / weak crypto** (`MD5`, `DES`, ECB mode, a literal
-  API key) -- a different, well-trodden category most dedicated secrets
-  scanners already cover; not duplicated here.
-- **ReDoS** -- determining whether a regex is catastrophically backtracking
-  needs real complexity analysis, not pattern matching.
-- **XSS in server-rendered views** (Thymeleaf's `th:utext` vs `th:text`,
-  JSP) -- only relevant if the codebase uses `@Controller` + templates
-  rather than `@RestController` + JSON; would need template-engine-specific
-  parsing, a different domain from everything else here.
+- **Token and key checks** -- the session and secret rules see the shapes
+  listed in their sections. Whether a hand-written token check is sound (claims,
+  expiry, key choice) is not judged. Weak algorithms and key handling belong to
+  the crypto review (`JC-*`), not to this one.
+- **Kotlin and Groovy sources** are not analyzed.
 
 ## Manual work, by check family
 
@@ -937,7 +935,7 @@ than assuming silence means "clean":
 | `AUTH-006` | Method-body-scoped Secure/HttpOnly text check | A flag set via a shared cookie-builder helper elsewhere in the codebase |
 | `VALID-001/002` | `@Validated`/`@Valid` wiring | Whether the referenced DTO type actually has field constraints to cascade into; whether validation happens some other way |
 | `IDOR-001` | Id-like param detection | The actual ownership check -- always in the service layer, which this tool never opens |
-| `XML-001` | XML media-type presence | The actual parser config -- is external entity resolution disabled |
+| `XML-001` | XML media-type presence | Which parser reads it; `JAVA-XXE-001` judges only the parsers written in the project |
 | `DESER-001` | Dangerous Jackson config presence | Whether a gadget chain actually exists on the classpath |
 | `JAVA-INJ-001`/`JAVA-INJ-003`/`JAVA-PATH-001`/`JAVA-SSRF-001` | Request input followed to the sink, with the path | REVIEW findings: the part of the flow the finding names as not followed |
 | `CMD-001`/`PATH-001`/`SSRF-001`/`REDIRECT-001`/`SQLI-001` | Sink presence + literal-vs-dynamic (or concatenation) argument check | **Full taint trace** from the sink back to request input. For the first three and `SQLI-001`, the engine found no request input reaching that line |
