@@ -1785,7 +1785,7 @@ def _actuator(model, routes) -> list:
                         and _worst(_access(model, mod, f"{base}/{n}") for n in proven) == "public"
                     out.append(_finding("JAVA-CFG-003", severity, title, what + missing, cv.file,
                                         _anchor(model, cv), certain))
-                elif names and not unread and "shutdown" not in names:
+                elif names and not unread and "shutdown" not in names and not separate and base_literal:
                     _accept_exposure(model, cv, "the security configuration requires a login for the exposed "
                                                 "endpoints; check which users may call them")
         shown_health = (cv is None or "*" in include or "health" in include or bool(unread)) \

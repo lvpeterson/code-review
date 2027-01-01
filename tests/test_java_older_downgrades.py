@@ -91,3 +91,11 @@ def test_actuator_with_an_unread_chain_is_not_downgraded(tmp_path):
                                   "management.endpoints.web.exposure.include=env\n"})
     covered = [f for f in result.findings if f.check_id == "JAVA-CFG-003"]
     assert covered or _older(result, "AUTH-004").confidence is None
+
+
+def test_actuator_on_its_own_port_is_not_downgraded(tmp_path):
+    config = "management.endpoints.web.exposure.include=env\nmanagement.server.port=9001\n"
+    result = _scan(tmp_path, {"src/main/java/com/example/Sec.java": _chain(_ALL_LOGIN),
+                              "src/main/resources/application.properties": config})
+    covered = [f for f in result.findings if f.check_id == "JAVA-CFG-003"]
+    assert covered or _older(result, "AUTH-004").confidence is None
