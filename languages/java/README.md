@@ -21,8 +21,10 @@ older checks run without a web layer too. Each route is listed by one analyzer.
 - **Every Java project**: routes, a login state per route
   (`protected`, `public`, `unprotected` or `unknown`), entry points, and the
   engine's findings: `JAVA-AUTHZ-001/002/003/005/007/008` (access control),
-  `JAVA-INJ-001`, `JAVA-INJ-003`, `JAVA-PATH-001`, `JAVA-SSRF-001` (injection,
-  see below), `JAVA-FW-001` (routes not extracted) and `JAVA-PARSE-001` (parse
+  `JAVA-INJ-001..008`, `JAVA-PATH-001`, `JAVA-SSRF-001`, `JAVA-REDIR-001`,
+  `JAVA-XSS-001` (injection, see below), `JAVA-XXE-001`, `JAVA-DESER-001`,
+  `JAVA-XSS-002`, `JAVA-VALID-001`, `JAVA-INT-001` (see "Parsers, templates,
+  validation and page tags"), `JAVA-FW-001` (routes not extracted) and `JAVA-PARSE-001` (parse
   problems).
 - **New with the engine**: JAX-RS and servlet applications, WebFlux, and
   Quarkus and Camel projects (through JAX-RS or the fallback) get analysis where
@@ -34,7 +36,9 @@ older checks run without a web layer too. Each route is listed by one analyzer.
   a `JAVA-FW-001` finding when there is nothing else to show.
 - **Replaced**: AUTH-001 by `JAVA-AUTHZ-001` and AUTH-002 by `JAVA-AUTHZ-003`.
   CMD-001, PATH-001, SSRF-001 and SQLI-001 only where the engine reports the
-  same kind of flaw on the same line.
+  same kind of flaw on the same line. REDIRECT-001, DESER-001 and VALID-001/002
+  only where the engine finding on that line is also as certain and severe
+  (VALID: and names every parameter the older one names).
 - **Unreadable files**: the older parser does not know newer syntax (`switch`
   expressions, text blocks and so on). Each such file gets one
   `JAVA-PARSE-002` REVIEW finding naming the checks that did not run on it. If
@@ -270,9 +274,9 @@ Building a path or a URL is not a sink; using it is.
 - Second-order (stored) data: values read back from a database are clean.
 - Message payloads and responses from other services are not sources yet.
 - Feign clients with a `URI` parameter.
-- Sort input in a `Sort` or `Pageable` object. `ORDER BY` has no rule of its own
-  (`JAVA-INJ-002` is not built); a request string concatenated into one is
-  reported as SQL injection.
+- Sort input in a `Sort` or `Pageable` object that reaches SQL another way than a
+  `@Query(nativeQuery = true)` method called on the repository type itself (a
+  request string concatenated into `ORDER BY` is reported as SQL injection).
 - A Lombok `@Builder` object handed to a thread.
 - Exception messages (from library calls or helpers) are not followed into
   sinks: `Integer.parseInt(q)` then `e.getMessage()` in SQL is missed.
@@ -290,9 +294,8 @@ Building a path or a URL is not a sink; using it is.
   not a `URL`).
 - Reflection gives REVIEW only when its result is used.
 - A MyBatis `${@Type@CONSTANT}` is taken as a constant.
-- Frameworks, libraries and sink APIs not listed above, Kotlin, and the other
-  injection classes (XSS, redirect, expression languages, deserialization, XXE,
-  templates, logs).
+- Frameworks, libraries and sink APIs not listed above, Kotlin and log
+  injection.
 
 ### Where it reports more than it should
 
@@ -332,6 +335,96 @@ In the other direction, severity only: a shell name held in a local that is
 reassigned, or an argument array changed through an alias, is rated medium where
 high may be right.
 
+### The other injection rules
+
+| Rule | Reports | REVIEW when | Can be missed |
+|---|---|---|---|
+| `JAVA-REDIR-001` | `sendRedirect`, `redirect:` view names, `RedirectView`, `Location` headers, `ResponseEntity.status(3xx).location`, JAX-RS `seeOther` | a configured base comes first; the flow is partly unread; see "Certain only when unchecked" below | a target that starts with constant text naming a host, or a path that starts with `/` and has more after it (`/x...`, `/?q=`), or a relative one (`items/`, `page.jsp?`), is taken as safe, also when the constant sits in a helper's caller |
+| `JAVA-INJ-002` | `JpaSort.unsafe`, PageHelper and MyBatis-Plus order calls, a `Sort`/`Pageable` handed to a native query | the sort object comes from a caller other than the handler | column names passed to other query builders |
+| `JAVA-INJ-004` | SpEL, OGNL, MVEL, JEXL, EL, `ScriptEngine`, Groovy | `SimpleEvaluationContext` is the only context in the method (else in the imports) | expression libraries not listed |
+| `JAVA-INJ-005` | templates built from input (FreeMarker, Velocity, Handlebars, Pebble) and view names from input | `TemplateEngine.process` (name or template); no Thymeleaf in the module; a helper builds the name | a view name returned by a method outside the controller |
+| `JAVA-INJ-006/007` | LDAP base and filter, XPath text, JNDI names | see "Certain only when unchecked" below | a JNDI name after a constant `java:` or host prefix is taken as safe |
+| `JAVA-INJ-008` | request input in a CORS, cookie or content type header, or in a header name that is not constant (low) | always: containers reject CR and LF | other headers, `Content-Disposition` among them |
+| `JAVA-XSS-001` | input written to a response writer or returned as text | the content type is not set to HTML or cannot be read | a writer passed into a helper; the app's own encoder gives REVIEW |
+
+**Certain only when unchecked.** These rules, and deserialization, are certain
+only where the request value surely reaches the sink as it was sent. The finding
+is REVIEW when, on the way, the value (or what it was made from) is used in any
+condition (even a null check), is handed to a method of the project or an unknown
+one, or goes through a call that may change or test it. Trimming, joining,
+decoding and building text or a URL do not count. Still missed: a check made by
+a filter, an aspect or an annotation, or on a copy kept in a field. A check
+made inside a helper goes with the value the helper returns. The four
+older rules (SQL, command, path, SSRF) do not use this.
+
+`ALLOWED.contains(value)` on a constant collection settles redirects, view
+names, templates and JNDI names.
+
+A URI builder is safe for a redirect only as one unbroken chain: from
+`fromPath("/...")`, a constant `fromUriString` or `fromHttpUrl` with a host or a
+path, or `ServletUriComponentsBuilder.fromCurrent...`, through calls that add
+query parameters, a fragment or a path, to `toUriString`, `toUri` or
+`toString`. A variable path (`path`, `pathSegment`) counts only behind a named
+host, the current host, or a constant path of `/` and at least one more
+character; behind an empty start, `/` alone or a start with no leading slash it
+is REVIEW. Behind a start of exactly `/`, a chain is also safe when it adds only
+query parameters, a fragment and constant path text that does not begin with `/`,
+a backslash or a blank and has no `{variable}`. Anything else, such as a builder
+kept in a variable or a call that takes the printed URL apart, is reported.
+
+A redirect address made with a URL builder is never certain: what is reported is
+REVIEW. The builder is recognised by name, so a variable or getter whose name ends
+like one (`targetHttpUrl`, `myUriBuilder`) is REVIEW too, and so is
+`value + "?back=" + <builder text>`. Missed: a method of the project that returns
+builder text with no request value in it, which a value is then joined to, can
+still be certain.
+
+Not reported: an address that starts with constant text (`/?u=`, `/cb?u=`) and is
+then cut by a method of the project (`"redirect:" + cut(address)` with
+`return s.substring(4)`), although the value can then name the host. For
+`sendRedirect` the older `REDIRECT-001` still reports it.
+
+Two cases are silent in the Java rules: a builder kept in a variable whose path
+is replaced afterwards (`b.replacePath(value)`; `sendRedirect` still has the
+older redirect finding), and a method of the project that cuts the printed URL
+it is handed or reads from a field.
+
+Not checked: cookie values handed to `addCookie`, `ResponseEntity` headers other than `Location`, and a
+returned `ResponseEntity<?>` or `ResponseEntity<Object>` body (XSS).
+
+## Parsers, templates, validation and page tags
+
+- **`JAVA-XXE-001`**: a `DocumentBuilderFactory`, `SAXParserFactory`,
+  `XMLInputFactory`, `SAXReader`, `SAXBuilder`, `TransformerFactory` or
+  `SchemaFactory` with nothing that stops external entities (high when request
+  input reaches it). REVIEW: settings that are only partial, a resolver or a
+  helper that cannot be read, a factory handed out. A parse of a bundled
+  classpath file is not reported unless request input reaches it. Missed: `XMLReaderFactory` parsers configured
+  in another class, JAXB over an input stream, libraries that build their own.
+- **`JAVA-DESER-001`**: Java serialization, `XMLDecoder`, Hessian, SnakeYAML
+  before 2.0, XStream before 1.4.18 or open to all types, Kryo without
+  registration, Jackson default typing and `@JsonTypeInfo` class names, Spring
+  remoting exporters. REVIEW: the input is not followed to request data or is
+  a local file, a
+  filter is set, the library version cannot be read. Missed: deserializers
+  inside other libraries (caches, queues, remoting).
+- **`JAVA-XSS-002`**: unescaped output in Thymeleaf, JSP, FreeMarker and
+  Velocity templates. Certain where the template reads the request itself or a
+  handler that renders it puts request input under that name; values that are
+  constants or message keys are not reported; the rest is one REVIEW per file.
+  Missed: names built at run time, fragments given another view's model,
+  Velocity templates no handler names, `th:attr` or `th:href` with
+  `javascript:`, plain `${...}` in FreeMarker when auto-escaping is off (the
+  `.ftl` default unless configured). A JSP tag library attribute is REVIEW at
+  most; commented-out parts are not read.
+- **`JAVA-VALID-001`**: a request body whose class declares constraints, without
+  `@Valid`; before Spring 6.1, constraints on simple parameters without
+  `@Validated`. REVIEW: no validation library in the build, or the Spring
+  version is unknown. Missed: constraints only on nested types.
+- **`JAVA-INT-001`**: a `<script>` or stylesheet from another host without
+  `integrity` (one finding per file). Hosts that change their files (Google
+  Fonts and APIs, payment scripts) are left out.
+
 ### Budgets
 
 200,000 syntax nodes per method, 64 passes over a loop, 24 rounds for a
@@ -343,11 +436,353 @@ more time, at least 5 seconds, over all such methods): sinks that walk reaches
 are REVIEW, sinks behind calls not yet analysed are not reported, and the note
 counts the unfinished methods.
 
+## Cookie, session, token and login rules
+
+These run on every Java project, on production code and configuration. A class or method kept to a
+development or test `@Profile` (`dev`, `develop`, `development`, `local`, `test`, `testing`, `!prod`) is
+REVIEW, also an anonymous class created by one. Any other profile name may be production's, so the finding
+stays certain.
+
+| Id | Reported | REVIEW when |
+|---|---|---|
+| `JAVA-SESS-001` | A servlet `Cookie`, `ResponseCookie` or `NewCookie` sent without `Secure` or `HttpOnly`; `session.cookie.secure` or `http-only` false in configuration, `web.xml` or code | The cookie leaves the code before the flags are known; a flag comes from a value that cannot be read; the name looks like a display preference; `SameSite=None` in configuration without `secure=true` |
+| `JAVA-SESS-002` | Session fixation protection off; a constant remember-me key; an idle timeout over 24 hours or none (low) | The receiver of `setMaxInactiveInterval` is not proven to be a session |
+| `JAVA-SESS-003` | A JWT read without verification whose claims decide who the user is; `Algorithm.none()` used to verify; a custom `JwtDecoder` that builds a `Jwt` unchecked | Every JWT read without verification, also when its claims decide who the user is: another method may have verified the token, so check that. It is medium instead of high when the claims only go back to the caller, a read is only used as a format check, another method of the class, or a caller, verifies, a call that was not read receives the token, a call that takes the request (or is made on the object that gave the token) is tested in a condition or named like a check, or `parse()` has a signing key. Also REVIEW: `unsecured()`; jose4j with the signature check off; replaced validators |
+| `JAVA-SESS-004` | An `authenticate` method that returns an authenticated token on every path and never checks the credentials; an empty `additionalAuthenticationChecks` | It refuses some requests or passes request data on; it serves another token type; `retrieveUser` looks at the request; a password compared with `equals()`; an LDAP bind with authentication `none` |
+| `JAVA-CRY-001` | An encoder for new passwords that is `NoOpPasswordEncoder` or weak, `{noop}` or `{plain}`, a weak default id, BCrypt below 10, few PBKDF2 iterations; a project `PasswordEncoder` that returns the password or a one-call fast digest, as hex or Base64 (hex or Base64 text of a digest hashed again by BCrypt or another encoder is fine) | The encoder only matches old hashes; a Shiro, Commons or Spring one-call hash of a value named like a password; a bare digest passed on as raw bytes, which BCrypt can cut off at a zero byte |
+
+Login cookies deleted with max age 0 are left alone, and so is a CSRF cookie without `HttpOnly`.
+An older `AUTH-006` finding is dropped only where `JAVA-SESS-001` on the same line says at least as
+much, at least as strongly.
+
+What can be missed:
+
+- A flag set inside an `if`, or after the cookie was added, counts as set. A response filter or
+  container setting that adds flags to every cookie is not seen.
+- `Set-Cookie` headers written as text, Shiro `SimpleCookie` and framework cookie builders are not read.
+- Session settings in Spring XML (`session-fixation-protection`), and a session cookie flag that is
+  simply absent, are not findings.
+- A token decoded by hand (split and Base64), and a verification or password comparison whose result
+  is ignored.
+- A decoded token handed back through a lambda, or a parser held in another class or behind another name.
+- A lambda `AuthenticationManager` (or other lambda provider) is not read.
+- An `additionalAuthenticationChecks` that only checks that a password is present.
+- A custom `PasswordEncoder` whose `encode` is more than one return (`MessageDigest` use is left to the
+  crypto checks), and `{noop}` held in a constant.
+- A `UserDetailsService` or filter that skips the password check, and an empty password on a simple
+  LDAP bind.
+- `{noop}` in XML, SQL data or `@Value` defaults. Plain `MessageDigest` use is reported by the crypto checks.
+- Short or written-in signing keys belong to the secrets checks.
+
+## Dependencies (`JAVA-SCA-*`)
+
+Read from the build files, `gradle/libs.versions.toml`, wrapper properties,
+Dockerfiles and the jar files in the tree. Nothing is run or downloaded.
+What could not be read (a dependency notation, a module, a jar or a part of one,
+a damaged data table) is named in a `JAVA-SCA-003` or `JAVA-SCA-006` finding.
+So is a Gradle plugin that is applied but not read (any id outside a fixed list of
+public plugins and the repository's own script plugins, also from an included
+build): what it adds or changes is not checked, and the module's versions are
+REVIEW. Java sources with no build file get one `JAVA-SCA-003` for the project.
+So do sources (outside test folders) that lie under no folder of a build file:
+it names those folders. A POM that lists modules and a Gradle build whose
+settings include projects count only for their own `src/` folder, their listed
+Gradle projects and a `<sourceDirectory>`; other source folders that such a build
+adds in some other way are named too.
+What this misses: sources in the `src/` folder of such a listing build that no
+listed module covers (`src/legacy` next to a listed `src/core`) are not named, so
+nothing says that their dependencies were not checked. The same holds for every
+folder below a root build that lists no modules: it counts as covered, also a
+`legacy/src/main/java` beside the root's `src/main/java`. The other way round, a
+folder outside the project that a build adds (`srcDirs = ['../common']`, a
+`<sourceDirectory>` with `..` or a backslash) may be named although it is built.
+
+| Id | What it reports | REVIEW when |
+|---|---|---|
+| JAVA-SCA-001 | A version with a known advisory in the bundled data (also a committed jar that names its Maven coordinates) | the version may not be the one used: a profile, a Gradle platform or constraint, `dependencyManagement` only, a Boot version that a property or another BOM may change; a `provided` or `system` scope; a profile gives the version property another value; an applied script, convention plugin or force rule may change it; other dependencies of the module were not read; a Gradle build beside the POM; a jar that bundles several libraries or is not named after the one it names |
+| JAVA-SCA-002 | Spring Boot, Spring Framework or Java past its end of support (`data/java_eol.json`) | a Java compile level or tool setting; only a Dockerfile's final `FROM` is certain |
+| JAVA-SCA-003 | Versions that could not be checked, one per module (also ranges and dynamic versions); and one per scan that names what was not compared: everything while there is no advisory data, else packages the data does not cover, test dependencies and parent POMs from outside | always |
+| JAVA-SCA-004 | Dynamic versions (`1.+`, `LATEST`, version ranges) and outside `SNAPSHOT`s | the build is itself a `SNAPSHOT`, a lockfile exists, or the declaration may not apply |
+| JAVA-SCA-005 | A repository, applied script or wrapper download over `http://` (not localhost) | the address comes from `gradle.properties`; `allowInsecureProtocol` with an address that is not read; `mavenLocal()`; a wrapper with no `distributionSha256Sum` (at most one) |
+| JAVA-SCA-006 | `system`-scoped dependencies and jars with no Maven coordinates, one per folder. In a scan where no Java analyzer ran, one line for all committed jars | always |
+
+**Bundled data.** Two extracts, for a selected set of packages only. Every
+package, version or project outside them is named as not checked, and the scan
+note gives the date of the data. Run `--sca` (osv-scanner) for full coverage.
+
+| File | Data of | From | Licence | Changed |
+|---|---|---|---|---|
+| `data/java_advisories.json` | 2026-12-31 | [GitHub Advisory Database](https://github.com/advisories) (GHSA records of the OSV Maven export), credited by a link to each record | [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) | selected packages and fields only; ranges rewritten; summaries shortened |
+| `data/java_boot_versions.json` | 2026-12-30 | `spring-boot-dependencies` POMs of [Spring Boot](https://repo1.maven.org/maven2/org/springframework/boot/spring-boot-dependencies/), releases 2.0.0 to 4.2.1 | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) | versions of selected packages only, as a table |
+
+Boot 1.x is not in the table. Neither is a Jackson version where Boot takes it
+from a `jackson-bom` with a fourth number part (that BOM's number names no
+library version), nor any library Boot manages through another BOM than those of
+Spring Framework, Spring Security, Log4j, Netty and Jackson.
+
+To rebuild the extracts from files you downloaded yourself:
+
+    python -I tools/refresh_java_advisories.py path/to/all.zip     # OSV Maven export
+    python -I tools/refresh_java_boot_versions.py path/to/poms     # spring-boot-dependencies POMs, <version>.pom
+
+What can be missed:
+
+- Test-scope dependencies, build plugins and transitive dependencies are not
+  checked (`gradle.lockfile` is only used to mark dynamic versions REVIEW).
+- A POM or build file that is not part of a module found from the root, and the
+  Gradle build of a directory that also has a POM, are not read for versions.
+  With no `pom.xml` or `build.gradle` at the root and no `.java` file, Java is
+  not detected and no build file is read at all.
+- A repository address built from anything but a literal, a variable of the
+  build or a property of `gradle.properties` or the POMs is not seen.
+- Properties that override a version Spring Boot manages are not applied.
+- Servlet and Jakarta EE API levels are not judged for end of life. The dates are
+  those of [endoflife.date](https://endoflife.date/) on 2026-12-30 (open-source
+  support for Spring); for an old line "before or in" is all the table claims.
+- Jars under build output, test folders and `node_modules` are neither counted
+  nor opened. Jars larger than 100 MB and archives inside a jar are named, not
+  opened, as are jars under `vendor` and `dist`. The wrapper jars are not counted
+  or verified. Where no Java analyzer ran, only the names of the jars are read.
+  With `--language` set to another language nothing is said.
+- Version rules of external (published) Gradle plugins, Maven `settings.xml` and
+  command-line properties are not seen. A repository address that is not read and
+  a Java level written as an unresolved property are not reported. Gradle
+  verification metadata and Maven checksum policy are not checked.
+
+## Object and property rules (the tree-sitter engine)
+
+All four are always REVIEW: the code cannot show what a field means to the
+business (`Todo.status`, `Product.active`, `Doc.hash`). 004, 006 and 009 are
+shown as low: most of them need a person to judge. Where one takes the place of
+an older `IDOR-001` or `MASS-001` of a higher severity, it keeps that one.
+
+- **`JAVA-AUTHZ-004`** -- an object is loaded, changed or deleted by an id from
+  the request and no proof of an ownership check was found.
+- **`JAVA-AUTHZ-006`** -- a role or admin decision read from client input.
+- **`JAVA-AUTHZ-009`** -- request data bound to, or copied onto, a persistent or
+  saved object.
+- **`JAVA-AUTHZ-010`** -- a password, secret or token field in an API response.
+
+Several findings of 004 or 009 with the same cause in one class are one finding,
+placed at the first handler; its text names every handler with its route. The
+older Spring checks still report their own `IDOR-001` or `MASS-001` where no
+finding of these rules names the handler.
+
+### What 004 accepts as proof
+
+Only these. Anything else is reported.
+
+1. A comparison of this object with the current user (from the principal, not the
+   request) that surely refuses: `if (!mine) throw ...` (or a `return` that
+   gives nothing out), or the change inside `if (mine)`. It must hold on every
+   path before the change or the return: not inside another condition, switch
+   case, lambda or `try` with a `catch`, and not joined with something that can
+   skip it (`!force && !mine`). A `finally` block is judged as if the check had
+   not run. The current user is the servlet principal, `SecurityContextHolder`,
+   a principal parameter, followed only by plain getters; a local variable set
+   once from that; a lookup by it (`findByUsername(principal.getName())`); or
+   what a method of the project returns when it has one return that gives just
+   that and reads nothing of the request. A second assignment, a ternary,
+   `orElse` or a converted value (`Long.valueOf(..)`) is not the current user.
+   The checked object and the id it was loaded by must also come from one
+   place: assigned once, and not one of two that a helper may return (by two
+   returns, a switch, or a ternary whose arms may give different objects, also
+   through a local). A user id
+   sent by the client (also a field of the same request object) says nothing
+   about another field. A refusing `return` must be a refusal as a whole, so
+   `.orElse(notFound())` and `o == null ? notFound() : ok(o)` are no check.
+   One lambda counts: `map`, `flatMap` or
+   `ifPresent` directly on the lookup, checking before it gives anything out. A helper counts when it throws on every path, or
+   returns exactly that comparison. A comparison that only sets a value (a flag,
+   a count, `anyMatch`) is no proof.
+2. A lookup or delete that carries the current user
+   (`findByIdAndUserId(id, me.getId())`).
+3. `@PreAuthorize` or `@PostAuthorize` (reads only) that as a whole ties the
+   owner to the principal (`returnObject.owner == authentication.name`, joined
+   only with `and`), with method security on.
+4. A role annotation or URL rule that lets only full administrators in (`ADMIN`,
+   `ROOT`, `SUPERUSER`, `SUPER_ADMIN`; not `TENANT_ADMIN`). A method annotation
+   replaces the class one, also a project annotation that carries a security
+   rule (whose own rule is then not read, so it grants nothing).
+
+So these common safe shapes are reported: an owner-or-admin test or a test of two
+possible owners (`a || b`), `Optional.filter(mine).orElseThrow()`, a permission or public data
+with no owner at all, a check in a custom bean, voter or aspect.
+
+### 009 and 010: what is not reported
+
+- 009: a field is left out when the code sets it, to a value that is not the
+  request's, on every path before every save, or when no MyBatis statement that
+  receives the object names it and the object goes to no unread code (named in a
+  scan note). `@Transient` and `insertable=false, updatable=false` fields are
+  not assignable.
+- 010: a field is left out when the one object returned surely has it set to a
+  constant before the return, or is made with `new` there and never set, and
+  nothing but that object and constants goes out with it. After the blanking the
+  object may only be read or set to constants, and it may have no second name.
+  In a loop or `forEach` body the blanking counts only when no `continue`,
+  `break`, `return` or `throw` stands before it in that body, at any depth.
+  Missed: a jump after the blanking that ends the loop early
+  (`u.setPassword(null); if (..) { break; }`). The later items keep the
+  password, and nothing is reported.
+  Blanking one field says nothing about an object it holds, also not one of the
+  same class.
+- 009: a constant counts only when no later call takes the request object, apart
+  from the save itself.
+
+### What can be missed
+
+- 009: copies are followed through `BeanUtils.copyProperties`, `map`,
+  `convertValue`, `updateValue` and MapStruct methods onto a declared class.
+  Builders, constructors, one-field setters such as `setEnabled(dto.isEnabled())`
+  and a `Map` patched onto an object are not reported.
+- 004: ids inside a request body are seen through getters, record components and
+  `map.get("name")` with a literal name. An object held by a body class counts
+  when the field's class is one of the project. A key that is a constant or a variable,
+  ids taken with a method reference (`map(Item::getId)`) and
+  `map.values()` are not seen.
+- 004: a check still counts when request data was copied onto the checked object
+  before it (`copyProperties(req, order)`); 009 may report the copy.
+- A check is matched by shape, not meaning: a comparison of the wrong field with
+  the current user still counts.
+
+## Secrets (JAVA-SEC-001, JAVA-CRY-003, JAVA-CRY-004)
+
+No finding shows more than the first two characters of a value, and the HTML report quotes no code for these ids
+(a route card can still show the handler that holds one).
+
+**JAVA-SEC-001** reports a literal credential in `application*` / `bootstrap*` config, in a secret-named field,
+local, setter, login or connection call, or annotation attribute, a password inside a URL or connection string, and a
+value in the format of a provider key or platform token, wherever that literal stands. PEM private key text counts only
+when key material follows the header. Every secret found on a line is named in that line's finding (a key that the
+crypto review reports there is left to it). It is certain only
+when the value looks like a credential. It is REVIEW when the value looks like a key, code, path, page or template
+(`jdbc.pwd`, `AUTH_NEEDED`, `account/pwd`, `acme-prod-db`, `confirmPwd`, a leading `/`), looks like a sample, default or placeholder
+(`changeme`, `admin`, `your-token-here`), is a password hash, sits under a name that describes a credential
+(`resetPassword`, `wrongPassword`, `cachePassword`), is the default behind `${X:...}` / `getOrDefault` / `orElse` or
+one arm of a `?:`, belongs to a profile that is not production and not made active by the base config, is replaced by
+the production profile, is the initial value of a field that a constructor, a setter binding or `@Value` can replace,
+or is only linked by name (`map.put("password", ...)`, `Map.of`, `setProperty`, a comparison, `return "..."` in
+`getPassword()`). The crypto review's `SECRET-*` finding on the same line is left out only where it is the same value
+and this finding is at least as strong.
+
+**Not reported under a secret name:** an empty value or a mask (`******`); a reference (`${...}`, `#{...}`, `vault:`, `ENC(...)` and the
+like, or a key file such as `certs/key.pem`); an `http://` or `jdbc:` URL (a password inside it is reported by itself);
+a header or flag word (`Authorization`, `Bearer`, `true`, `null`); a sentence of three or more words (a message); a
+constant that holds its own name (`PASSWORD = "password"`); and a `token` value with no digit.
+
+**JAVA-CRY-003** reports a fixed `http://` URL to a non-local host together with credentials: `user:password@`, an
+`Authorization` header, basic or bearer auth, a password or token form field. It is always REVIEW, never certain:
+two requests in one method, or a URL set on a body object, can look like one request over plain HTTP. Check that the
+`http://` URL is where the request with the credentials goes. It is REVIEW (low) for one-word and `.local` /
+`.internal` host names. Of several such URLs on one line one is reported, a public host before an inside one. XML namespaces, query and form values, `localhost` and loopback addresses are not reported.
+
+**JAVA-CRY-004** reports an HMAC signing key written in the source (auth0, JJWT, Nimbus), and a key from config that
+is shorter than the algorithm needs (JJWT reads a `String` key as base64). A short `jwt` key in config with no use
+found is REVIEW; if the value is also a real-looking secret, the certain JAVA-SEC-001 is reported instead and names the
+length. A long key in config is JAVA-SEC-001; a key from the environment is not reported. Literal keys given to
+`SecretKeySpec`, `PBEKeySpec` and `KeyStore` calls belong to the crypto review (`JC-*`).
+
+**Can be missed:** config outside the standard Spring / Quarkus / MicroProfile files (server XML, `.env`, custom
+property files, test resources); values computed, encoded or joined at run time; keys reached through
+`@ConfigurationProperties` getters (judged only by their config name); URLs taken from config; a credential whose name
+does not end in a word such as `password`, `secret`, `token` or `apiKey` and whose value has no known key format
+(for example a client call such as `auth("...")`); Kotlin files.
+
+## Resource, business flow and consumption rules
+
+Request values are followed inside one method and one call away from a route handler.
+
+| Id | Reports | REVIEW when |
+|---|---|---|
+| JAVA-RES-001 | A production body or upload size of -1 or over 1 GB in the config. Framework defaults are bounded and not reported. | The value is the default of a placeholder. |
+| JAVA-RES-002 | Login, token, password reset or one-time code endpoints and no rate limit, CAPTCHA or lockout anywhere. One per module. | Always. |
+| JAVA-DES-001 | Signup, checkout, payment, coupon or invite endpoints and no rate limit or CAPTCHA. One per module. A lockout does not count for these. Logins are reported once, by RES-002. | Always. |
+| JAVA-RES-003 | A PageRequest size from the request with no upper bound; a huge page-size setting or default; findAll() returned by an API route (at most 3 per module); GraphQL with no depth or complexity limit. | Always. |
+| JAVA-RES-004 | A request value used as a pattern, or a pattern such as (a+)+ applied to a request value. | The value is checked or wrapped first, comes through another method, or the pattern shape is not proven exponential. |
+| JAVA-RES-006 | A zip or gzip from the request unpacked with no count of bytes or entries. | Always. |
+| JAVA-CONSUME-001 | A RestTemplate, HttpClient, WebClient or RestClient response body that reaches SQL text, a command, a file path or an HTML response in the same method. | Always. |
+| JAVA-CONSUME-002 | Redirect.ALWAYS, LaxRedirectStrategy, or redirect following switched on explicitly. | The setting is a plain true, or the type is not proven. |
+
+What can be missed or suppressed:
+
+- Limits at a proxy, gateway outside the project or WAF cannot be seen. A name silences RES-002 and DES-001
+  (for the whole project) only when its words say rate limit, throttle, CAPTCHA, login attempts or
+  lockout, or it is a Bucket4j type, and it is in use: an annotation; a login or flow handler or one call away from it; a filter,
+  interceptor, aspect or authentication handler; web.xml; a gateway or bucket4j filter setting. Whether it
+  covers the endpoint is not checked. Other such names are listed in the finding. A limiter reached only
+  through two or more calls is listed, not trusted.
+- Login through web.xml form login or HTTP Basic alone is not counted as a login endpoint.
+- A login counter kept with Redis in a class or method whose name does not say login or auth, and a
+  lockout written in an ApplicationListener for failed logins, are not recognised: RES-002 is still reported.
+- A page size counts as capped only when an upper bound is seen (an if, a loop, Math.min, @Max, a project
+  method that does one of these) or a method that cannot be read is named clamp, cap, limit or restrict.
+  Any other wrapper is REVIEW.
+- A page size changed by another method, or a value passed through two or more methods, is not followed.
+- Paging helpers other than PageRequest (PageHelper and similar), and URL reads through library calls
+  such as ImageIO.read(url), are not checked.
+- RES-006 follows an upload copied or written to a file inside one method only. A file written by one
+  method and opened by another is not followed.
+- RES-004 does not report a value whose type is a number, id or enum. A restricted or unknown type is REVIEW.
+  split, replaceAll and matches on a receiver of unknown type (other than a lambda parameter) are not checked.
+- CONSUME-001 follows a StringBuilder that took the value, not other containers.
+- Any comparison of a count or size silences RES-006, without proof that it stops the read.
+- Exponential patterns built from overlapping alternatives, such as (a|aa)+, are not detected.
+- Body limits set in Java code are not checked, and neither are unresolved placeholders.
+- A response returned to the client as JSON, or passed to another method first, is not followed.
+
+## Logging and error handling
+
+These rules run on every Java project. Most look inside one method only.
+
+| Rule | Reports | REVIEW when | Can be missed |
+|---|---|---|---|
+| `JAVA-LOG-001` | a `String` request parameter or `getParameter`/`getHeader` value logged uncleaned, once per method | always (low) | values passed to another method, fields of a request object. Not reported where every message pattern of the logback or log4j2 file escapes line breaks or writes JSON (a scan note says so) |
+| `JAVA-LOG-002` | a password, secret, token, API key or `Authorization` header logged or printed; a whole request body, header map or object that prints its secret field | the name is a bare `token`, the holder or type is not clear, the whole body or object is logged, or it is in `main` | secrets under other names, values passed to another method first. Named constants are not reported (hardcoded secrets are another rule's job), nor masks and a few system settings (`user.dir`, `user.home`, `user.name`, `java.*`, `os.*`, the separators, `PWD`, `HOME`, `PATH`). Key material is left to `JC-016` |
+| `JAVA-LOG-003` | a failure handler, 401/403 answer or login with no log call, and no failure event listener; once per module | always | logging by a called service is only seen as far as the class itself |
+| `JAVA-LOG-004` | `${ctx:...}` or `${jndi:...}` in a log4j2 file | always | layouts built in code; the Log4j version is not checked here |
+| `JAVA-ERR-001` | a `catch` that is empty or only calls `printStackTrace()`, in a handler, filter, interceptor or security class | it is not empty, has a comment, catches a narrow type, or the class is only guessed to matter | a `catch` that does other work but never logs; helper classes. `InterruptedException`, `NumberFormatException` and `close()` (also behind `if`) are skipped |
+| `JAVA-ERR-002` | exception text or stack trace put in the response or returned by a handler; `server.error.include-*` in production | the exception type is narrow, the text goes through a project method or into a page model, or the setting is `on-param`, or the method is under a dev-only `@Profile` or tests the profile or a dev/debug flag, or the text is set on a field or through a getter of a local object | text returned by a helper or service; messages of the project's own and validation exceptions are by design and skipped, and so is what `contains`, `equals`, `length` and the like say about a message; an object filled through another local or a helper |
+| `JAVA-ERR-003` | a `catch` in an access check that grants access (`return true`, granted, authenticated token). Certain only in a bean method a security expression calls, a voter, provider, permission or authorization manager, or an interceptor that can also refuse | the request only goes on after the `catch` or from it (filters), the interceptor shows only half of the proof or refuses only in a `catch`, the method is only a check by its name, or an anonymous token is returned | checks split over several methods, reactive chains. An interceptor that never refuses (in a `catch` or outside) and checks no credential, and a filter that sets the authentication and carries on, are not reported. Under `!@bean.method()` a `return false` from a `catch` is not seen |
+| `JAVA-ERR-004` | an API with no `@ControllerAdvice`, `ExceptionMapper`, error page or `server.error` setting; once per module | always (low) | a handler added by a library |
+
+## Configuration rules
+
+`checks/javaengine/rules_config.py`, for every Java project. Settings are read
+per module as production would see them. A profile expression (`!`, `&`, `|`,
+brackets) is left out only when it cannot be true in production: dev, develop,
+test, local, it, ci, e2e and mock names (whole or as a word, `local-dev`) are
+off, prod, production, prd and live are on, every other name may be either. A
+name holding not, non, no or a production word counts as unknown. A finding is
+certain only when it holds for a plain `prod` whatever else is active; one that
+needs prd, live, another name (cloud, not-dev) or such a name to be off is
+REVIEW. The same goes for `@Profile` in code and `<beans profile>` in XML.
+A profile that the base settings switch on (`spring.profiles.include`) is still
+treated as unknown: what only its settings show is REVIEW, and a scan note says so.
+Two endpoint lists that only partly overlap (`env,beans` in the base settings and
+`env,mappings` under `!docker`) are REVIEW as well, even though `env` is open both
+ways, and the older certain `AUTH-004` on that line gives way; a scan note says so.
+
+| Rule | Reports | REVIEW when | Can be missed |
+|---|---|---|---|
+| `JAVA-CFG-001` CORS | any origin (or `null`) with credentials, or a reflected `Origin` header with credentials; `@CrossOrigin`, registry and `CorsConfiguration` code, response headers, actuator, gateway, Quarkus and XML settings | any origin without credentials, `"*"` origins with credentials (Spring 5.3+ rejects it), origins or credentials that cannot be read, a weak origin check, a call that takes the `Origin`, or takes the request before the header is written, and could not be read (it may be the allow-list; logging and header reads do not count), an allow-list on a variable other than the one written, a condition, an application whose chains are all token-only. A null or empty test is not a check | `web.xml` CORS filters, an allow-list check that does not guard the write, origins from `@ConfigurationProperties` without credentials in the same place, settings split across methods |
+| `JAVA-CFG-002` headers | all headers or frame options turned off (Java and XML) | no HTML found, a condition, another framing rule that could not be read, HTML pages with no Content-Security-Policy (once per module) | Nothing is reported where the same method sets another frame rule (`frame-ancestors`, an `X-Frame-Options` writer). Headers removed by a filter; a missing CSP without Spring Security |
+| `JAVA-CFG-003` actuator | sensitive endpoints exposed and reachable without login, health details shown to all | login cannot be told, placeholder values, own management port, no actuator dependency found, `show-values=always` behind a login, only `heapdump` with no setting for it (closed by default from Spring Boot 3.5). Endpoints turned off by `enabled` or `access` settings are not reported | `EndpointRequest` matchers give REVIEW; settings made in code; Quarkus management endpoints. The older `AUTH-004` and `AUTH-005` checks do not read the settings that turn an endpoint off |
+| `JAVA-CFG-004` dev features | H2 console, `debug`/`trace`, an H2 server open to others | devtools as a runtime dependency, remote devtools or Quarkus remote development, H2 not found in the build, `debug` with no Spring Boot in the build | other dev tools |
+| `JAVA-CSRF-001` | CSRF off (or `/**` exempted) on a chain with form, OAuth2, SAML or remember-me login | the login cannot be told, HTTP Basic, client certificates, a filter that reads cookies, a condition (on turning CSRF off or the login on), a session login with no CSRF defence at all. A STATELESS or bearer-token chain is not reported | custom `requireCsrfProtectionMatcher`, narrower exemptions, a matcher object of the project's own, a token filter that reads a cookie through another class |
+| `JAVA-INV-001` | API description, GraphiQL or introspection on in production (certain only when a setting turns it on and no login guards it) | on by default, or login unknown | UIs added by hand, springdoc or springfox declared only in a parent build (a child's `enabled=true` is not read: REVIEW), Quarkus `/q/openapi` |
+| `JAVA-INV-002` | the same route mapped under an older version; debug and test controllers (always REVIEW) | always | versions in headers or parameters |
+| `JAVA-CRY-002` | HSTS turned off, requests forced to HTTP | no login found, a condition, plain HTTP required for some paths only; form or Basic login with no TLS setting or redirect (once per application) | TLS set up in `web.xml`, the container or a proxy (the reason it is REVIEW) |
+
+`AUTH-003..005` and `CONFIG-002` are dropped only where one of these findings
+sits on the same line.
+
 ## What's not covered at all
 
 Real gaps, not built this session, worth knowing about explicitly rather
 than assuming silence means "clean":
 
+- **Timeouts** -- network calls without a timeout are not checked.
 - **Custom authorization checks (the tree-sitter engine)** -- a route that
   rests on a custom `AuthorizationManager` (`access(...)`), an
   `AccessDecisionVoter`, a bean check (`@PreAuthorize("@bean.check(#id)")`)

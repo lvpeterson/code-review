@@ -341,6 +341,8 @@ class _Collector:
                     items.append((k, e.args[1]))
                 elif e.block is not None:
                     items.append((k, Expr("other", e.line, value="block")))
+                elif k == "erb" and e.kwargs:
+                    return      # the options of the templates, read by `view_erb`
                 else:
                     self.gap(file, e.line, f"sinatra: set {k} without a value")
             for k, v in e.kwargs.items():

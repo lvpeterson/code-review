@@ -1,0 +1,5 @@
+%h1 Note
+-# safe: escaped
+= params[:note]
+-# sink: RB-XSS-003
+!= params[:note]

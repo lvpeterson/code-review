@@ -211,7 +211,9 @@ CASES = [
                               "NestFactory.create(AppModule).then((app) => app.listen(1));\n"},
      True, "IDOR-001", False),
     ("go", "gin", {"main.go": GIN}, True, "GO-AUTHZ-003", False),
-    ("ruby", "sinatra", {"app.rb": SINATRA}, False, "IDOR-001", False),
+    # an id that nothing reads is not reported for Ruby, so this one is looked up
+    ("ruby", "sinatra", {"app.rb": SINATRA.replace('"order"', "Order.get(params[:id]).to_s")}, False,
+     "RB-IDOR-001", False),
     ("dotnet", "controllers", {"Controllers/OrdersController.cs": ASPNET}, True, "DNL-AUTHZ-001", True),
 ]
 

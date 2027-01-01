@@ -95,9 +95,10 @@ def test_sources_sanitizers_propagators_and_unknown_calls():
 
 def test_rows_are_well_formed():
     for sink in tt.SINKS:
-        assert sink.cls in tt.ALL and sink.severity in ("high", "medium") and "." in sink.type
+        assert sink.cls in tt.ALL and sink.severity in ("high", "medium", "low") and "." in sink.type
         assert sink.ctor == (sink.method == "<init>")
-    assert {s.rule for s in tt.SINKS} == {"JAVA-INJ-001", "JAVA-INJ-003", "JAVA-PATH-001", "JAVA-SSRF-001"}
+    assert {s.rule for s in tt.SINKS} == {f"JAVA-INJ-00{n}" for n in range(1, 9)} | {
+        "JAVA-PATH-001", "JAVA-SSRF-001", "JAVA-REDIR-001", "JAVA-XSS-002", "JAVA-DESER-001", "JAVA-XXE-001"}
     for p in tt.PROPAGATORS:
         assert p.src in ("recv", "args") or p.src.startswith("arg")
         assert p.dst in ("ret", "recv")

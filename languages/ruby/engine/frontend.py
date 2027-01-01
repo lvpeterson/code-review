@@ -75,19 +75,23 @@ class _Lowerer:
         return [c for c in (n.named_children if n else []) if c.type not in _SKIP]
 
     def pair_heredocs(self, root: Node) -> None:
-        begins, bodies = [], []
-        stack = [root]
+        """Starts and bodies are paired in source order within one nesting level (the enclosing heredoc body). A
+        start with no body at its level stays unpaired and is lowered as unknown, never as an empty string."""
+        levels: dict[int, tuple[list[Node], list[Node]]] = {}
+        stack = [(root, -1)]
         while stack:
-            n = stack.pop()
+            n, level = stack.pop()
             if n.type == "heredoc_beginning":
-                begins.append(n)
+                levels.setdefault(level, ([], []))[0].append(n)
             elif n.type == "heredoc_body":
-                bodies.append(n)
-            stack.extend(n.children)
-        begins.sort(key=lambda x: x.start_byte)
-        bodies.sort(key=lambda x: x.start_byte)
-        for b, body in zip(begins, bodies):
-            self.heredocs[b.start_byte] = body
+                levels.setdefault(level, ([], []))[1].append(n)
+                level = n.start_byte
+            stack.extend((c, level) for c in n.children)
+        for begins, bodies in levels.values():
+            begins.sort(key=lambda x: x.start_byte)
+            bodies.sort(key=lambda x: x.start_byte)
+            for b, body in zip(begins, bodies):
+                self.heredocs[b.start_byte] = body
 
     def scan_errors(self, root: Node) -> None:
         stack = [root]
@@ -218,9 +222,10 @@ class _Lowerer:
         if t in ("while", "until", "for"):
             return self.loop_stmt(n)
         if t in ("while_modifier", "until_modifier"):
-            body = self.stmts(n.child_by_field_name("body"))       # first, as for `if_modifier`
+            node = n.child_by_field_name("body")
+            body = self.stmts(node)       # first, as for `if_modifier`
             return Stmt("loop", ln, cond=self.expr(n.child_by_field_name("condition")), then=body,
-                        negated=t == "until_modifier")
+                        negated=t == "until_modifier", op="do" if node is not None and node.type == "begin" else "")
         if t == "begin":
             main, rescues, orelse, ensure, _ = self.split(n)
             return Stmt("begin", ln, then=main, orelse=orelse, rescues=rescues, ensure=ensure)
@@ -271,12 +276,12 @@ class _Lowerer:
 
     def loop_stmt(self, n: Node) -> Stmt:
         ln = _line(n)
+        if n.type == "for":     # the variable is a local inside the body
+            inner = self.kids(n.child_by_field_name("value"))
+            cond = self.expr(inner[0]) if inner else None
+            target = self.target(n.child_by_field_name("pattern"))
+            return Stmt("loop", ln, target=target, cond=cond, then=self.stmts(n.child_by_field_name("body")))
         body = self.stmts(n.child_by_field_name("body"))
-        if n.type == "for":
-            val = n.child_by_field_name("value")
-            inner = self.kids(val)
-            return Stmt("loop", ln, target=self.target(n.child_by_field_name("pattern")),
-                        cond=self.expr(inner[0]) if inner else None, then=body)
         return Stmt("loop", ln, cond=self.expr(n.child_by_field_name("condition")), then=body,
                     negated=n.type == "until")
 
@@ -360,11 +365,14 @@ class _Lowerer:
             name, i = f"{base}#{i}", i + 1
         return name
 
-    def pair(self, c: Node, into: dict[str, Expr]) -> None:
+    def pair(self, c: Node, owner: Expr) -> None:
+        into = owner.kwargs
         if c.type == "pair":
             k = c.child_by_field_name("key")
             v = c.child_by_field_name("value")
             name = self.key_name(k, into)
+            if name.startswith("<expr:"):
+                owner.dyn_keys.append(self.expr(k))
             into[name] = self.expr(v) if v is not None else self.ident(self.text(k).rstrip(":"), _line(k))
         else:  # hash_splat_argument inside a hash / call
             name = self.key_name(c, into)
@@ -453,7 +461,8 @@ class _Lowerer:
             return Expr(t, ln)
         if t == "regex":
             e = self.text_or_interp(n.named_children, ln)
-            return Expr("regex", ln, value=e.value if e.kind == "str" else None, parts=e.parts)
+            flags = re.search(r"[a-z]*$", self.text(n)).group()      # `name` keeps the options
+            return Expr("regex", ln, value=e.value if e.kind == "str" else None, parts=e.parts, name=flags)
         if t == "subshell":
             return Expr("call", ln, name="`", args=[self.text_or_interp(n.named_children, ln)])
         if t == "string_array":
@@ -465,7 +474,7 @@ class _Lowerer:
         if t == "hash":
             e = Expr("hash", ln)
             for c in self.kids(n):
-                self.pair(c, e.kwargs)
+                self.pair(c, e)
             return e
         if t == "constant":
             return Expr("const", ln, value=self.text(n))
@@ -501,7 +510,8 @@ class _Lowerer:
             params = n.child_by_field_name("parameters")
             return Expr("lambda", ln, block=self.block(blk, params) if blk is not None else Block([], [], ln, _end_line(n)))
         if t == "range":
-            return Expr("range", ln, args=[self.expr(c) for c in (n.child_by_field_name("begin"), n.child_by_field_name("end")) if c is not None])
+            return Expr("range", ln, value="beginless" if n.child_by_field_name("begin") is None else None,
+                        args=[self.expr(c) for c in (n.child_by_field_name("begin"), n.child_by_field_name("end")) if c is not None])
         if t in ("method", "singleton_method"):
             return self.nested_def(n)
         if t == "parenthesized_statements":
@@ -558,10 +568,8 @@ class _Lowerer:
                  safe_nav=any(c.type == "&." for c in n.children))
         args = n.child_by_field_name("arguments")
         for c in self.kids(args):
-            if c.type == "pair":
-                self.pair(c, e.kwargs)
-            elif c.type == "hash_splat_argument":
-                self.pair(c, e.kwargs)
+            if c.type in ("pair", "hash_splat_argument"):
+                self.pair(c, e)
             elif c.type == "block_argument":
                 inner = self.kids(c)
                 e.block_pass = self.expr(inner[0]) if inner else None
@@ -817,6 +825,21 @@ def parse_source(src: str, rel: str = "<mem>") -> FileIR:
     for m in lw.out.top_methods:
         _mark(m)
     return lw.out
+
+
+def without_comment(code: str) -> str:
+    """A fragment of Ruby without a comment on its last line, which would swallow what is written after it."""
+    if "#" not in code:
+        return code
+    data = code.encode("utf-8", errors="ignore")
+    end = data.rstrip()
+    stack = [_PARSER.parse(data).root_node]
+    while stack:
+        n = stack.pop()
+        if n.type == "comment" and n.end_byte >= len(end):
+            return data[:n.start_byte].decode("utf-8", errors="ignore")
+        stack += n.children
+    return code
 
 
 def parse_file(root: Path, path: Path) -> FileIR:

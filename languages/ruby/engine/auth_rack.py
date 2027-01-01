@@ -44,7 +44,7 @@ from languages.ruby.engine.identity import (Running, check_taint, guard_defaults
                                             stmts_summary)
 from languages.ruby.engine.identity_sources import (grape_middleware_names, hook_taint, middleware_running,
                                                     rails_middleware_names)
-from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts, kw_exprs
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.proven import Forms, entry_gate, gate
 from languages.ruby.engine.tables import KNOWN_AUTH_MIDDLEWARE
@@ -97,9 +97,9 @@ def _ir_stmts(fir) -> list[Stmt]:
     return out
 
 
-def _calls(fir, names: tuple[str, ...]):
-    for s in walk_stmts(_ir_stmts(fir)):
-        for e in stmt_exprs(s):
+def _calls(fir, names: tuple[str, ...], keys: bool = True):
+    for s in walk_stmts(_ir_stmts(fir), keys):
+        for e in stmt_exprs(s, keys):
             if e.kind == "call" and e.receiver is None and e.name in names:
                 yield e
 
@@ -320,7 +320,7 @@ _LIT_KINDS = {"str", "sym", "int", "float", "true", "false", "array", "hash"}
 
 
 def _all_literal(e: Expr) -> bool:
-    return e.kind in _LIT_KINDS and all(_all_literal(x) for x in list(e.args) + list(e.kwargs.values()))
+    return e.kind in _LIT_KINDS and all(_all_literal(x) for x in list(e.args) + kw_exprs(e))
 
 
 def _jwt_problem(e: Expr) -> str | None:
@@ -498,7 +498,7 @@ def _wine_bouncer_active(project: RubyProject) -> bool:
         used = False
         if gem:
             for fir in project.files.values():
-                for e in _calls(fir, ("use",)):
+                for e in _calls(fir, ("use",), False):
                     if any(a.kind == "const" and "WineBouncer::OAuth2" in str(a.value) for a in e.args):
                         used = True
         hit = gem and used
@@ -528,7 +528,7 @@ def _mount_call(e: Expr) -> Expr | None:
         return e
     if (e.name in ("send", "__send__", "public_send") and e.args and e.args[0].kind in ("sym", "str")
             and e.args[0].value in ("mount", ":mount")):
-        return Expr("call", e.line, name="mount", args=e.args[1:], kwargs=e.kwargs)
+        return Expr("call", e.line, name="mount", args=e.args[1:], kwargs=e.kwargs, dyn_keys=e.dyn_keys)
     return None
 
 
@@ -578,7 +578,7 @@ def _unresolvable_mount(project: RubyProject, e: Expr, nesting: list[str], apis:
         return True
     if e.name in _SENDS and e.args and e.args[0].kind not in ("sym", "str"):
         # which method is called is not known: it counts when a Grape API is the receiver or an argument
-        for x in ([e.receiver] if e.receiver is not None else []) + e.args[1:] + list(e.kwargs.values()):
+        for x in ([e.receiver] if e.receiver is not None else []) + e.args[1:] + kw_exprs(e):
             if x.kind == "const":
                 name = str(x.value).lstrip(":")
                 if alias(name) or project.resolve_const(name, nesting) in apis:
@@ -663,7 +663,7 @@ def _auth_dsl_authenticator(e: Expr, where: str, project: RubyProject) -> tuple[
     vals = list(e.args) + list(e.kwargs.values())
     if not vals or any(v.kind in ("false", "nil") for v in vals):
         return None, None      # explicitly turned off: not an authenticator, not unknown
-    if not all(v.kind in ("sym", "str", "array") for v in vals):
+    if e.dyn_keys or not all(v.kind in ("sym", "str", "array") for v in vals):
         return None, f"{where} oauth2 with a non-literal argument"
     if not _wine_bouncer_active(project):
         return None, f"{where} oauth2 without evidence that wine_bouncer middleware is installed"
@@ -747,8 +747,8 @@ def _attached_oauth2(route, stmts: list[Stmt], idx: int) -> bool:
 
 def _in_block(stmts: list[Stmt], names: tuple[str, ...]) -> list[Expr]:
     out = []
-    for s in walk_stmts(stmts):
-        for e in stmt_exprs(s):
+    for s in walk_stmts(stmts, False):      # these calls are read as authenticators
+        for e in stmt_exprs(s, False):
             if e.kind == "call" and e.receiver is None and e.name in names:
                 out.append(e)
     return out

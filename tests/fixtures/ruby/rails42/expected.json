@@ -1,28 +1,82 @@
 {
   "findings": [
     [
+      "RB-SCA-001",
+      "Gemfile.lock",
+      4,
+      null
+    ],
+    [
+      "RB-SCA-002",
+      "Gemfile.lock",
+      5,
+      null
+    ],
+    [
       "RB-CSRF-001",
       "app/controllers/reports_controller.rb",
       1,
       "REVIEW"
     ],
     [
-      "IDOR-001",
-      "config/routes.rb",
-      4,
-      null
+      "RB-IDOR-001",
+      "app/controllers/articles_controller.rb",
+      7,
+      "REVIEW"
     ],
     [
-      "IDOR-001",
-      "config/routes.rb",
-      6,
-      null
+      "RB-IDOR-001",
+      "app/controllers/articles_controller.rb",
+      19,
+      "REVIEW"
     ],
     [
-      "IDOR-001",
+      "RB-IDOR-001",
+      "app/controllers/articles_controller.rb",
+      23,
+      "REVIEW"
+    ],
+    [
+      "RB-IDOR-001",
+      "app/controllers/articles_controller.rb",
+      27,
+      "REVIEW"
+    ],
+    [
+      "RB-IDOR-001",
+      "app/controllers/articles_controller.rb",
+      31,
+      "REVIEW"
+    ],
+    [
+      "RB-IDOR-001",
+      "app/controllers/comments_controller.rb",
+      7,
+      "REVIEW"
+    ],
+    [
+      "RB-IDOR-001",
+      "app/controllers/comments_controller.rb",
+      19,
+      "REVIEW"
+    ],
+    [
+      "RB-IDOR-001",
+      "app/controllers/comments_controller.rb",
+      23,
+      "REVIEW"
+    ],
+    [
+      "RB-IDOR-001",
+      "app/controllers/comments_controller.rb",
+      27,
+      "REVIEW"
+    ],
+    [
+      "RB-IDOR-001",
       "config/routes.rb",
       8,
-      null
+      "REVIEW"
     ],
     [
       "RB-AUTHN-001",

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import re
 
-from checks.php import files, rules_uses, rules_xss, tables
+from checks.php import files, outbound, rules_uses, rules_xss, tables
 from checks.php.flow import CANDIDATES, Hit, Use
 from checks.php.order import bundled, guessed, ordered
 from checks.php.project import Project
+from checks.php.sinks import unchosen_reply
 from checks.php.summaries import Engine, at, depth_limit
 from checks.php.values import TAINTED, const_text, is_built, judge
 from core.models import Finding
@@ -16,6 +17,8 @@ SCAN_STEPS = 12_000_000     # nodes walked in a whole project, about six minutes
 LIBRARY_STEPS = 3_500_000   # nodes walked in all when no more functions of a bundled library are begun
 SCAN_SECONDS = 1_200.0      # only a safety stop: what the clock ends differs between runs
 _PLACES = 20
+_PICKED = {"proxy": "the proxy that the request is sent through",    # what a hit on an address may be, too
+           "target": "the machine that the server connects to for another name, like a proxy"}
 _PLACE = re.compile(r"\(([^()]*) line (\d+)\)")
 
 _RULES = {
@@ -28,6 +31,11 @@ _RULES = {
 
 def level(hit: Hit) -> str | None:
     """"certain", "review", "counted" (only in a note), "grouped" (one finding for a file) or None."""
+    found = _level(hit)
+    return "review" if found == "certain" and rules_uses.unchosen_only(hit) else found
+
+
+def _level(hit: Hit) -> str | None:
     if hit.use in tables.XSS_USES:
         return rules_xss.level(hit)
     if hit.use in rules_uses.RULES:
@@ -65,8 +73,9 @@ def _order(source: str) -> tuple:
 
 def _sources(hit: Hit, rel: str) -> list[str]:
     """The request values that certainly reach the call, each with its file; `rel` is that of the walked function."""
-    return [at(leaf.source or "the request", rel) for leaf, soft in judge(hit.value, hit.use)
-            if leaf.state == TAINTED and not soft]
+    found = [leaf.source for leaf, soft in judge(hit.value, hit.use) if leaf.state == TAINTED and not soft]
+    found = [s for s in found if not unchosen_reply(s)] or found    # what makes it certain, where something does
+    return [at(source or "the request", rel) for source in found]
 
 
 def _reads(sources: list) -> list:
@@ -105,6 +114,8 @@ def _rule(hit: Hit) -> rules_uses.Rule:
     elif rule is None:
         check_id, title, phrase = _RULES[hit.use]
         rule = rules_uses.Rule(check_id, title, phrase, "high")
+    if hit.use is Use.URL and hit.kind in _PICKED:
+        rule = rule._replace(phrase=_PICKED[hit.kind])
     if rules_uses.reply_only(hit):
         return rules_uses.CONSUME._replace(phrase=rule.phrase)
     return rule
@@ -126,6 +137,15 @@ def _text(hit: Hit, found: str, rel: str, sources: list) -> str:
         more = f" (and {others} other source{'' if others == 1 else 's'})" if others else ""
         source = _near(sources[0], hit)
         return f"{origin_of} {source}{more}{way or _comma(source)} reaches {where} as {phrase}."
+    if rules_uses.unchosen_only(hit):
+        labels = [leaf.source or "" for leaf, soft in bad if leaf.state == TAINTED and not soft]
+        stored = next((x for x in labels if x.startswith(tables.STORED_REPLY)), None)
+        source = _near(sources[0] if stored is None else at(stored, rel), hit)
+        check = ("Check who chooses that server's address, whether its certificate is checked, and what it may answer "
+                 "with." if stored is None else
+                 "The app stores all or part of that server's address; check who can save it, whether the server's "
+                 "certificate is checked, and what it may answer with.")
+        return f"{origin_of} {source}{way or _comma(source)} reaches {where} as {phrase}. {check}"
     tainted, soft = next(((leaf, soft) for leaf, soft in bad if leaf.state == TAINTED), (None, False))
     if tainted is not None:
         source = _near(at(tainted.source or "the request", rel), hit)
@@ -179,10 +199,11 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
         for hit in found.hits:
             how = level(hit) if phar or hit.use is not Use.PHAR else None
             if how:
-                sink = (hit.func.file, hit.node.start_byte, hit.node.end_byte, hit.use)
+                sink = (hit.func.file, hit.node.start_byte, hit.node.end_byte, hit.use,
+                        hit.kind if hit.use is Use.URL else "")
                 sinks.setdefault(sink, {}).setdefault(how, []).append((hit, func.file))
     findings, counted, others, unfollowed = [], [], [], {}
-    for sink in sorted(sinks, key=lambda s: (s[0], s[1], s[2], s[3].name)):
+    for sink in sorted(sinks, key=lambda s: (s[0], s[1], s[2], s[3].name, s[4])):
         ways = sinks[sink]
         how = next(h for h in ("certain", "review", "grouped", "counted") if h in ways)
         hit = ways[how][0][0]
@@ -194,7 +215,7 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
             counted.append(f"{sink[0]}:{hit.node.start_point[0] + 1}")
         elif sink[3] is not Use.PHAR or not any(s[:3] == sink[:3] and s[3] is not Use.PHAR for s in sinks):
             others.append(f"{sink[0]}:{hit.node.start_point[0] + 1} ({rules_uses.RULES[sink[3]].check_id})")
-    findings = _once(findings) + rules_xss.grouped(unfollowed)
+    findings = _once(findings) + rules_xss.grouped(unfollowed) + outbound.findings(project)
     notes = []
     unread = [f"{rel}:{span.start_line} ({span.why})" for rel, span in project.unread]
     if unread:

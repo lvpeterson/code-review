@@ -8,7 +8,7 @@ import re
 from collections import Counter
 
 from languages.ruby.engine.identity import engine
-from languages.ruby.engine.ir import Block, Expr, Stmt, default_stmts
+from languages.ruby.engine.ir import Block, Expr, Stmt, default_stmts, kw_exprs
 from languages.ruby.engine.frontend import parse_source
 from languages.ruby.engine.outside import _EVALS, _sent, _text_of, other_hook, outside_methods, value_methods
 from languages.ruby.engine.project import RubyProject
@@ -94,7 +94,7 @@ class Harmless:
             return False
         if any(k.startswith(("<", "*")) for k in e.kwargs):
             return False
-        if not all(self.expr(x, me, seen) for x in (*e.args, *e.parts, *e.kwargs.values())):
+        if not all(self.expr(x, me, seen) for x in (*e.args, *e.parts, *kw_exprs(e))):
             return False
         if e.kind in _LITERALS or e.kind == "const":
             return True
@@ -193,7 +193,8 @@ def _placed(project: RubyProject | None, stmts: list[Stmt], owner: str | None):
         inner = own
         if e.kind == "call":
             name, args = _sent(e)
-            sent = Expr("call", e.line, name=name or "", args=args, kwargs=e.kwargs, block=e.block, block_pass=e.block_pass)
+            sent = Expr("call", e.line, name=name or "", args=args, kwargs=e.kwargs, block=e.block, block_pass=e.block_pass,
+                        dyn_keys=e.dyn_keys)
             if _is_macro(sent):
                 yield of(e.receiver, own), sent
             if name in _EVALS:
@@ -205,7 +206,7 @@ def _placed(project: RubyProject | None, stmts: list[Stmt], owner: str | None):
                 inner = _NOWHERE if other_hook(e) else None
         elif e.kind == "other" and e.value in ("class", "module") and e.args and e.args[0].kind == "const":
             inner = of(e.args[0], own) if e.value == "class" else None
-        for x in (e.receiver, *e.args, *e.parts, *e.kwargs.values(), e.block_pass):
+        for x in (e.receiver, *e.args, *e.parts, *kw_exprs(e), e.block_pass):
             yield from ex(x, inner if e.kind == "other" else own)
         if e.block is not None:
             yield from st(default_stmts(e.block) + e.block.body, inner)

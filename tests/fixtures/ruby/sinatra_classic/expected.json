@@ -1,6 +1,12 @@
 {
   "findings": [
     [
+      "RB-SCA-004",
+      "Gemfile",
+      1,
+      "REVIEW"
+    ],
+    [
       "RB-AUTHN-001",
       "app.rb",
       15,
@@ -19,10 +25,16 @@
       null
     ],
     [
-      "IDOR-001",
+      "RB-IDOR-001",
       "app.rb",
-      23,
-      null
+      25,
+      "REVIEW"
+    ],
+    [
+      "RB-IDOR-001",
+      "app.rb",
+      34,
+      "REVIEW"
     ],
     [
       "RB-AUTHN-002",
@@ -34,12 +46,6 @@
       "RB-AUTHN-001",
       "app.rb",
       28,
-      null
-    ],
-    [
-      "IDOR-001",
-      "app.rb",
-      32,
       null
     ],
     [

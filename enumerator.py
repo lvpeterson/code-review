@@ -19,6 +19,7 @@ from core.models import ScanResult
 from core.owasp_web import tag_results
 from core.registry import get_analyzer
 from core.unread import terraform_unread, unread_files
+from checks.javaengine import jar_files
 from languages.sql.adapter import scan_run, set_reporting
 from languages import crypto, dotnet, dotnet_legacy, go, infra, java, javascript, php, python, ruby, sql
 
@@ -75,6 +76,15 @@ def enumerate_target(
         unread = unread_files(target_path, results, force_language)
         if unread is not None:
             results.append(unread)
+    if force_language in (None, "java"):
+        with part(results, "scanner", "jar files", "looking for committed jar files",
+                  "whether there are jar files that no check looked at"):
+            # where a Java analyzer ran, it has spoken about them
+            if not any(r.language == "java" and r.framework != "unsupported" and not r.failed for r in results):
+                jars = jar_files.not_checked(target_path)
+                if jars is not None:
+                    _tag([jars])
+                    results.append(jars)
     return results
 
 
@@ -121,6 +131,12 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
               "nothing is left out, but some PHP findings can be listed twice"):
         kept = copies(results)
         _drop_repeated_php(kept)
+        _drop_repeated_ruby_keys(kept)
+        results[:] = kept
+    with part(results, "scanner", "Java secret duplicates", "removing repeated Java secret findings",
+              "nothing is left out, but a secret in Java code can be listed twice"):
+        kept = copies(results)
+        _drop_repeated_java_secrets(kept)
         results[:] = kept
     _tag(results)
     return results
@@ -139,10 +155,34 @@ def _drop_repeated_php(results: list[ScanResult]) -> None:
     noted = {n for r in code for n in r.notes}
     seen = {(f.check_id, f.file, f.line) for r in code
             for f in r.findings if f.check_id.startswith("SECRET-")}
+    tls = {(f.file, f.line): f.confidence for r in code for f in r.findings if f.check_id == "PHP-012"}
     for r in results:
         if (r.language, r.framework) == ("crypto", "php"):
-            r.findings = [f for f in r.findings if (f.check_id, f.file, f.line) not in seen]
+            r.findings = [f for f in r.findings if (f.check_id, f.file, f.line) not in seen
+                          # a certain one is not given up for one that is for review
+                          and not (f.check_id == "PHP-012" and (f.file, f.line) in tls
+                                   and (tls[f.file, f.line] is None or f.confidence is not None))]
             r.notes = [n for n in r.notes if n not in noted]
+
+
+def _drop_repeated_java_secrets(results: list[ScanResult]) -> None:
+    """crypto / java runs the credential line rules over Java files of projects that use JCA. A SECRET-* finding is
+    left out only where a JAVA-* finding on the same line says it covers it: the same secret, at least as strong."""
+    covered = {(f.file.replace("\\", "/"), f.line, check_id) for r in results if r.language == "java"
+               for f in r.findings for check_id in getattr(f, "covers", ())}
+    for r in results:
+        if (r.language, r.framework) == ("crypto", "java"):
+            r.findings = [f for f in r.findings
+                          if (f.file.replace("\\", "/"), f.line, f.check_id) not in covered]
+
+
+def _drop_repeated_ruby_keys(results: list[ScanResult]) -> None:
+    """A committed Rails key is also a key file for infra / repo_files: it stays in the Ruby result only."""
+    seen = {(f.file, f.line) for r in results if r.language == "ruby"
+            for f in r.findings if f.check_id == "RB-SEC-001"}
+    for r in results:
+        if (r.language, r.framework) == ("infra", "repo_files"):
+            r.findings = [f for f in r.findings if f.check_id != "REPO-002" or (f.file.replace("\\", "/"), f.line) not in seen]
 
 
 def _report_not_analysed(results: list[ScanResult], target_path: Path, language_name: str,
@@ -183,6 +223,14 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
                   f"any of the {language_name} code"):
             _report_not_analysed(results, target_path, language_name)
         return False
+
+    # A language whose detector adds results that have no routes: with only those, its code was still not analysed.
+    module = LANGUAGE_MODULES.get(language_name)
+    route_less = getattr(getattr(module, "detector", None), "ROUTELESS", ())
+    if not forced and set(frameworks) <= set(route_less):
+        with part(results, language_name, "unsupported", "reporting code that was not analysed",
+                  f"any of the {language_name} code"):
+            _report_not_analysed(results, target_path, language_name)
 
     start = len(results)
     ready = False

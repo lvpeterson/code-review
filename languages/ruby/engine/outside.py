@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 from languages.ruby.engine.deny import expr_tree, stmt_exprs, walk_stmts
 from languages.ruby.engine.frontend import parse_source
-from languages.ruby.engine.ir import Expr, MethodIR, Stmt, default_stmts
+from languages.ruby.engine.ir import Expr, MethodIR, Stmt, default_stmts, kw_exprs
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import IDENTITY_SETTERS
 
@@ -106,7 +106,7 @@ def with_owner(stmts: list[Stmt], owner: str = ""):
         if e is None:
             return
         yield e, own
-        kids = [e.receiver, e.block_pass, *e.args, *e.parts, *e.kwargs.values()]
+        kids = [e.receiver, e.block_pass, *e.args, *e.parts, *kw_exprs(e)]
         if e.kind == "other" and e.value in ("class", "module") and e.args and e.args[0].kind == "const":
             name = str(e.args[0].value)
             own = name[2:] if name.startswith("::") else f"{own}::{name}" if own else name
@@ -267,7 +267,8 @@ def _class_code(project: RubyProject, x: Expr):
         yield target, _as_self(x.block.body, x.block.params) if x.block is not None else \
             list(parse_source(text, "").top) if text else []
     elif name not in _ASKS:
-        yield target, [Stmt("expr", x.line, expr=Expr("call", x.line, name=name, args=args, kwargs=x.kwargs, block=x.block))]
+        yield target, [Stmt("expr", x.line, expr=Expr("call", x.line, name=name, args=args, kwargs=x.kwargs, block=x.block,
+                                                  dyn_keys=x.dyn_keys))]
     if name != "new":
         for a in [*args, *x.kwargs.values()]:
             if a.kind == "const":
@@ -281,7 +282,7 @@ def _as_self(stmts: list[Stmt], params: list[str]) -> list[Stmt]:
     more = [Stmt("expr", x.line, expr=Expr("call", x.line, name=x.name, args=[Expr("self", x.line)]))
             for st in walk_stmts(stmts) for x in stmt_exprs(st) if x.kind == "call"
             and any(a is not None and a.kind == "lvar" and a.value in names
-                    for a in (x.receiver, *x.args, *x.kwargs.values()))]
+                    for a in (x.receiver, *x.args, *kw_exprs(x)))]
     return list(stmts) + more
 
 

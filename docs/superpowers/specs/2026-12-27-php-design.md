@@ -436,14 +436,21 @@ table for all three kinds of route:
 | Route | AUTH-001 |
 |---|---|
 | unknown state | REVIEW |
-| unprotected, Laravel or Symfony, a verb that changes data, and a handler seen to change or delete an existing record | certain |
+| unprotected, Laravel or Symfony, any verb, and a handler seen to change or delete an existing record | REVIEW, severity high (was: certain; changed 2026-12-30); in Laravel a GET that only counts, such as `increment('views')`, medium |
 | the same with `guest`, `signed`, or a signature, password check or password hashing in the handler (login, sign-up, webhooks) | REVIEW |
 | the same, but the handler only adds a record or sends mail (contact forms, sign-up) | REVIEW |
-| unprotected, any verb, handler seen to write or delete (`GET /admin/purge`) | REVIEW |
+| unprotected, any verb, handler seen to write something else | REVIEW |
 | unprotected, Laravel or Symfony, any other verb that changes data | REVIEW |
 | unprotected, loads a record by a client id, or reaches another finding | REVIEW |
 | unprotected plain page that changes data or touches files | REVIEW |
 | any other unprotected route or page | no finding; listed, and counted in the note |
+
+Changed on 2026-12-30, by the user: in Laravel, Symfony and WordPress no AUTH-001
+is certain. An open route or entry point that changes or deletes an existing
+record is REVIEW with severity high, and the finding asks to confirm that
+anyone may do this. These frameworks can check a login in many places that the
+scanner does not read, so correct code would be called certain. Plain PHP pages
+keep their levels.
 
 **PHP-AUTHZ-004**, a check that does not stop anyone:
 `header("Location: ...")` with no `exit` in a login check; an ignored
@@ -734,6 +741,10 @@ which is why the lists here are short and the round limit is final.
 
 By the user: Laravel, Symfony and plain PHP first, WordPress later; input
 followed across files with a limit.
+
+By the user, 2026-12-30: in Laravel, Symfony and WordPress an open route that
+changes data is "high, for review", never certain (see the AUTH-001 table).
+Plain PHP keeps its levels.
 
 Still needed from the user: approval of this design and which part to start;
 before Part 2, a yes to installing `tree-sitter-php`; before each trial, a yes

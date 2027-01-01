@@ -14,7 +14,7 @@ from pathlib import Path
 
 from core.fsutil import _SKIP_DIRS, read_text_safe
 from languages.ruby.engine.frontend import parse_source
-from languages.ruby.engine.ir import Block, ClassIR, Expr, FileIR, MethodIR, Stmt, default_stmts
+from languages.ruby.engine.ir import Block, ClassIR, Expr, FileIR, MethodIR, Stmt, default_stmts, kw_exprs
 from languages.ruby.engine.versions import Versions, read_versions
 
 RUBY_SKIP_DIRS = {"tmp", "log", "coverage", "spec", "test", "public", "storage"}
@@ -51,7 +51,7 @@ def _walk_exprs(stmts, out_names: set[str]) -> None:
         ex(e.receiver)
         for a in e.args:
             ex(a)
-        for a in e.kwargs.values():
+        for a in kw_exprs(e):
             ex(a)
         for a in e.parts:
             ex(a)

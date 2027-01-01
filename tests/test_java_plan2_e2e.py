@@ -57,9 +57,14 @@ def test_servlet_app_findings_and_tags():
     assert "JAVA-AUTHZ-002" in by and all(f.owasp.get("2025") and f.owasp.get("2021") for f in fs)
 
 
+def _code(findings):
+    """Without the finding that a build with dependencies gets while advisories are not all checked."""
+    return [f.check_id for f in findings if f.check_id != "JAVA-SCA-003"]
+
+
 def test_unknown_framework_app_is_never_empty():
     res = scan("unknown_fw_app")
-    assert [f.check_id for f in res["java"].findings] == ["JAVA-FW-001"]
+    assert _code(res["java"].findings) == ["JAVA-FW-001"]
     assert all(not r.findings for n, r in res.items() if n != "java")
 
 
@@ -149,7 +154,7 @@ def test_crashing_detection_keeps_an_owner(monkeypatch):
     from checks.javaengine import frameworks
     monkeypatch.setattr(frameworks, "detect", lambda m: 1 / 0)
     res = scan("unknown_fw_app")
-    assert [f.check_id for f in res["java"].findings] == ["JAVA-FW-001"]
+    assert _code(res["java"].findings) == ["JAVA-FW-001"]
 
 
 def test_kotlin_only_tree_without_a_build_file_keeps_its_finding(tmp_path):

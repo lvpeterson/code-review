@@ -389,7 +389,7 @@ def _render_group(result: ScanResult, target_path: Path, route_ids: itertools.co
         vfile, vline, vdescription = result.framework_version_source
         ide_link = _vscode_uri(target_path, vfile, vline)
         version_finding = next(
-            (f for f in result.findings if f.check_id == "CONFIG-003" and f.file == vfile and f.line == vline),
+            (f for f in result.findings if f.check_id in ("CONFIG-003", "JAVA-SCA-002") and f.file.replace("\\", "/") == vfile.replace("\\", "/") and f.line == vline),
             None,
         )
         sev = version_finding.severity if version_finding else "info"
@@ -444,6 +444,13 @@ def _without_secrets(target_path: Path, file_rel: str, numbered: list) -> list:
     return [(n, _CREDENTIAL_LINE if has_credentials(text) else text) for n, text in numbered]
 
 
+# Every id of the Ruby `config` result. None of them gets a snippet: file and line are enough.
+_RB_CONFIG_IDS = ("RB-AUTH-001", "RB-CFG-001", "RB-CFG-002", "RB-CFG-003", "RB-CFG-004", "RB-CFG-005", "RB-CRY-004",
+                  "RB-DESER-001", "RB-LOG-001", "RB-LOG-005", "RB-SEC-001", "RB-SESS-001", "RB-XSS-004")
+# Code rules whose own line can hold a key, a password or a token.
+_RB_SECRET_LINE_IDS = ("RB-AUTH-002", "RB-AUTH-004", "RB-CRY-001", "RB-CRY-002")
+
+
 def _render_finding_snippet(finding: Finding, target_path: Path, language: str) -> str:
     """A few lines either side of a project-wide finding's own line, with
     that line highlighted -- these have no route card to show the handler
@@ -457,8 +464,12 @@ def _render_finding_snippet(finding: Finding, target_path: Path, language: str) 
     snippet either: the lines beside the flagged one are secrets as well."""
     if Path(finding.file.replace("\\", "/")).name.startswith(".env"):
         return ""
+    if finding.check_id in ("JAVA-SEC-001", "JAVA-CRY-003", "JAVA-CRY-004"):
+        return ""     # the lines hold the secret that the finding only shows masked
     if finding.check_id.startswith("PY-SCA-") or (finding.check_id == "CONFIG-003" and language == "python"):
         return ""
+    if finding.check_id in _RB_CONFIG_IDS + _RB_SECRET_LINE_IDS:
+        return ""                       # settings files hold secrets
     start = finding.line - _SNIPPET_CONTEXT_LINES
     numbered_lines, error = _read_lines(target_path, finding.file, start, finding.line + _SNIPPET_CONTEXT_LINES)
     if error or not numbered_lines:
@@ -887,6 +898,12 @@ _ENTRY_POINT_LABELS = {
     "ReadOperation": "ACTUATOR",
     "WriteOperation": "ACTUATOR",
     "DeleteOperation": "ACTUATOR",
+    "ActiveJob": "JOB",
+    "SidekiqJob": "JOB",
+    "ResqueJob": "JOB",
+    "RakeTask": "RAKE",
+    "CableAction": "WEBSOCKET",
+    "Mailbox": "MAIL",
 }
 _ENTRY_POINT_TRIGGER_DESCRIPTIONS = {
     "Scheduled": "Spring's task scheduler on a timer, not an HTTP client",
@@ -904,6 +921,12 @@ _ENTRY_POINT_TRIGGER_DESCRIPTIONS = {
     "ReadOperation": "a request to this custom Actuator endpoint",
     "WriteOperation": "a request to this custom Actuator endpoint",
     "DeleteOperation": "a request to this custom Actuator endpoint",
+    "ActiveJob": "a queued job -- check who chooses its arguments",
+    "SidekiqJob": "a Sidekiq job -- check who chooses its arguments",
+    "ResqueJob": "a Resque job -- check who chooses its arguments",
+    "RakeTask": "an operator or scheduler running rake, not an HTTP client",
+    "CableAction": "a WebSocket message from a connected client",
+    "Mailbox": "an inbound e-mail, sent by anyone who knows the address",
 }
 
 

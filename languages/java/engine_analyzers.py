@@ -17,16 +17,33 @@ from __future__ import annotations
 from pathlib import Path
 
 from checks.javaengine import (entry_points, frameworks, project, routes_jaxrs, routes_servlet,
-                               routes_spring, rules_auth, rules_coverage, rules_taint)
+                               routes_spring, rules_auth, rules_config, rules_coverage, rules_errors,
+                               rules_object, rules_parsers, rules_resources, rules_secrets, rules_session,
+                               rules_taint, sca)
 from checks.javaengine.findings import java_finding
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
 from core.registry import register
 
 _KINDS = ("spring", "webflux", "jaxrs", "servlet", "java")
-_NOT_SPRING = ("Only routes, authentication and injection (SQL, command, path, SSRF) were checked in this Java "
-               "code: the IDOR, validation, redirect, deserialization and configuration checks run for Spring "
-               "projects only, so no finding there is not proof of safety.")
+_NOT_SPRING = ("The IDOR, mass assignment, sort field and CORS checks of the older analyzer run for Spring projects "
+               "only, so no finding there is not proof of safety.")
+
+
+# Rule modules without a flow of their own: (name, check(model, routes) -> findings, what is missing if it crashes).
+RULE_MODULES: tuple = (
+    ("rules_session", rules_session.check, "cookie, session, token and password storage checks are missing"),
+    ("sca", sca.check, "dependencies, end-of-life versions, repositories and jar files were not checked"),
+    ("rules_object", rules_object.check,
+     "object ownership, client-controlled roles, mass assignment and exposed fields were not checked"),
+    ("rules_secrets", rules_secrets.check, "hardcoded secrets and plain-HTTP credentials were not checked"),
+    ("rules_parsers", rules_parsers.check,
+     "the XML parser, deserialization, template output, validation and CDN findings are missing"),
+    ("rules_resources", rules_resources.check,
+     "the resource, business-flow and external-response findings are missing"),
+    ("rules_errors", rules_errors.check, "no logging or error handling finding was checked"),
+    ("rules_config", rules_config.check, "configuration was not checked"),
+)
 
 
 def _guarded(model, name: str, fn, lost: str = "", missing: str = "its findings are missing"):
@@ -111,6 +128,8 @@ def _results(model) -> dict:
                                        "reason": "authentication was not resolved", "ignored": False})
         findings += _guarded(model, "rules_taint", lambda: rules_taint.check(model, routes),
                              missing="taint analysis failed and no injection finding was checked")
+        for name, check, missing in RULE_MODULES:
+            findings += _guarded(model, name, lambda check=check: check(model, routes), missing=missing)
     for r in routes:
         _report_verdict(r)
     findings += _guarded(model, "rules_coverage", lambda: rules_coverage.check(model, routes))
@@ -209,7 +228,8 @@ class JavaEngineAnalyzer(_EngineAnalyzer):
 
     def analyze(self) -> ScanResult:
         result = super().analyze()
-        if self.peer_frameworks == [self.framework] and not result.routes and not result.findings:
+        if self.peer_frameworks == [self.framework] and not result.routes \
+                and all(f.check_id.startswith("JAVA-SCA-") for f in result.findings):   # dependencies are not code
             # nothing to show is not the same as nothing wrong
             files = frameworks.java_sources(self.model) or [
                 m.build_file for m in self.model.modules if m.build_file]
