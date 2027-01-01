@@ -21,8 +21,10 @@ older checks run without a web layer too. Each route is listed by one analyzer.
 - **Every Java project**: routes, a login state per route
   (`protected`, `public`, `unprotected` or `unknown`), entry points, and the
   engine's findings: `JAVA-AUTHZ-001/002/003/005/007/008` (access control),
-  `JAVA-INJ-001`, `JAVA-INJ-003`, `JAVA-PATH-001`, `JAVA-SSRF-001` (injection,
-  see below), `JAVA-FW-001` (routes not extracted) and `JAVA-PARSE-001` (parse
+  `JAVA-INJ-001..008`, `JAVA-PATH-001`, `JAVA-SSRF-001`, `JAVA-REDIR-001`,
+  `JAVA-XSS-001` (injection, see below), `JAVA-XXE-001`, `JAVA-DESER-001`,
+  `JAVA-XSS-002`, `JAVA-VALID-001`, `JAVA-INT-001` (see "Parsers, templates,
+  validation and page tags"), `JAVA-FW-001` (routes not extracted) and `JAVA-PARSE-001` (parse
   problems).
 - **New with the engine**: JAX-RS and servlet applications, WebFlux, and
   Quarkus and Camel projects (through JAX-RS or the fallback) get analysis where
@@ -34,7 +36,9 @@ older checks run without a web layer too. Each route is listed by one analyzer.
   a `JAVA-FW-001` finding when there is nothing else to show.
 - **Replaced**: AUTH-001 by `JAVA-AUTHZ-001` and AUTH-002 by `JAVA-AUTHZ-003`.
   CMD-001, PATH-001, SSRF-001 and SQLI-001 only where the engine reports the
-  same kind of flaw on the same line.
+  same kind of flaw on the same line. REDIRECT-001, DESER-001 and VALID-001/002
+  only where the engine finding on that line is also as certain and severe
+  (VALID: and names every parameter the older one names).
 - **Unreadable files**: the older parser does not know newer syntax (`switch`
   expressions, text blocks and so on). Each such file gets one
   `JAVA-PARSE-002` REVIEW finding naming the checks that did not run on it. If
@@ -270,9 +274,9 @@ Building a path or a URL is not a sink; using it is.
 - Second-order (stored) data: values read back from a database are clean.
 - Message payloads and responses from other services are not sources yet.
 - Feign clients with a `URI` parameter.
-- Sort input in a `Sort` or `Pageable` object. `ORDER BY` has no rule of its own
-  (`JAVA-INJ-002` is not built); a request string concatenated into one is
-  reported as SQL injection.
+- Sort input in a `Sort` or `Pageable` object that reaches SQL another way than a
+  `@Query(nativeQuery = true)` method called on the repository type itself (a
+  request string concatenated into `ORDER BY` is reported as SQL injection).
 - A Lombok `@Builder` object handed to a thread.
 - Exception messages (from library calls or helpers) are not followed into
   sinks: `Integer.parseInt(q)` then `e.getMessage()` in SQL is missed.
@@ -290,9 +294,8 @@ Building a path or a URL is not a sink; using it is.
   not a `URL`).
 - Reflection gives REVIEW only when its result is used.
 - A MyBatis `${@Type@CONSTANT}` is taken as a constant.
-- Frameworks, libraries and sink APIs not listed above, Kotlin, and the other
-  injection classes (XSS, redirect, expression languages, deserialization, XXE,
-  templates, logs).
+- Frameworks, libraries and sink APIs not listed above, Kotlin and log
+  injection.
 
 ### Where it reports more than it should
 
@@ -331,6 +334,96 @@ Building a path or a URL is not a sink; using it is.
 In the other direction, severity only: a shell name held in a local that is
 reassigned, or an argument array changed through an alias, is rated medium where
 high may be right.
+
+### The other injection rules
+
+| Rule | Reports | REVIEW when | Can be missed |
+|---|---|---|---|
+| `JAVA-REDIR-001` | `sendRedirect`, `redirect:` view names, `RedirectView`, `Location` headers, `ResponseEntity.status(3xx).location`, JAX-RS `seeOther` | a configured base comes first; the flow is partly unread; see "Certain only when unchecked" below | a target that starts with constant text naming a host, or a path that starts with `/` and has more after it (`/x...`, `/?q=`), or a relative one (`items/`, `page.jsp?`), is taken as safe, also when the constant sits in a helper's caller |
+| `JAVA-INJ-002` | `JpaSort.unsafe`, PageHelper and MyBatis-Plus order calls, a `Sort`/`Pageable` handed to a native query | the sort object comes from a caller other than the handler | column names passed to other query builders |
+| `JAVA-INJ-004` | SpEL, OGNL, MVEL, JEXL, EL, `ScriptEngine`, Groovy | `SimpleEvaluationContext` is the only context in the method (else in the imports) | expression libraries not listed |
+| `JAVA-INJ-005` | templates built from input (FreeMarker, Velocity, Handlebars, Pebble) and view names from input | `TemplateEngine.process` (name or template); no Thymeleaf in the module; a helper builds the name | a view name returned by a method outside the controller |
+| `JAVA-INJ-006/007` | LDAP base and filter, XPath text, JNDI names | see "Certain only when unchecked" below | a JNDI name after a constant `java:` or host prefix is taken as safe |
+| `JAVA-INJ-008` | request input in a CORS, cookie or content type header, or in a header name that is not constant (low) | always: containers reject CR and LF | other headers, `Content-Disposition` among them |
+| `JAVA-XSS-001` | input written to a response writer or returned as text | the content type is not set to HTML or cannot be read | a writer passed into a helper; the app's own encoder gives REVIEW |
+
+**Certain only when unchecked.** These rules, and deserialization, are certain
+only where the request value surely reaches the sink as it was sent. The finding
+is REVIEW when, on the way, the value (or what it was made from) is used in any
+condition (even a null check), is handed to a method of the project or an unknown
+one, or goes through a call that may change or test it. Trimming, joining,
+decoding and building text or a URL do not count. Still missed: a check made by
+a filter, an aspect or an annotation, or on a copy kept in a field. A check
+made inside a helper goes with the value the helper returns. The four
+older rules (SQL, command, path, SSRF) do not use this.
+
+`ALLOWED.contains(value)` on a constant collection settles redirects, view
+names, templates and JNDI names.
+
+A URI builder is safe for a redirect only as one unbroken chain: from
+`fromPath("/...")`, a constant `fromUriString` or `fromHttpUrl` with a host or a
+path, or `ServletUriComponentsBuilder.fromCurrent...`, through calls that add
+query parameters, a fragment or a path, to `toUriString`, `toUri` or
+`toString`. A variable path (`path`, `pathSegment`) counts only behind a named
+host, the current host, or a constant path of `/` and at least one more
+character; behind an empty start, `/` alone or a start with no leading slash it
+is REVIEW. Behind a start of exactly `/`, a chain is also safe when it adds only
+query parameters, a fragment and constant path text that does not begin with `/`,
+a backslash or a blank and has no `{variable}`. Anything else, such as a builder
+kept in a variable or a call that takes the printed URL apart, is reported.
+
+A redirect address made with a URL builder is never certain: what is reported is
+REVIEW. The builder is recognised by name, so a variable or getter whose name ends
+like one (`targetHttpUrl`, `myUriBuilder`) is REVIEW too, and so is
+`value + "?back=" + <builder text>`. Missed: a method of the project that returns
+builder text with no request value in it, which a value is then joined to, can
+still be certain.
+
+Not reported: an address that starts with constant text (`/?u=`, `/cb?u=`) and is
+then cut by a method of the project (`"redirect:" + cut(address)` with
+`return s.substring(4)`), although the value can then name the host. For
+`sendRedirect` the older `REDIRECT-001` still reports it.
+
+Two cases are silent in the Java rules: a builder kept in a variable whose path
+is replaced afterwards (`b.replacePath(value)`; `sendRedirect` still has the
+older redirect finding), and a method of the project that cuts the printed URL
+it is handed or reads from a field.
+
+Not checked: cookie values handed to `addCookie`, `ResponseEntity` headers other than `Location`, and a
+returned `ResponseEntity<?>` or `ResponseEntity<Object>` body (XSS).
+
+## Parsers, templates, validation and page tags
+
+- **`JAVA-XXE-001`**: a `DocumentBuilderFactory`, `SAXParserFactory`,
+  `XMLInputFactory`, `SAXReader`, `SAXBuilder`, `TransformerFactory` or
+  `SchemaFactory` with nothing that stops external entities (high when request
+  input reaches it). REVIEW: settings that are only partial, a resolver or a
+  helper that cannot be read, a factory handed out. A parse of a bundled
+  classpath file is not reported unless request input reaches it. Missed: `XMLReaderFactory` parsers configured
+  in another class, JAXB over an input stream, libraries that build their own.
+- **`JAVA-DESER-001`**: Java serialization, `XMLDecoder`, Hessian, SnakeYAML
+  before 2.0, XStream before 1.4.18 or open to all types, Kryo without
+  registration, Jackson default typing and `@JsonTypeInfo` class names, Spring
+  remoting exporters. REVIEW: the input is not followed to request data or is
+  a local file, a
+  filter is set, the library version cannot be read. Missed: deserializers
+  inside other libraries (caches, queues, remoting).
+- **`JAVA-XSS-002`**: unescaped output in Thymeleaf, JSP, FreeMarker and
+  Velocity templates. Certain where the template reads the request itself or a
+  handler that renders it puts request input under that name; values that are
+  constants or message keys are not reported; the rest is one REVIEW per file.
+  Missed: names built at run time, fragments given another view's model,
+  Velocity templates no handler names, `th:attr` or `th:href` with
+  `javascript:`, plain `${...}` in FreeMarker when auto-escaping is off (the
+  `.ftl` default unless configured). A JSP tag library attribute is REVIEW at
+  most; commented-out parts are not read.
+- **`JAVA-VALID-001`**: a request body whose class declares constraints, without
+  `@Valid`; before Spring 6.1, constraints on simple parameters without
+  `@Validated`. REVIEW: no validation library in the build, or the Spring
+  version is unknown. Missed: constraints only on nested types.
+- **`JAVA-INT-001`**: a `<script>` or stylesheet from another host without
+  `integrity` (one finding per file). Hosts that change their files (Google
+  Fonts and APIs, payment scripts) are left out.
 
 ### Budgets
 
@@ -552,6 +645,49 @@ with no owner at all, a check in a custom bean, voter or aspect.
   before it (`copyProperties(req, order)`); 009 may report the copy.
 - A check is matched by shape, not meaning: a comparison of the wrong field with
   the current user still counts.
+
+## Secrets (JAVA-SEC-001, JAVA-CRY-003, JAVA-CRY-004)
+
+No finding shows more than the first two characters of a value, and the HTML report quotes no code for these ids
+(a route card can still show the handler that holds one).
+
+**JAVA-SEC-001** reports a literal credential in `application*` / `bootstrap*` config, in a secret-named field,
+local, setter, login or connection call, or annotation attribute, a password inside a URL or connection string, and a
+value in the format of a provider key or platform token, wherever that literal stands. PEM private key text counts only
+when key material follows the header. Every secret found on a line is named in that line's finding (a key that the
+crypto review reports there is left to it). It is certain only
+when the value looks like a credential. It is REVIEW when the value looks like a key, code, path, page or template
+(`jdbc.pwd`, `AUTH_NEEDED`, `account/pwd`, `acme-prod-db`, `confirmPwd`, a leading `/`), looks like a sample, default or placeholder
+(`changeme`, `admin`, `your-token-here`), is a password hash, sits under a name that describes a credential
+(`resetPassword`, `wrongPassword`, `cachePassword`), is the default behind `${X:...}` / `getOrDefault` / `orElse` or
+one arm of a `?:`, belongs to a profile that is not production and not made active by the base config, is replaced by
+the production profile, is the initial value of a field that a constructor, a setter binding or `@Value` can replace,
+or is only linked by name (`map.put("password", ...)`, `Map.of`, `setProperty`, a comparison, `return "..."` in
+`getPassword()`). The crypto review's `SECRET-*` finding on the same line is left out only where it is the same value
+and this finding is at least as strong.
+
+**Not reported under a secret name:** an empty value or a mask (`******`); a reference (`${...}`, `#{...}`, `vault:`, `ENC(...)` and the
+like, or a key file such as `certs/key.pem`); an `http://` or `jdbc:` URL (a password inside it is reported by itself);
+a header or flag word (`Authorization`, `Bearer`, `true`, `null`); a sentence of three or more words (a message); a
+constant that holds its own name (`PASSWORD = "password"`); and a `token` value with no digit.
+
+**JAVA-CRY-003** reports a fixed `http://` URL to a non-local host together with credentials: `user:password@`, an
+`Authorization` header, basic or bearer auth, a password or token form field. It is always REVIEW, never certain:
+two requests in one method, or a URL set on a body object, can look like one request over plain HTTP. Check that the
+`http://` URL is where the request with the credentials goes. It is REVIEW (low) for one-word and `.local` /
+`.internal` host names. Of several such URLs on one line one is reported, a public host before an inside one. XML namespaces, query and form values, `localhost` and loopback addresses are not reported.
+
+**JAVA-CRY-004** reports an HMAC signing key written in the source (auth0, JJWT, Nimbus), and a key from config that
+is shorter than the algorithm needs (JJWT reads a `String` key as base64). A short `jwt` key in config with no use
+found is REVIEW; if the value is also a real-looking secret, the certain JAVA-SEC-001 is reported instead and names the
+length. A long key in config is JAVA-SEC-001; a key from the environment is not reported. Literal keys given to
+`SecretKeySpec`, `PBEKeySpec` and `KeyStore` calls belong to the crypto review (`JC-*`).
+
+**Can be missed:** config outside the standard Spring / Quarkus / MicroProfile files (server XML, `.env`, custom
+property files, test resources); values computed, encoded or joined at run time; keys reached through
+`@ConfigurationProperties` getters (judged only by their config name); URLs taken from config; a credential whose name
+does not end in a word such as `password`, `secret`, `token` or `apiKey` and whose value has no known key format
+(for example a client call such as `auth("...")`); Kotlin files.
 
 ## Resource, business flow and consumption rules
 
