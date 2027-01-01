@@ -104,7 +104,8 @@ class Frame:
 
 
 class Solver:
-    def __init__(self, model, routes, sinks, sanitizers, models):
+    def __init__(self, model, routes, sinks, sanitizers, models, keep_converted=False):
+        self.keep_converted = keep_converted  # a number made of request data is still the client's choice
         self.model = model
         self.program = Program(model)
         self.calls = Calls(self, sinks, sanitizers, models)
@@ -266,7 +267,8 @@ class Solver:
             value = given.get(i)
             if p.decorators:
                 got = decorated(rel, fn, p, lambda d: self.program.decorator_name(rel, fn, d),
-                                lambda t: self.program.checked_class(rel, t), read_lines(self.model, rel))
+                                lambda t: self.program.checked_class(rel, t), read_lines(self.model, rel),
+                                self.keep_converted)
                 value = got if got is not None else (value or V.unknown("a decorated parameter"))
             if value is None:
                 t = V.Trace(("p", fn.id, i), whole=True)
@@ -848,6 +850,8 @@ class Solver:
                 return V.unknown("what `yield` answers")
             if e.get("op") == "!" and value.lit is not V.NOT_LITERAL:
                 return V.Val(lit=not value.lit)
+            if self.keep_converted and e.get("op") in ("+", "-"):
+                return V.step(value, frame.rel, line, "converted to a number")
             return V.CONST
         if k == "cond":
             test = e.get("test") or {}
@@ -1006,14 +1010,15 @@ def _tables(sanitizers, models):
     return tuple(sanitizers), tuple(models)
 
 
-def flows(model, routes: list, sinks, sanitizers=None, models=None) -> list[Flow]:
-    """The flows into `sinks`, cached on the model."""
+def flows(model, routes: list, sinks, sanitizers=None, models=None, keep_converted=False) -> list[Flow]:
+    """The flows into `sinks`, cached on the model. `keep_converted`: what a unary `+` or a converting
+    pipe makes of request data stays request data, as it does for the id of a record."""
     sinks = tuple(sinks)
     sanitizers, models = _tables(sanitizers, models)
-    key = (sinks, sanitizers, models, tuple(id(r) for r in routes))
+    key = (sinks, sanitizers, models, tuple(id(r) for r in routes), keep_converted)
     cache = model.cache.setdefault("js_taint", {})
     if key not in cache:
-        solver = Solver(model, routes, sinks, sanitizers, models)
+        solver = Solver(model, routes, sinks, sanitizers, models, keep_converted)
         solver.solve()
         cache[key] = solver.result
         known = model.cache.setdefault("js_taint_gaps", {})

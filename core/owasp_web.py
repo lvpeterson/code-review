@@ -426,6 +426,8 @@ _grp(["PHP-012"], _INTEGRITY, "API10", "always")
 
 # JavaScript / TypeScript engine (checks/jsengine, languages/javascript).
 _add(["JS-AUTHZ-001", "JS-AUTHZ-002"], "A01", "A01", "API5")
+_add(["JS-AUTHZ-004"], "A01", "A01", "API1")                  # a record named by the request (IDOR-001)
+_add(["JS-AUTHZ-005", "JS-AUTHZ-006"], "A06", "A04", "API3")  # mass assignment and exposed fields, as MASS-001
 _add(["JS-CFG-001"], "A02", "A05", "API8")
 _add(["JS-INJ-001", "JS-INJ-002", "JS-INJ-003", "JS-INJ-004", "JS-INJ-005", "JS-INJ-007"], "A05", "A03", "API8")
 _add(["JS-NODE-001"], "A01", "A01", "API9", "always")

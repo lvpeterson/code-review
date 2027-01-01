@@ -461,6 +461,7 @@ slow (3,000 methods in one class, or 1,500 documentation mounts, take 10 to 15 s
   reasons listed).
 - **JS-AUTHZ-002** (A01): auth-looking middleware on which no path denies a request
   (no 401/403, no thrown auth error, no redirect to login, no `next(error)`).
+- **JS-AUTHZ-004, -005, -006**: see "Records (data layer)".
 - **JS-NODE-001**: see "Plain Node servers".
 - **JS-CFG-001** (Web 2025 A02): CORS configured for any origin (`cors()` with no options,
   `origin: true`, `'*'`, a match-all regex, an origin callback that reflects the request),
@@ -619,6 +620,103 @@ silent: `if (bad(k)) continue;` after the write, by a helper or written out; `tr
 catch {}` followed by the write; and the check in an earlier loop over another object whose variable has the
 same name. The scan's notes list the lines of the key checks it relied on; look there whether each check stands
 before the write, in the same loop.
+
+## Records (data layer)
+
+Access to single records (`checks/jsengine/rules_records.py` and its `_common`, `_owner`, `_assign` and
+`_exposure` modules, tables in
+`checks/jsengine/taint_tables_records.py`): Mongoose, MongoDB, Sequelize, TypeORM, Prisma, Knex, Drizzle,
+`pg` and `mysql`. There is at most one finding for each route.
+
+- **JS-AUTHZ-004** ownership: a record is loaded, changed or deleted by an id from the request, and nothing
+  was found that ties it to the signed-in user. Code cannot show that a record is not meant to be shared,
+  or that no layer elsewhere scopes it, so every finding is `REVIEW`. It is `high` for a write or delete by
+  the id alone of a record whose schema was read and names a user, owner, tenant or account; else `medium`.
+  Reads are `low`, one for each model. Records that nobody owns are one finding for each file and model.
+  Routes behind an admin or role check (one in front of the route, or a test of the user's role or flag that
+  turns the request away, on every path to the write) are one `low` finding for the app, or one for each route
+  file past 12 routes; it names every route and its check. Quiet: the filter also holds the user (`where: {id, userId: req.user.id}`), a field of the
+  record or of one it belongs to (or the id) is compared with the user and the request is refused, a second query asks for both, or
+  the query is on the user's own object. The handler, the functions it calls and the middleware that the
+  login engine found in front of it (app, router, mount, hooks, options) are all read. The user is
+  recognised as `req.user`, `req.session`, `req.auth`, `req.decoded`, `req.oidc`, `res.locals.user`,
+  `ctx.state`, `c.var.jwtPayload`, what a session call or a first-party helper that returns one answers, and
+  `getStore()`. A hook, plugin, default scope, subscriber or row level security set up for the whole app is
+  named in the finding, which is then not `high`.
+  A comparison counts only when it compares who the user is (an id, an email, the user itself; not their
+  status, address or token) with the key or with a field that names an owner or an id, on the record that is
+  used or one that leads to it, and a failed comparison really stops the write: it returns or throws (or the
+  write is inside the branch). `next(err)` without `return` stops nothing in a handler, an `async` helper
+  must be awaited, and a condition joined by `&&` to something other than a role, a permission, a membership
+  looked up for this record or the record being there does not count. The same holds for an `if` around the
+  check, or around the call of the helper that holds it, when the write is reached without it. A read is quiet
+  only when nothing built from the record goes into a response on the other way out. A filter leads from a
+  checked record to another only by an id, not by a shared field. A comparison used for a label, one that only sends a status, one that refuses
+  the owner and lets the others through, a query whose answer is never tested, and a value that may come from
+  the request as well as from the user count for nothing. A comparison that may be the check but could not be
+  shown to be one is named in the finding. A check of the user's role, against a literal, a constant or a
+  list, is a role check and never ownership. A converted id (`+id`, `Number(..)`, `ParseIntPipe`) is still
+  the client's, `save` with an id is a write, and SQL that reaches the database through a wrapper is read at
+  its caller.
+- **JS-AUTHZ-005** mass assignment: the request body or query, a spread of it, a part of it that holds an
+  object (`req.body.user`, `const { data } = await req.json()`), or a loop that copies it field by field
+  is written to a record. Every finding is `REVIEW`: what keeps a field out may stand where it is not seen.
+  `high` where the request object goes in as a whole and the model declares a privileged field that the code
+  was not seen to set itself; check whether the client can set it. A loop that copies field by field and a
+  field taken by name are `medium`. One finding for each route, on its most serious write; the text names the
+  others. Also reported: a schema with no field that gives a right or names an owner; a privileged field (`role`,
+  `isAdmin`, ...) that the code sets itself on every path before the write (on the body, a copy or the
+  record, also with `set` or `Object.assign`), which the text then does not list as the client's; a
+  privileged field written only on some paths or from its own value (a default); a call that is given what is
+  written and whose answer is not used; a middleware, validator or pipe that is not understood, on the
+  route or for the whole app (a Nest pipe other than `ValidationPipe` from `@nestjs/common`, an Express
+  `use` of a filter); and a record that is only known by being saved (`req.user`). A privileged field taken
+  from the body by name (also through `||`, `??`, `? :`, a spread, `$set` and like operators or
+  `record.role = ..`), by `pick` or by a `zod` object is `REVIEW` when no role check is on the way: one that
+  refuses, or that holds a role written in the code. Quiet: other named fields, `pick`, a `zod`
+  object schema (not `passthrough`), `joi` with `stripUnknown`, a Nest DTO behind a global `ValidationPipe`
+  with `whitelist`, a body schema with `additionalProperties: false` on that route. Settings are read from
+  the code, not from comments or test files.
+- **JS-AUTHZ-006** exposure: a whole record with a secret field (password, hash, token, secret, salt, ...)
+  is sent. The schema is read from Mongoose, Sequelize, TypeORM, Prisma (`*.prisma`) and Drizzle
+  definitions. Followed: a record made or saved here (`select: false` keeps nothing back from it), query
+  callbacks, `map` and `then` (judged by what they return), an index, a pair, `rows`, `returning()`,
+  `_doc`, `dataValues`, a name given one value after another, and related records however deep. Every
+  finding is `REVIEW`: what takes the field out may stand where it is not seen. Quiet: `select`/`omit`/`exclude` (imported lists too), `select: false`, a
+  `toJSON` transform or method that takes the field out, `@Exclude` with `ClassSerializerInterceptor`, a
+  Fastify response schema for the status that is sent that does not list the field, `delete` or a rest copy
+  of a plain object (`_doc` and `dataValues` are plain), and writing `undefined`, `null`, a fixed text or a
+  flag over the field (also with `set`). A `delete` or a write counts only when it is made on every path, on
+  the object itself, before the send. A new hash or token written to the field is still sent. On a Mongoose or Sequelize
+  document that is not lean, `delete` and a rest copy of the document itself take nothing out. Also reported,
+  and named in the text: an unread transform, a plugin, a list of fields that could not be read, a helper that picks keys as it
+  runs, a record handed to project code that is not read, a Nest interceptor other than
+  `ClassSerializerInterceptor` or a decorator that was not read, code that rewrites `res.json` or
+  `res.send`, a response schema that could not be read or that names the field somewhere else than where the
+  record stands, a removal on some paths only, after the send or from a nested object, any other call that is
+  given the record, another name for the record that is changed, and a `User` or `Account` whose schema was not
+  found. One finding for each place; other models sent by the same route are named in it.
+
+Shown as `low` although it may be more: a delete or write after `if (role === 'admin') { ..; return; }`,
+which everyone but an admin reaches, counts as behind a role check.
+
+Not covered, and silent:
+
+- A record that a stranger gets first and the owner after it, both from the same handler
+  (`if (o.owner !== req.user.id) return res.render('show', { o }); res.render('edit', { o });`).
+- An ownership check inside a `switch`, or behind `&&` as a statement (`strict && assertOwner(o, user)`).
+- A privileged field set to a fixed value on picked data and then again from the request
+  (`data.role = 'user'; if (req.body.role) data.role = req.body.role;`).
+- Next.js server actions, for 004 and 005. `getServerSideProps` is read; values that a page component
+  is otherwise given are not.
+- Tagged templates (`prisma.$executeRaw`, `sql`), and raw SQL other than a fixed `WHERE`.
+- Ids that were not traced to a request, and keys that are not named like an id (`slug`, `token`).
+- A record given to a first-party helper that sends it (`ok(res, user)`).
+- A privileged field written over a record by a helper the record is handed to, and a body filter that is
+  set up for the whole app under a name that says nothing and is not read.
+- A record sent through a package's serializer, `req.user` sent as it is, and a record read from a
+  property of another object.
+- Ownership rules that live only in the database, with nothing in the code that names them.
 
 ## What still needs a human
 
