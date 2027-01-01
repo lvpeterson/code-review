@@ -1874,16 +1874,101 @@ def _has_pattern(e) -> bool:
     return any(p.get("key") == "$regex" for d in _walk(e) if d.get("k") == "obj" for p in d.get("props") or [])
 
 
+_ASSIGNS = ("Object.assign", "_.assign", "_.extend")
+_ADDS = {"push", "unshift", "splice"}
+_HANDLER_NAMES = {"req", "request", "res", "response", "ctx", "c", "reply", "next"}
+
+
+def _paths(e) -> set:
+    """What an expression names, each as a tuple: `f.a[k].b` is ("f", "a")."""
+    out: set = set()
+    todo = [e]
+    while todo:
+        d = todo.pop()
+        if isinstance(d, list):
+            todo.extend(d)
+        elif isinstance(d, dict):
+            path, at = [], d
+            while at.get("k") == "member":
+                path.append(at.get("prop"))
+                at = at.get("obj") or {}
+            if at.get("k") == "name":
+                path = [at.get("id"), *reversed(path)]
+                out.add(tuple(path[:path.index(None)] if None in path else path))
+            if at.get("k") != "name" or d.get("k") == "member" and None in path:
+                todo.extend(v for v in d.values() if isinstance(v, (dict, list)))
+    return out
+
+
+def _related(path: tuple, paths: set) -> bool:
+    return any(path[:len(p)] == p[:len(path)] for p in paths)
+
+
+def _in_filter(model, flow, nodes: list) -> Optional[set]:
+    """Paths of the filter of the query and of everything that is put into it or taken from it, in `nodes`;
+    None when the query is not seen."""
+    calls = _calls_named(model, flow)
+    found = _paths([a for c in calls for a in (c.get("args") or [])[:1]])
+    if not found:
+        return None
+    asked = {id(c) for c in calls}
+    links = []
+    for n in nodes:
+        k = n.get("k")
+        if k == "var":
+            left, right = [n.get("pattern") or {"k": "name", "id": n.get("name")}], n.get("init")
+        elif k in ("assign", "assignx"):
+            left, right = [n.get("target")], n.get("value")
+        elif k == "loop" and n.get("body"):
+            first = n["body"][0]
+            left = [first.get("pattern") or {"k": "name", "id": first.get("name")}] if first.get("k") == "var" else []
+            right = n.get("head")
+        elif k == "call" and render(n.get("callee")) in _ASSIGNS:
+            left, right = (n.get("args") or [])[:1], (n.get("args") or [])[1:]
+        elif k == "call" and (n.get("callee") or {}).get("prop") in _ADDS:
+            left, right = [n["callee"].get("obj")], n.get("args")
+        else:
+            continue
+        if not any(id(d) in asked for d in _walk(right)):  # what the query gives back is not its filter
+            links.append((_paths(left), _paths(right)))
+    while True:
+        more = set()
+        for left, right in links:
+            if any(_related(p, found) for p in left | right):
+                more |= (left | right) - found
+        if not more:
+            return found
+        found |= more
+
+
 def _may_replace(model, flow) -> bool:
-    """`Object.assign(f, x)` or `f.a = f.a.filter(..)` near the flow, where that may drop a `$regex`."""
+    """`Object.assign(f, x)` or `f.a = f.a.filter(..)` near the flow, where that may drop a `$regex` of the filter."""
     places = {(flow.file, flow.line), *((s[0], s[1]) for s in flow.steps)}
     functions = {(file, fn.id): fn for file, line in places if file in model.ir for fn in _around(model, file, line)}
+    around = {(flow.file, fn.id) for fn in _around(model, flow.file, flow.line)}
     nodes = [n for fn in functions.values() for n in _walk(fn.body)]
     holding = {p.get("key") for n in nodes if n.get("k") == "obj" for p in n.get("props") or []
                if _has_pattern(p.get("value"))}
     holding |= {_last_prop(t) for n in nodes if (t := _assigned_to(n)) and _has_pattern(n.get("value"))}
+    # a filter handed from function to function has a name in each: every change counts there
+    held = _in_filter(model, flow, nodes) if set(functions) == around else None
+    given_names = {p.name for fn in functions.values() for p in fn.params} - _HANDLER_NAMES
+    set_to = {id(d): n for n in nodes if n.get("k") in ("var", "assign", "assignx")
+              for d in _walk(n.get("init") or n.get("value")) if d.get("k") == "call"}
+
+    def elsewhere(changed, call=None) -> bool:
+        """Is what is changed, and what the change is kept in, surely not the filter?"""
+        paths = _paths(changed)
+        if call is not None and id(call) in set_to:
+            n = set_to[id(call)]
+            paths |= _paths(n.get("pattern") or n.get("target") or {"k": "name", "id": n.get("name")})
+        return held is not None and bool(paths) and not any(
+            _related(p, held) or p[0] in given_names for p in paths)
+
     for n in nodes:
-        if n.get("k") == "call" and render(n.get("callee")) in ("Object.assign", "_.assign", "_.extend"):
+        if n.get("k") == "call" and render(n.get("callee")) in _ASSIGNS:
+            if elsewhere((n.get("args") or [])[:1], n):
+                continue
             for given in (n.get("args") or [])[1:]:
                 props = given.get("props") or []
                 if given.get("k") != "obj" or not holding - {None} or any(
@@ -1891,7 +1976,8 @@ def _may_replace(model, flow) -> bool:
                     return True
         target, value = _assigned_to(n), n.get("value") or {}
         if target and target.get("k") == "member" and value.get("k") == "call" \
-                and (value.get("callee") or {}).get("prop") != "concat" and _mentioned(value, target):
+                and (value.get("callee") or {}).get("prop") != "concat" and _mentioned(value, target) \
+                and not elsewhere(target):
             return True
     return False
 

@@ -894,3 +894,35 @@ def test_a_merge_read_as_safe_is_noted(tmp_path, js_mode, body, noted):
     found = [n for n in model.notes if "prototype pollution" in n.lower()]
     assert len(found) == noted, model.notes
     assert not noted or "server.js:" in found[0]
+
+
+@pytest.mark.parametrize("before,expected", [
+    # the change is made to something else
+    ("const opts = Object.assign({}, req.session.paging);", "certain"),
+    ("Object.assign(res.locals, req.session.paging);", "certain"),
+    ("_.assign(res.locals, req.session.paging);", "certain"),
+    ("req.body.tags = req.body.tags.map(String);", "certain"),
+    ("const u = { e: req.body.e };\nu.e = u.e.toLowerCase();", "certain"),
+    # to the filter, a part of it, or what it may be by another name
+    ("Object.assign(f, req.session.extra);", "review"),
+    ("f.name = pick(f.name);", "review"),
+    ("const g = f;\nObject.assign(g, req.session.extra);", "review"),
+    ("const n = f.name;\nObject.assign(n, req.session.extra);", "review"),
+    ("let g;\nconst all = [(g = f)];\nObject.assign(g, req.session.extra);", "review"),
+    ("const o = { where: f };\nObject.assign(o.where, req.session.extra);", "review"),
+    ("for (const part of [f]) { Object.assign(part, req.session.extra); }", "review"),
+    ("const parts = [];\nparts.push(f);\nObject.assign(parts[0], req.session.extra);", "review"),
+    ("Object.assign(pick(f), req.session.extra);", "review"),
+])
+def test_only_a_change_of_the_filter_may_drop_its_pattern(tmp_path, js_mode, before, expected):
+    body = "const f = { name: { $regex: req.query.q } };\n" + before + "\nUser.find(f);"
+    _expect(_handler(tmp_path, body, _MONGO), "JS-RES-004", expected, js_mode)
+
+
+@pytest.mark.parametrize("body", [
+    "const f = { name: { $regex: req.query.q } };\nconst g = Object.assign({}, f, req.session.extra);\nUser.find(g);",
+    "const f = { name: { $regex: req.query.q } };\nUser.find(Object.assign({}, f, req.session.extra));",
+    "const name = { $regex: req.query.q };\nObject.assign(name, req.session.extra);\nUser.find({ name });",
+])
+def test_a_filter_made_by_an_assign_is_review(tmp_path, js_mode, body):
+    _expect(_handler(tmp_path, body, _MONGO), "JS-RES-004", "review", js_mode)
