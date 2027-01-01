@@ -29,7 +29,7 @@ from types import SimpleNamespace
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
 from languages.ruby.detector import ROUTELESS, detect_frameworks
-from languages.ruby.engine import entry_points, project as project_mod
+from languages.ruby.engine import entry_points, libraries, project as project_mod
 from languages.ruby.engine import rules_idor, rules_taint
 from languages.ruby.engine.auth import AuthInfo
 from languages.ruby.engine.entries import taint_results
@@ -117,6 +117,10 @@ def _compute(project: RubyProject, caller: str) -> Engine:
             found += rule(project, everything)
         except Exception as e:  # noqa: BLE001 -- a failed rule is a gap, never a clean result
             project.gap(".", 1, f"ruby {name} rules failed: {type(e).__name__}: {e}")
+    try:
+        libraries.library_notes(project)
+    except Exception as e:  # noqa: BLE001 -- a failed note is a gap, never silence
+        project.gap(".", 1, f"ruby library notes failed ({type(e).__name__})")
     results, unreached = [], []
     try:
         results, unreached = taint_results(project, project.cache.get("rb_runs", []))

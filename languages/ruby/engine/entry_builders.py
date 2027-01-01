@@ -8,6 +8,7 @@ from dataclasses import replace
 from languages.ruby.engine.auth import _applies, class_events, replay
 from languages.ruby.engine.auth_rack import _GRAPE_ORDER, _filter_kind, _find_block_file, _mounted_by, pattern_applies
 from languages.ruby.engine.entries import Body, RouteRun
+from languages.ruby.engine import exposures
 from languages.ruby.engine.entry_ir import calls_as_yield, content_type, halting, receiver_self, responses
 from languages.ruby.engine.grape_routes import clean_type
 from languages.ruby.engine.guards import _ITEM
@@ -92,7 +93,7 @@ def _callbacks(project, cls: str, items: list, role: str, maybe: bool, macro: st
     """`items`: the method name, or the literal blocks, of one declared callback."""
     name, blocks, file, opaque = items
     if name is not None:
-        m = project.find_method(cls, name)
+        m = project.find_method(cls, name) or exposures.callback(project, cls, name)
         if m is None:
             return [Body([], "", None, role, maybe, unresolved=f"callback :{name} is not in the project")]
         return [_cached(project, m, (role, maybe), lambda: _method_body(m, role, maybe))]
@@ -187,8 +188,7 @@ def _run_stmts(project, run: RouteRun) -> list:
             if run.cls and name not in seen:
                 seen.add(name)
                 m = project.find_method(run.cls, name)
-                if m is not None:
-                    lists.append(m.body)
+                lists += [x.body for x in ([m] if m is not None else exposures.methods(project, run.cls, name))]
     return lists
 
 
@@ -212,7 +212,8 @@ def _keys(project, run: RouteRun, safe: frozenset) -> frozenset:
     if not safe:
         return safe
     own = _cached(project, None, ("own writes", run.cls),
-                  lambda: any(wrote(x) for x in _own_methods(project, run.cls)))
+                  lambda: any(wrote(x) for x in [*_own_methods(project, run.cls),
+                                                 *(exposures.bodies(project, run.cls) if run.cls else [])]))
     if run.changed or own:
         run.doubted |= safe
         return frozenset()

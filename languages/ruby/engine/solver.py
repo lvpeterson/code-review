@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
+from languages.ruby.engine import lookups
 from languages.ruby.engine.guards import HOOK
 from languages.ruby.engine.identity import _memory_limit_mb, process_memory_mb
 from languages.ruby.engine.ir import Expr, MethodIR, Stmt, default_stmts, kw_exprs
@@ -295,12 +296,12 @@ class Solver:
                 self._store(key, self._fallback(key, self.done.get(key), failed=True), stack)
                 continue
             rounds = self.rounds.get(key, 0)
-            if rounds and rounds >= max(MIN_ROUNDS, ROUNDS_PER_MEMBER * len(self.cyclic)):
+            if rounds and rounds >= self._most_rounds(key):
                 unit = self.units[key]
                 self.project.gap(unit.method.file, unit.method.line,
                                  f"taint: no fixed point for {unit.method.name}")
                 self.rounds[key] = None
-                self._store(key, self._fallback(key, self.done.get(key), capped=True), stack)
+                self._store(key, self._capped(key, self.done.get(key)), stack)
                 continue
             summary = self._evaluate(key)
             need = [d for d in dict.fromkeys(self._missing)
@@ -318,6 +319,12 @@ class Solver:
             if rounds >= JOIN_AFTER:
                 summary = self._joined(self.done[key], summary)
             self._store(key, summary, stack)
+
+    def _most_rounds(self, key: tuple) -> int:
+        return max(MIN_ROUNDS, ROUNDS_PER_MEMBER * len(self.cyclic))
+
+    def _capped(self, key: tuple, old: Summary | None) -> Summary:
+        return self._fallback(key, old, capped=True)
 
     def _store(self, key: tuple, summary: Summary, stack: list) -> None:
         old = self.done.get(key, _BOTTOM)
@@ -454,10 +461,12 @@ class Solver:
         for h in sorted(hits, key=lambda h: (h.file, h.line, h.kind, h.review, h.origin)):
             held = h.origin.kind in ("param", "ivar")
             best.setdefault((h.kind, h.file, h.line, h.origin if held else h.origin.kind), h)
-        kept, over, counts = [], {}, [0, 0]
+        kept, over, counts = [], {}, [0, 0, 0]
         for h in best.values():
-            if h.origin.kind not in ("param", "ivar") or counts[h.kind == "lookup"] < MAX_HITS:
-                counts[h.kind == "lookup"] += 1
+            # lookups by another column are counted apart: they must not push out a lookup by id
+            share = 2 if h.label.startswith(lookups.COLUMN) else int(h.kind == "lookup")
+            if h.origin.kind not in ("param", "ivar") or counts[share] < MAX_HITS:
+                counts[share] += 1
                 kept.append(h)
             else:
                 over.setdefault((h.kind, h.file, h.line), h)

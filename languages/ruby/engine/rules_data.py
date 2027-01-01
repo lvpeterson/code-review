@@ -52,6 +52,23 @@ def _admin_only(project, routes, cls: str) -> bool:
     return bool(own) and all(map(admin, own))
 
 
+def _permitted(e: Expr, path: tuple = ()):
+    """The path of each key a `permit` argument names, through nested hashes and arrays."""
+    if e.kind in ("sym", "str") and isinstance(e.value, str):
+        yield (*path, e.value.lstrip(":"))
+    elif e.kind == "array":
+        for a in e.args:
+            yield from _permitted(a, path)
+    elif e.kind == "other" and e.value == "pair" and len(e.args) == 2:     # `[:a, b: [:c]]`
+        for key in _permitted(e.args[0], path):
+            yield key
+            yield from _permitted(e.args[1], key)
+    elif e.kind == "hash":
+        for k, v in e.kwargs.items():
+            yield (*path, key_name(k))
+            yield from _permitted(v, (*path, key_name(k)))
+
+
 def mass_assignment(project, routes, out) -> None:
     def add(u, line, certain, title, text):
         out.add("RB-MASS-001", "high", title, text, u.file, line, certain)
@@ -82,10 +99,10 @@ def mass_assignment(project, routes, out) -> None:
                     for a in e.args for x in subtree(a)):
                 add(u, e.line, False, *listed)
             elif e.name == "permit" and _params_rooted(e.receiver):
-                names = [str(a.value) for a in e.args if a.kind in ("sym", "str")]
-                names += [key_name(k) for k in e.kwargs]
-                names += [key_name(k) for a in e.args if a.kind == "hash" for k in a.kwargs]
-                risky = [n for n in names if _PRIVILEGE.match(n)]
+                paths = [p for a in e.args for p in _permitted(a)]
+                for k, v in e.kwargs.items():
+                    paths += [(key_name(k),), *_permitted(v, (key_name(k),))]
+                risky = list(dict.fromkeys(".".join(p) for p in paths if _PRIVILEGE.match(p[-1])))
                 if risky and not (u.cls and _admin_only(project, routes, u.cls)):
                     add(u, e.line, False, "Privilege attribute can be mass assigned",
                         f"permit allows {', '.join(risky)}. Check that the caller may choose these.")
