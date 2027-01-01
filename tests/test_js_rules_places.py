@@ -735,3 +735,11 @@ def test_an_address_changed_where_it_is_not_followed(tmp_path, js_mode, body, ru
     code = _EXPRESS + head + "app.get('/a', (req, res) => {\n" + _FIXED_URL + body + "\n});\n"
     helper = "exports.setHost = (t, h) => { t.host = h; };\n" if "setHost" in body else "exports.setHost = () => {};\n"
     _expect(_scan(tmp_path, {"server.js": code, "h.js": helper}), rule, expected, js_mode)
+
+
+def test_an_address_put_together_in_many_steps_takes_no_work_from_other_calls(tmp_path, js_mode):
+    steps = "".join(f"url = `${{url}}&a{i}=${{cfg.a{i}}}`;\n" for i in range(20)) + "fetch(url);\n" * 20
+    code = _EXPRESS + "const cfg = require('./cfg');\nfunction build() {\nlet url = 'https://api.example.com/s?';\n" \
+        + steps + "}\n"
+    found = _scan(tmp_path, {"a.js": code, "z.js": "function r(res, u) {\n  res.redirect(u);\n}\n"})
+    assert [f for f in found if f.check_id == "JS-REDIR-001" and f.file == "z.js"], [f.file for f in found]

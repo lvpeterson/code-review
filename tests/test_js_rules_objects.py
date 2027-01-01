@@ -913,6 +913,17 @@ def test_a_merge_read_as_safe_is_noted(tmp_path, js_mode, body, noted):
     ("for (const part of [f]) { Object.assign(part, req.session.extra); }", "review"),
     ("const parts = [];\nparts.push(f);\nObject.assign(parts[0], req.session.extra);", "review"),
     ("Object.assign(pick(f), req.session.extra);", "review"),
+    # where the filter may be known by another way that is not followed
+    ("const b = new Box();\nb.put(f);\nObject.assign(b.q, { name: 'a' });", "review"),
+    ("const m = new Map();\nm.set('f', f);\nconst o = m.get('f');\nObject.assign(o, { name: 'a' });", "review"),
+    ("const o = {};\n_.set(o, 'q', f);\nObject.assign(o.q, { name: 'a' });", "review"),
+    ("const get = () => f;\nObject.assign(get(), { name: 'a' });", "review"),
+    ("const o = {};\n[1].forEach(() => { o.q = f; });\nObject.assign(o.q, { name: 'a' });", "review"),
+    ("const o = { get q() { return f; } };\nObject.assign(o.q, { name: 'a' });", "review"),
+    ("res.locals.q = keep(f);\nObject.assign(res.locals.q, { name: 'a' });", "review"),
+    ("const q = User.find(f);\nObject.assign(q.getFilter(), { name: 'a' });", "review"),
+    ("Object.assign(stored(), { name: 'a' });", "review"),
+    ("const { where } = { where: f };\nObject.assign(where, { name: 'a' });", "review"),
 ])
 def test_only_a_change_of_the_filter_may_drop_its_pattern(tmp_path, js_mode, before, expected):
     body = "const f = { name: { $regex: req.query.q } };\n" + before + "\nUser.find(f);"
@@ -923,6 +934,14 @@ def test_only_a_change_of_the_filter_may_drop_its_pattern(tmp_path, js_mode, bef
     "const f = { name: { $regex: req.query.q } };\nconst g = Object.assign({}, f, req.session.extra);\nUser.find(g);",
     "const f = { name: { $regex: req.query.q } };\nUser.find(Object.assign({}, f, req.session.extra));",
     "const name = { $regex: req.query.q };\nObject.assign(name, req.session.extra);\nUser.find({ name });",
+    "const field = req.query.f === 'a' ? 'a' : 'b';\nconst f = { name: { $regex: req.query.q } };\n"
+    "Object.assign(f, { name: 'a' });\nUser.distinct(field, f);",
 ])
 def test_a_filter_made_by_an_assign_is_review(tmp_path, js_mode, body):
     _expect(_handler(tmp_path, body, _MONGO), "JS-RES-004", "review", js_mode)
+
+
+def test_the_options_of_a_query_are_not_its_filter(tmp_path, js_mode):
+    body = ("const f = { name: { $regex: req.query.q } };\nconst opts = Object.assign({}, req.session.paging);\n"
+            "User.find(f, null, opts);")
+    _expect(_handler(tmp_path, body, _MONGO), "JS-RES-004", "certain", js_mode)

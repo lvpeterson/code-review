@@ -819,15 +819,18 @@ def _given_to_a_package(scope: Scope, name: str) -> bool:
     return False
 
 
-def _may_be_moved(scope: Scope, e, depth: int = 0) -> bool:
+def _may_be_moved(scope: Scope, e, seen: set, depth: int = 0) -> bool:
     """Is the address `e` read from a URL object whose host may be written, or that is handed to code which may
     write it? The analysis does not follow every such way, so a call it says nothing about is not proven quiet."""
-    if not isinstance(e, dict) or depth > 6:
+    if not isinstance(e, dict) or depth > 40:
         return False
     _tick(scope.model)
     k = e.get("k")
     if k == "name":
         name = e.get("id")
+        if name in seen:
+            return False
+        seen.add(name)
         _, decls = scope.binding(name)
         values = _set_to(scope, name)
         if any(_is_url(v) for v in values):
@@ -839,27 +842,27 @@ def _may_be_moved(scope: Scope, e, depth: int = 0) -> bool:
             if any(w.prop != "href" or w.op != "=" or shape(scope, w.value, _Nothing)[0] != FIXED for w in writes) \
                     or _given_to_a_package(scope, name):
                 return True
-        return any(_may_be_moved(scope, v, depth + 1) for v in values)
+        return any(_may_be_moved(scope, v, seen, depth + 1) for v in values)
     if k == "await":
-        return _may_be_moved(scope, e.get("e"), depth + 1)
+        return _may_be_moved(scope, e.get("e"), seen, depth + 1)
     if k == "member":
-        return e.get("prop") in _HOST_BEARING and _may_be_moved(scope, e.get("obj"), depth + 1)
+        return e.get("prop") in _HOST_BEARING and _may_be_moved(scope, e.get("obj"), seen, depth + 1)
     if k == "cond" or k == "bin" and e.get("op") in ("||", "??", "&&"):
         sides = (e.get("then"), e.get("else")) if k == "cond" else (e.get("l"), e.get("r"))
-        return any(_may_be_moved(scope, x, depth + 1) for x in sides)
+        return any(_may_be_moved(scope, x, seen, depth + 1) for x in sides)
     if k in ("tpl", "bin"):
         first = next(iter(parts(scope, e)), None)
         if isinstance(first, str) and re.match(r"([a-z][a-z0-9+.-]*:)?//[^/\\?#]+[/?#]", first, re.I):
             # the text starts with a host of its own, or with the one its URL object is made with
-            return _may_be_moved(scope, _inner(e), depth + 1)
+            return _may_be_moved(scope, _inner(e), seen, depth + 1)
         sides = (e.get("l"), e.get("r")) if k == "bin" else e.get("parts") or []
-        return any(_may_be_moved(scope, x, depth + 1) for x in sides)
+        return any(_may_be_moved(scope, x, seen, depth + 1) for x in sides)
     if k == "obj":
-        return any(_may_be_moved(scope, p.get("value"), depth + 1) for p in e.get("props") or []
+        return any(_may_be_moved(scope, p.get("value"), seen, depth + 1) for p in e.get("props") or []
                    if p.get("key") in _ADDRESS_KEYS)
     if _is_url(e):
-        return any(_may_be_moved(scope, a, depth + 1) for a in e.get("args") or [])
-    return _may_be_moved(scope, _inner(e), depth + 1)
+        return any(_may_be_moved(scope, a, seen, depth + 1) for a in e.get("args") or [])
+    return _may_be_moved(scope, _inner(e), seen, depth + 1)
 
 
 _WRITTEN = "a part of the URL is written after it is made; which part holds the request data is not clear"
@@ -1677,29 +1680,40 @@ def _known_response(model, rel: str, line: int, call: dict, handlers) -> bool:
 
 
 def _old_calls(model, routes: list):
-    """(rule, what, file, line) on objects that are not known by their package, and for any client or redirect
-    where the address may have been moved in a way that is not followed."""
+    """(rule, what, file, line) on objects that are not known by their package."""
     handlers = entries(model, routes)
     for rel in sorted(model.ir):
+        if not rel.endswith(_OLD_SUFFIXES):
+            continue
         for fn in model.ir[rel].functions:
             for call in iter_calls(fn):
                 got = _old_rule(call)
                 args = call.get("args") or []
                 if got and got[1].endswith("('Location', ...)"):
                     args = args[1:]
-                line = call.get("line", 0)
-                client = (call.get("callee") or {}).get("id")
-                if (got and got[0] != "JS-PATH-001" or client in _BARE_CLIENTS) and args:
-                    scope = Scope(model, rel, line)
-                    if any(_may_be_moved(scope, a) for a in args[:2]):
-                        yield (*(got or ("JS-SSRF-001", client)), rel, line)
-                        continue
-                if not rel.endswith(_OLD_SUFFIXES) or not got or not args or _from_package(model, rel, call):
+                if not got or not args or _from_package(model, rel, call):
                     continue
+                line = call.get("line", 0)
                 if got[0] == "JS-REDIR-001" and _known_response(model, rel, line, call, handlers):
                     continue
                 if not _harmless(model, rel, line, got[0], args[0]):
                     yield (*got, rel, line)
+
+
+def _moved_calls(model):
+    """(rule, what, file, line) of the clients and redirects given an address that may have been moved."""
+    for rel in sorted(model.ir):
+        for fn in model.ir[rel].functions:
+            for call in iter_calls(fn):
+                got, args = _old_rule(call), call.get("args") or []
+                if got and got[1].endswith("('Location', ...)"):
+                    args = args[1:]
+                client = (call.get("callee") or {}).get("id")
+                if got and got[0] != "JS-PATH-001" or client in _BARE_CLIENTS:
+                    line = call.get("line", 0)
+                    scope = Scope(model, rel, line)
+                    if any(_may_be_moved(scope, a, set()) for a in args[:2]):
+                        yield (*(got or ("JS-SSRF-001", client)), rel, line)
 
 
 def _old_flow(model, flow) -> bool:
@@ -1865,12 +1879,15 @@ def findings_of(model, routes: list, flows: list) -> list:
     except _Spent:
         for rel in sorted(model.ir):
             gap(rel, 1, "calls on objects that are not known were not all looked at")
-    for (file, line), (rule, what) in sorted(untraced.items()):
-        if (file, line) in taken or rule == "JS-PATH-001" and _BUILD_SCRIPT.search(file):
-            continue
+
+    def add_untraced(rule, what, file, line):
         add(rule, "low", _UNTRACED[rule],
             f"{what} is given a value that is not a constant, and where it comes from was not traced. "
             "Check that no request data can reach it.", file, line, None, "REVIEW")
+
+    for (file, line), (rule, what) in sorted(untraced.items()):
+        if not ((file, line) in taken or rule == "JS-PATH-001" and _BUILD_SCRIPT.search(file)):
+            add_untraced(rule, what, file, line)
 
     try:
         entries_written = _zip_slip(model)
@@ -1887,6 +1904,16 @@ def findings_of(model, routes: list, flows: list) -> list:
             "Zip slip: an archive entry name is part of a written path",
             f"`{posixpath.basename(entry)}` is the name stored in an archive and may hold `../`. {why} "
             "Whether the archive can come from a user is not known.", file, line, None, "REVIEW")
+
+    # last, so that the work it takes is never missing above
+    try:
+        for rule, what, file, line in _moved_calls(model):
+            if (file, line) not in taken and (file, line) not in untraced:
+                untraced[file, line] = (rule, what)
+                add_untraced(rule, what, file, line)
+    except _Spent:
+        for rel in sorted(model.ir):
+            gap(rel, 1, "fixed addresses that may be moved were not all looked at")
     return sorted(out, key=lambda f: (f.file, f.line, f.check_id))
 
 

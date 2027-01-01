@@ -1876,18 +1876,18 @@ def _has_pattern(e) -> bool:
 
 _ASSIGNS = ("Object.assign", "_.assign", "_.extend")
 _ADDS = {"push", "unshift", "splice"}
-_HANDLER_NAMES = {"req", "request", "res", "response", "ctx", "c", "reply", "next"}
+_HANDLER_NAMES = {"req", "request", "res", "response", "ctx"}
 
 
-def _paths(e) -> set:
-    """What an expression names, each as a tuple: `f.a[k].b` is ("f", "a")."""
+def _paths(e, but=frozenset()) -> set:
+    """What an expression names, each as a tuple: `f.a[k].b` is ("f", "a"). `but`: `id` of parts left out."""
     out: set = set()
     todo = [e]
     while todo:
         d = todo.pop()
         if isinstance(d, list):
             todo.extend(d)
-        elif isinstance(d, dict):
+        elif isinstance(d, dict) and id(d) not in but:
             path, at = [], d
             while at.get("k") == "member":
                 path.append(at.get("prop"))
@@ -1906,13 +1906,14 @@ def _related(path: tuple, paths: set) -> bool:
 
 def _in_filter(model, flow, nodes: list) -> Optional[set]:
     """Paths of the filter of the query and of everything that is put into it or taken from it, in `nodes`;
-    None when the query is not seen."""
+    None when the query is not seen or the filter is also known where `nodes` do not show it."""
     calls = _calls_named(model, flow)
-    found = _paths([a for c in calls for a in (c.get("args") or [])[:1]])
-    if not found:
+    given = [a for c in calls for i, a in enumerate(c.get("args") or []) if not flow.sink.args or i in flow.sink.args]
+    found = _paths(given)
+    if not found or any(a.get("k") == "member" and _root(a).get("id") in _HANDLER_NAMES for a in given):
         return None
-    asked = {id(c) for c in calls}
-    links = []
+    asked = frozenset(id(c) for c in calls)
+    links, handed = [], set()
     for n in nodes:
         k = n.get("k")
         if k == "var":
@@ -1928,17 +1929,90 @@ def _in_filter(model, flow, nodes: list) -> Optional[set]:
         elif k == "call" and (n.get("callee") or {}).get("prop") in _ADDS:
             left, right = [n["callee"].get("obj")], n.get("args")
         else:
+            if k in ("call", "new") and id(n) not in asked and not render(n.get("callee")).startswith("console."):
+                handed |= _paths(n.get("args"), asked)  # kept anywhere
             continue
-        if not any(id(d) in asked for d in _walk(right)):  # what the query gives back is not its filter
-            links.append((_paths(left), _paths(right)))
+        links.append((_paths(left), _paths(right, asked)))  # what the query gives back is not its filter
     while True:
         more = set()
         for left, right in links:
             if any(_related(p, found) for p in left | right):
                 more |= (left | right) - found
         if not more:
-            return found
+            break
         found |= more
+    own = {p for p in found if p[0] not in _HANDLER_NAMES}
+    if any(_related(p, own) for p in handed) or _captured(model, flow, {p[0] for p in own}):
+        return None
+    return found
+
+
+def _related_to(e, held: set) -> bool:
+    return any(_related(p, held) for p in _paths(e))
+
+
+def _root(e) -> dict:
+    while (e or {}).get("k") == "member":
+        e = e.get("obj")
+    return e or {}
+
+
+def _captured(model, flow, names: set) -> bool:
+    """Is one of the names used in a function written next to the query, which may change or hand out what it holds?"""
+    functions = {fn.id: fn for fn in model.ir[flow.file].functions}
+    around = _around(model, flow.file, flow.line)
+    inside = {fn.id for fn in around}
+    todo, left = [], set(names)
+    for fn in around:  # out to the function that declares the last of them
+        todo += [d.get("ref") for d in _walk(fn.body) if d.get("k") == "func" and d.get("ref") not in inside]
+        left -= {p.name for p in fn.params} | {
+            x for d in _walk(fn.body) if d.get("k") == "var" for x in (
+                [d["name"]] if d.get("name") else [q.get("id") for q in _walk(d.get("pattern")) if q.get("k") == "name"])}
+        if not left:
+            break
+    seen: set = set()
+    while todo:
+        ref = todo.pop()
+        if ref in seen or ref not in functions:
+            continue
+        seen.add(ref)
+        for d in _walk(functions[ref].body):
+            if d.get("k") == "name" and d.get("id") in names:
+                return True
+            if d.get("k") == "func":
+                todo.append(d.get("ref"))
+    return False
+
+
+def _made_here(e, nodes: list) -> bool:
+    """Is the object surely one that the request brought or that these functions wrote as a literal?"""
+    if e.get("k") == "obj":
+        return not any(d.get("k") == "func" for d in _walk(e))
+    if e.get("k") == "call" and render(e.get("callee")) in _ASSIGNS:
+        return bool(e.get("args")) and _made_here(e["args"][0], nodes)
+    root = _root(e)
+    if root.get("k") != "name":
+        return False
+    sets = [(t, n.get("value") or {}) for n in nodes if (t := _assigned_to(n))]
+    if root.get("id") in _HANDLER_NAMES:
+        # a call may have put the filter there
+        mine = _paths(e)
+        return e.get("k") == "member" and not any(
+            _related(p, mine) and any(d.get("k") in ("call", "new", "func") for d in _walk(value))
+            and not _mentioned(value, t) for t, value in sets for p in _paths(t) if p[0] == root.get("id"))
+    if e.get("k") != "name":
+        return False  # what a property of it holds may come from anywhere
+    name, values = e.get("id"), []
+    for n in nodes:
+        if n.get("k") == "var" and n.get("name") == name and n.get("init"):
+            values.append(n["init"])
+        elif n.get("k") == "var" and n.get("pattern") or n.get("k") == "loop":
+            first = n if n.get("k") == "var" else next(iter(n.get("body") or []), {})
+            if any(d.get("k") == "name" and d.get("id") == name for d in _walk(first.get("pattern"))) \
+                    or first is not n and first.get("name") == name:
+                return False
+    values += [value for t, value in sets if t.get("k") == "name" and t.get("id") == name]
+    return bool(values) and all(v.get("k") in ("obj", "call") and _made_here(v, nodes) for v in values)
 
 
 def _may_replace(model, flow) -> bool:
@@ -1951,23 +2025,26 @@ def _may_replace(model, flow) -> bool:
                if _has_pattern(p.get("value"))}
     holding |= {_last_prop(t) for n in nodes if (t := _assigned_to(n)) and _has_pattern(n.get("value"))}
     # a filter handed from function to function has a name in each: every change counts there
-    held = _in_filter(model, flow, nodes) if set(functions) == around else None
-    given_names = {p.name for fn in functions.values() for p in fn.params} - _HANDLER_NAMES
+    held = [_in_filter(model, flow, nodes) if set(functions) == around else None] \
+        if any(render(n.get("callee")) in _ASSIGNS or n.get("k") in ("assign", "assignx") for n in nodes) else [None]
     set_to = {id(d): n for n in nodes if n.get("k") in ("var", "assign", "assignx")
               for d in _walk(n.get("init") or n.get("value")) if d.get("k") == "call"}
 
     def elsewhere(changed, call=None) -> bool:
-        """Is what is changed, and what the change is kept in, surely not the filter?"""
+        """Is the object that is changed, and what it is kept in, surely not the filter?"""
+        if held[0] is None or not changed or not _made_here(changed, nodes):
+            return False
         paths = _paths(changed)
         if call is not None and id(call) in set_to:
             n = set_to[id(call)]
             paths |= _paths(n.get("pattern") or n.get("target") or {"k": "name", "id": n.get("name")})
-        return held is not None and bool(paths) and not any(
-            _related(p, held) or p[0] in given_names for p in paths)
+        elif call is not None and not paths:
+            return False  # a new object whose use is not seen
+        return not any(_related(p, held[0]) for p in paths)
 
     for n in nodes:
         if n.get("k") == "call" and render(n.get("callee")) in _ASSIGNS:
-            if elsewhere((n.get("args") or [])[:1], n):
+            if elsewhere(next(iter(n.get("args") or []), None), n):
                 continue
             for given in (n.get("args") or [])[1:]:
                 props = given.get("props") or []
@@ -1977,7 +2054,7 @@ def _may_replace(model, flow) -> bool:
         target, value = _assigned_to(n), n.get("value") or {}
         if target and target.get("k") == "member" and value.get("k") == "call" \
                 and (value.get("callee") or {}).get("prop") != "concat" and _mentioned(value, target) \
-                and not elsewhere(target):
+                and not (elsewhere(target.get("obj")) and not _related_to(target, held[0])):
             return True
     return False
 
