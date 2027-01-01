@@ -23,6 +23,11 @@ _SECRET = re.compile(r"(?:\w*_)?token|\w*_digest|api_key|secret|hashed_(?:\w+_)?
                      r"|unlock|recovery|backup|authorization|access|login|magic|security|secret|auth)_code")
 # a `code` is a secret when the model, the column or the parameter says what it is for
 _CODE_FOR = ("invit", "reset", "confirm", "verif", "activat", "otp", "login", "magic")
+_GOODS = ("coupon", "promo", "discount", "voucher", "gift", "product", "bonus", "card", "countr", "currenc")
+_JOINS = frozenset("joins left_joins left_outer_joins includes eager_load references from merge".split())
+# `slug = ? AND user_id = :u`, and nothing else
+_EQUAL = r"""\s*["`]?\w+["`]?\s*=\s*(?:\?|:\w+)\s*"""
+_ONLY_EQUALS = re.compile(rf"{_EQUAL}(?:\band\b{_EQUAL})*", re.I)
 _WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
 _LAST_KEY = re.compile(r"(?::|\")(\w+)\"?\]$")
 _POSITIONAL = frozenset("find find! get get! [] exists? find_sole with_pk with_pk! find_one destroy delete update "
@@ -159,13 +164,15 @@ def _either(e: Expr) -> bool:
 
 
 def sql_equals(e: Expr) -> dict:
-    """{column: value} of the `column = ?` parts of SQL text that only narrows (no OR, no NOT)."""
-    text = _sql_text(e)
-    if not text or _either(e) or re.search(r"\bnot\b", text, re.I):
+    """{column: value} of SQL text that is nothing but `column = ?` parts joined by AND, about the model's own table."""
+    if not _ONLY_EQUALS.fullmatch(_sql_text(e)):
         return {}
-    positional, kwargs = _arguments(e)
-    return {c: v for c, v in _sql_keys(positional, kwargs)
-            if re.search(rf'\b{c}\b["`]?\s*=\s*[?:]', text)}
+    r = e.receiver
+    while r is not None and r.kind == "call":
+        if r.name in _JOINS:
+            return {}
+        r = r.receiver
+    return dict(_sql_keys(*_arguments(e)))
 
 
 def column_keys(e: Expr) -> list:
@@ -190,7 +197,9 @@ def secret_column(name: str) -> bool:
 
 
 def _says(text: str) -> bool:
-    return any(w.lower().startswith(_CODE_FOR) for w in _WORD.findall(text))
+    """`InvitationRequest`, `reset_code`; not the state a thing is in (`ActivatedCoupon`, `confirmed`)."""
+    words = [w.lower() for w in _WORD.findall(text)]
+    return any(w.startswith(_CODE_FOR) and not w.endswith("ed") for w in words)
 
 
 def _proves(ev, e: Expr, column: str, x: Expr, values: dict) -> bool:
@@ -201,14 +210,18 @@ def _proves(ev, e: Expr, column: str, x: Expr, values: dict) -> bool:
     flows = _flows(ev, e, x, values)
     if not flows or secret_column(column):
         return bool(flows)
-    model, r = [column], e.receiver
-    while r is not None and r.kind in ("call", "const"):
-        model.append(r.name if r.kind == "call" else str(r.value))
-        r = r.receiver
-    if e.receiver is None:
-        model.append(ev.frame.cls or "")
+    r, root = e.receiver, chain_root(e.receiver)
+    # a scope between the model and the lookup (`Coupon.activated`) says nothing about the code
+    model = str(root.value) if root is not None and root.kind == "const" else \
+        r.name if r is not None and r.kind == "call" else ev.frame.cls or "" if r is None or r.kind == "self" else ""
     keys = [(_LAST_KEY.search(o.detail) or (None, o.detail))[1] for o in flows]
-    return any(map(_says, [*model, *keys]))
+    names = [column, model, *keys]
+    chain = list(names)
+    while r is not None and r.kind == "call":
+        chain.append(r.name)
+        r = r.receiver
+    goods = any(w.lower().startswith(_GOODS) for name in chain for w in _WORD.findall(name))
+    return not goods and any(map(_says, names))
 
 
 def chain_root(e: Expr | None) -> Expr | None:

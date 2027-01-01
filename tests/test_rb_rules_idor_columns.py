@@ -733,3 +733,43 @@ def test_a_code_that_says_what_it_is_for(tmp_path, found):
 ])
 def test_a_code_that_says_nothing(tmp_path, found):
     review(put(tmp_path, f"    {found}.destroy"))
+
+
+@pytest.mark.parametrize("lookup", [
+    "Coupon.activated.find_by(code: params[:code])", "Coupon.verified.find_by!(code: params[:code])",
+    "Product.confirmed.find_by(code: params[:code])", "ActivatedCoupon.find_by(code: params[:code])",
+    "LoginBonus.find_by(code: params[:code])", "MagicCard.find_by(code: params[:code])",
+    "current_user.shop.coupons.activated.find_by(code: params[:code])",
+])
+def test_a_coupon_code_is_no_secret_whatever_its_scope_is_called(tmp_path, lookup):
+    assert review(put(tmp_path, f"    {lookup}.update(a: 1)"))
+
+
+@pytest.mark.parametrize("lookup", [
+    "Invitation.unused.find_by(code: params[:code])", "InvitationRequest.where(code: params[:code]).first",
+    "Ticket.find_by(code: params[:invitation_code])",
+])
+def test_an_invitation_code_stays_the_check(tmp_path, lookup):
+    assert put(tmp_path, f"    {lookup}.update(a: 1)") == []
+
+
+@pytest.mark.parametrize("lookup", [
+    'Post.joins(:likes).find_by("posts.slug = ? AND likes.user_id = ?", params[:slug], current_user.id)',
+    'Post.joins(:likes).find_by("slug = ? AND user_id = ?", params[:slug], current_user.id)',
+    'Post.find_by("slug = ? AND id IN (SELECT post_id FROM likes WHERE user_id = ?)", params[:slug], current_user.id)',
+    'Post.find_by("slug = ? AND (user_id = ?) = false", params[:slug], current_user.id)',
+    'Post.find_by("slug = ? AND CASE WHEN user_id = ? THEN 1 ELSE 1 END", params[:slug], current_user.id)',
+])
+def test_an_owner_of_something_else_in_sql_is_no_proof(tmp_path, lookup):
+    assert review(put(tmp_path, f"    {lookup}.destroy"))
+
+
+def test_a_plain_owner_condition_in_sql_is_a_proof(tmp_path):
+    lookup = 'Post.find_by("slug = ? AND user_id = ?", params[:slug], current_user.id)'
+    assert put(tmp_path, f"    {lookup}.destroy") == []
+
+
+def test_an_own_finder_behind_a_cache_is_still_reported(tmp_path):
+    model = ("class Post < ApplicationRecord\n  def self.look(s)\n    find_by_slug(s)\n  end\n"
+             "  def self.find_by_slug(s)\n    Rails.cache.fetch(s) { find_by(slug: s) }\n  end\nend\n")
+    assert review(put(tmp_path, "    Post.look(params[:slug]).destroy", files={"app/models/post.rb": model}))
