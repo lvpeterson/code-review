@@ -632,7 +632,9 @@ a service or presenter whose name and method do not say so; a model method witho
 object, or whose model is not under `models/`; an attribute set without `save`; a record that goes on through `tap` with
 `it` / `_1`, a renamed keyword argument, a keyword argument of `new` (`Remover.new(post: post).call`) or an instance
 variable of another object; what a class method finds, when it is kept in `@post` and then only used through
-`attr_reader :post`; the result of a finder reached
+`attr_reader :post`; a `code` lookup over an association whose last scope sounds like a secret
+(`@shop.orders.awaiting_confirmation.find_by(code: ..)`); a model's own `find_by_slug` that looks up inside an arrow lambda
+or wraps the result (`[find_by(slug: s)].compact.first`); the result of a finder reached
 through another class's instance (`Finder.new(slug).call.destroy`); a scope reached through an association or given the
 person; `load_and_authorize_resource find_by:`, `rewhere`, Arel and `where.not`; a lookup whose columns come as a whole
 hash (`find_by(params.permit(:slug))`), or SQL text with the value written into it (that line is reported as SQL
