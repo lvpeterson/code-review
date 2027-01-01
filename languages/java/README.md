@@ -86,7 +86,18 @@ its own, only to run its route checks:
 
 The engine resolves each route's login state from method annotations and the
 security configuration; "What's not covered at all" below lists where it
-answers `unknown`. The older rules that remain:
+answers `unknown`. Its access control findings:
+
+| Id | Reports |
+|---|---|
+| `JAVA-AUTHZ-001` | A route with no login requirement; REVIEW where the state cannot be told |
+| `JAVA-AUTHZ-002` | A filter, interceptor, voter, permission evaluator or authorization manager that never denies |
+| `JAVA-AUTHZ-003` | Method security annotations in a project that does not enable them |
+| `JAVA-AUTHZ-005` | A same-class call to a method whose security or transaction annotation needs the Spring proxy |
+| `JAVA-AUTHZ-007` | A `web.xml` or annotation security constraint that leaves HTTP methods uncovered |
+| `JAVA-AUTHZ-008` | A route excluded from Spring Security altogether (`web.ignoring()`) |
+
+The older rules that remain:
 
 - **AUTH-003** -- `.csrf(...).disable()`/`.csrf().disable()` found.
   Downgraded from `medium` to `info` when the *same enclosing method* also
@@ -343,7 +354,7 @@ high may be right.
 | `JAVA-INJ-002` | `JpaSort.unsafe`, PageHelper and MyBatis-Plus order calls, a `Sort`/`Pageable` handed to a native query | the sort object comes from a caller other than the handler | column names passed to other query builders |
 | `JAVA-INJ-004` | SpEL, OGNL, MVEL, JEXL, EL, `ScriptEngine`, Groovy | `SimpleEvaluationContext` is the only context in the method (else in the imports) | expression libraries not listed |
 | `JAVA-INJ-005` | templates built from input (FreeMarker, Velocity, Handlebars, Pebble) and view names from input | `TemplateEngine.process` (name or template); no Thymeleaf in the module; a helper builds the name | a view name returned by a method outside the controller |
-| `JAVA-INJ-006/007` | LDAP base and filter, XPath text, JNDI names | see "Certain only when unchecked" below | a JNDI name after a constant `java:` or host prefix is taken as safe |
+| `JAVA-INJ-006`, `JAVA-INJ-007` | LDAP base and filter, XPath text, JNDI names | see "Certain only when unchecked" below | a JNDI name after a constant `java:` or host prefix is taken as safe |
 | `JAVA-INJ-008` | request input in a CORS, cookie or content type header, or in a header name that is not constant (low) | always: containers reject CR and LF | other headers, `Content-Disposition` among them |
 | `JAVA-XSS-001` | input written to a response writer or returned as text | the content type is not set to HTML or cannot be read | a writer passed into a helper; the app's own encoder gives REVIEW |
 
