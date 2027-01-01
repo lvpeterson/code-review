@@ -696,3 +696,42 @@ _WRITE = "u.host = req.query.h;"
 ])
 def test_a_host_written_in_a_callback_that_may_run_later(tmp_path, js_mode, body, expected):
     _expect(_awaiting_handler(tmp_path, _FIXED_URL + body, _HOSTS), "JS-SSRF-001", expected, js_mode)
+
+
+# -- an address that is changed or passed on in a way the analysis does not follow ----------------------------
+
+@pytest.mark.parametrize("body,rule,expected", [
+    ("const v = u;\nconst w = v;\nw.host = req.query.h;\nfetch(u);", "JS-SSRF-001", "review"),
+    ("let v, w;\nw = v = u;\nw.host = req.query.h;\nfetch(u);", "JS-SSRF-001", "review"),
+    ("let v;\nconst w = v = u;\nw.host = req.query.h;\nfetch(u.href);", "JS-SSRF-001", "review"),
+    ("const v = u;\nconst w = v;\nw.host = req.query.h;\nres.redirect(u.href);", "JS-REDIR-001", "review"),
+    ("[u].forEach((t) => { t.host = req.query.h; });\nfetch(u);", "JS-SSRF-001", "review"),
+    ("[u].forEach((t) => { t.host = req.query.h; });\naxios.get(u.toString());", "JS-SSRF-001", "review"),
+    ("const o = { u };\no.u.host = req.query.h;\nfetch(u);", "JS-SSRF-001", "review"),
+    ("u.host = req.query.h;\nconst o = u.origin;\nfetch(o);", "JS-SSRF-001", "review"),
+    ("u.host = req.query.h;\nfetch(`${u.origin}/y`);", "JS-SSRF-001", "review"),
+    ("u.host = req.query.h;\nfetch(u.origin + '/y');", "JS-SSRF-001", "review"),
+    ("u.host = req.query.h;\nfetch(new URL('/y', u.origin));", "JS-SSRF-001", "review"),
+    ("u.host = req.query.h;\naxios({ url: u.origin });", "JS-SSRF-001", "review"),
+    ("setHost(u, req.query.h);\nfetch(u);", "JS-SSRF-001", "review"),
+    ("setHost(u, req.query.h);\nu.searchParams.set('q', req.query.q);\nfetch(u);", "JS-SSRF-001", "review"),
+    ("point(u, req.query.h);\nfetch(u);", "JS-SSRF-001", "review"),
+    # a second name that holds another object at the call
+    ("let v = u;\nv = new URL('https://b.example/');\nu.host = req.query.h;\nfetch(v + '?q=' + req.query.q);",
+     "JS-SSRF-001", "review"),
+    ("u.host = req.query.h;\nlet t = u;\nt = t.toString();\nfetch(t);", "JS-SSRF-001", "certain"),
+    # nothing moves these
+    ("fetch(u);", "JS-SSRF-001", None),
+    ("const v = u;\nconst w = v;\nw.host = 'b.example';\nfetch(u);", "JS-SSRF-001", None),
+    ("const v = u;\nconst w = v;\nw.search = req.query.q;\nfetch(u);", "JS-SSRF-001", None),
+    ("[u].forEach((t) => { t.host = 'b.example'; });\nfetch(u);", "JS-SSRF-001", None),
+    ("fetch(`${u.origin}/y`);", "JS-SSRF-001", None),
+    ("const v = new URL(API);\nv.host = req.query.h;\nfetch(`https://api.example.com/?next=${v}`);\n",
+     "JS-REDIR-001", None),
+    ("console.log(u);\nfetch(u);", "JS-SSRF-001", None),
+])
+def test_an_address_changed_where_it_is_not_followed(tmp_path, js_mode, body, rule, expected):
+    head = _HOSTS + "const { setHost } = require('./h');\nconst { point } = require('some-url-tools');\n"
+    code = _EXPRESS + head + "app.get('/a', (req, res) => {\n" + _FIXED_URL + body + "\n});\n"
+    helper = "exports.setHost = (t, h) => { t.host = h; };\n" if "setHost" in body else "exports.setHost = () => {};\n"
+    _expect(_scan(tmp_path, {"server.js": code, "h.js": helper}), rule, expected, js_mode)

@@ -533,6 +533,11 @@ writes, `fetch`, `axios`/`http`/`https` methods, `.redirect`), as `low` `REVIEW`
 `.js` and `.ts` files. Constants, the environment, paths built from `__dirname`, and file reads in build
 scripts are left out.
 
+The same kind of finding is given, in every file, for an address whose URL object may have another host by the
+time of the call although no request data was traced to it: the host is written through a second name, an
+object, a callback or a helper of the project, it is read back with `url.origin`, or the object is handed to a
+package together with a value that is not a constant.
+
 Not covered: browser redirects (`location.href`); `headers.set` on a response made with `new Response`;
 an archive entry name handed to another function.
 

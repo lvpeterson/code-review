@@ -92,6 +92,8 @@ def _sources(e, sure: bool = True, depth: int = 0) -> list:
         return [(e.get("id"), sure)]
     if k == "await":
         return _sources(e.get("e"), sure, depth + 1)
+    if k in ("assign", "assignx") and (e.get("op") or "=") == "=":  # `w = v = u`
+        return _sources(e.get("target"), sure, depth + 1) + _sources(e.get("value"), sure, depth + 1)
     if k == "cond":
         sides = (e.get("then"), e.get("else"))
     elif k == "bin" and e.get("op") in ("||", "??", "&&"):
@@ -127,6 +129,7 @@ class _Decls:
         self.writes: dict = {}  # name -> the writes to its properties
         self.aliases: dict = {}  # name -> (name it is set to, surely)
         self.escaped: set = set()  # names whose object is handed on or stored
+        self.given: list = []  # calls that are given a name
         self.loose: list = []  # writes of a host on what may be any object: (its name or None, value)
         self.inner: set = set()  # `id` of the assignments made in inner functions
         self.built: dict = {}  # line -> the texts that are put together there
@@ -173,6 +176,8 @@ class _Decls:
             if not _READERS.match(render(callee)):
                 for a in args:
                     self._hand_on(a)
+                if any(a.get("k") == "name" for a in args):
+                    self.given.append(d)
         elif k == "new" and not _READERS.match(render(d.get("callee"))):
             for a in d.get("args") or []:
                 self._hand_on(a)
@@ -739,7 +744,11 @@ def _written(scope: Scope, e, depth: int = 0) -> list:
     name = e.get("id")
     init, decls = scope.binding(name)
     if not _is_url(init):
-        return _written(scope, init, depth + 1)
+        out = _written(scope, init, depth + 1)
+        if any(name not in {d.get("id") for d in iter_exprs([a.get("value") or {}]) if d["k"] == "name"}
+               for a in _reassigned(decls, name)):
+            out = [w._replace(maybe=True) for w in out]  # the name may hold another object by then
+        return out
     # the order is only clear when the write and the call are both in the function that declares the object, or
     # the function the write is in has plainly run by then
     here = scope.functions[0] is decls.fn
@@ -780,7 +789,77 @@ def _loose_write(scope: Scope, decls: _Decls) -> bool:
                 continue  # a URL object whose own writes are known
             if not _constant_for(scope, value, frozenset(own.declared)):
                 return True
+    return _written_by_a_helper(scope.model)
+
+
+def _written_by_a_helper(model) -> bool:
+    """Does a function anywhere in the project write a host, not a constant, on an object it is given?"""
+    cache = _cache(model)
+    if "helper" not in cache:
+        cache["helper"] = any(
+            name in own.params and not free(Scope(model, rel, fn.line), value)
+            for rel, f in model.ir.items() for fn in f.functions
+            for own in [_decls(model, fn)] for name, value in own.loose)
+    return cache["helper"]
+
+
+def _given_to_a_package(scope: Scope, name: str) -> bool:
+    """Is the object given to code outside the project together with a value that is not a constant?"""
+    for fn in scope.functions:
+        for call in _decls(scope.model, fn).given:
+            _tick(scope.model)
+            args = call.get("args") or []
+            root = call.get("callee") or {}
+            while root.get("k") in ("member", "call"):
+                root = root.get("obj") or root.get("callee") or {}
+            if any(a.get("k") == "name" and a.get("id") == name for a in args) \
+                    and any(not i.resolved for i in _imports(scope.model, scope.rel).get(root.get("id"), [])) \
+                    and not all(a.get("id") == name or free(scope, a) for a in args):
+                return True
     return False
+
+
+def _may_be_moved(scope: Scope, e, depth: int = 0) -> bool:
+    """Is the address `e` read from a URL object whose host may be written, or that is handed to code which may
+    write it? The analysis does not follow every such way, so a call it says nothing about is not proven quiet."""
+    if not isinstance(e, dict) or depth > 6:
+        return False
+    _tick(scope.model)
+    k = e.get("k")
+    if k == "name":
+        name = e.get("id")
+        _, decls = scope.binding(name)
+        values = _set_to(scope, name)
+        if any(_is_url(v) for v in values):
+            writes = _written(scope, e)
+            if len(values) > 1:
+                writes = [*writes, *(w for w in decls.writes.get(name, [])
+                                     if w.prop in _URL_PARTS and not _constant_for(scope, w.value, w.local))]
+            # an `href` with a host written in the code does not move the call
+            if any(w.prop != "href" or w.op != "=" or shape(scope, w.value, _Nothing)[0] != FIXED for w in writes) \
+                    or _given_to_a_package(scope, name):
+                return True
+        return any(_may_be_moved(scope, v, depth + 1) for v in values)
+    if k == "await":
+        return _may_be_moved(scope, e.get("e"), depth + 1)
+    if k == "member":
+        return e.get("prop") in _HOST_BEARING and _may_be_moved(scope, e.get("obj"), depth + 1)
+    if k == "cond" or k == "bin" and e.get("op") in ("||", "??", "&&"):
+        sides = (e.get("then"), e.get("else")) if k == "cond" else (e.get("l"), e.get("r"))
+        return any(_may_be_moved(scope, x, depth + 1) for x in sides)
+    if k in ("tpl", "bin"):
+        first = next(iter(parts(scope, e)), None)
+        if isinstance(first, str) and re.match(r"([a-z][a-z0-9+.-]*:)?//[^/\\?#]+[/?#]", first, re.I):
+            # the text starts with a host of its own, or with the one its URL object is made with
+            return _may_be_moved(scope, _inner(e), depth + 1)
+        sides = (e.get("l"), e.get("r")) if k == "bin" else e.get("parts") or []
+        return any(_may_be_moved(scope, x, depth + 1) for x in sides)
+    if k == "obj":
+        return any(_may_be_moved(scope, p.get("value"), depth + 1) for p in e.get("props") or []
+                   if p.get("key") in _ADDRESS_KEYS)
+    if _is_url(e):
+        return any(_may_be_moved(scope, a, depth + 1) for a in e.get("args") or [])
+    return _may_be_moved(scope, _inner(e), depth + 1)
 
 
 _WRITTEN = "a part of the URL is written after it is made; which part holds the request data is not clear"
@@ -1504,6 +1583,7 @@ _OLD_FS = {"readFile", "readFileSync", "writeFile", "writeFileSync", "unlink", "
            "createWriteStream"}
 _OLD_VERBS = {"get", "post", "put", "patch", "delete", "request"}
 _OLD_CLIENTS = {"axios", "http", "https"}
+_BARE_CLIENTS = {"fetch", "axios", "got"}
 _SET_HEADER = {"set", "header", "append", "setHeader"}
 _OLD_SUFFIXES = (".js", ".ts")
 _BUILD_SCRIPT = re.compile(r"(^|/)(scripts|tools|build)/|(^|/)[^/]*(\.config|gulpfile|gruntfile)[^/]*\.[cm]?[jt]s$", re.I)
@@ -1597,20 +1677,25 @@ def _known_response(model, rel: str, line: int, call: dict, handlers) -> bool:
 
 
 def _old_calls(model, routes: list):
-    """(rule, what, file, line) on objects that are not known by their package."""
+    """(rule, what, file, line) on objects that are not known by their package, and for any client or redirect
+    where the address may have been moved in a way that is not followed."""
     handlers = entries(model, routes)
     for rel in sorted(model.ir):
-        if not rel.endswith(_OLD_SUFFIXES):
-            continue
         for fn in model.ir[rel].functions:
             for call in iter_calls(fn):
                 got = _old_rule(call)
                 args = call.get("args") or []
                 if got and got[1].endswith("('Location', ...)"):
                     args = args[1:]
-                if not got or not args or _from_package(model, rel, call):
-                    continue
                 line = call.get("line", 0)
+                client = (call.get("callee") or {}).get("id")
+                if (got and got[0] != "JS-PATH-001" or client in _BARE_CLIENTS) and args:
+                    scope = Scope(model, rel, line)
+                    if any(_may_be_moved(scope, a) for a in args[:2]):
+                        yield (*(got or ("JS-SSRF-001", client)), rel, line)
+                        continue
+                if not rel.endswith(_OLD_SUFFIXES) or not got or not args or _from_package(model, rel, call):
+                    continue
                 if got[0] == "JS-REDIR-001" and _known_response(model, rel, line, call, handlers):
                     continue
                 if not _harmless(model, rel, line, got[0], args[0]):
