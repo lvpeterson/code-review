@@ -445,19 +445,37 @@ def _says(text: str, pattern) -> bool:
     return bool(pattern.search(" ".join(_words(text))))
 
 
+_NUMBERS = {"int", "long", "short", "Integer", "Long", "Short", "double", "float"}
+
+
+def _idle_numbers(body) -> set[str]:
+    """Local numbers that nothing is compared with: `int rateLimit = 5;` alone limits nothing."""
+    numbers, compared = set(), set()
+    for n in sites.walk(body.m.body):
+        k = n.get("k")
+        if k == "local":
+            value = sites.literal(n.get("init"))
+            if n.get("type") in _NUMBERS or n.get("type") == "var" and type(value) in (int, float):
+                numbers.add(n.get("name"))
+        elif k == "bin" and n.get("op") in ("<", "<=", ">", ">=", "==", "!="):
+            compared.update(x.get("id") for x in sites.walk([n.get("l"), n.get("r")]) if x.get("k") == "name")
+    return numbers - compared
+
+
 def _body_names(body) -> list[str]:
     """The names one method uses: what it calls, reads, creates and declares."""
+    idle = _idle_numbers(body)
     out = [a.name for a in body.m.annotations] + [a.name for a in body.t.annotations]
     out += [p.type for p in body.m.params] + [p.name for p in body.m.params]
     for s in body.calls:
         out += [s.name, s.owner or ""]
     for n in sites.walk(body.m.body):
         k = n.get("k")
-        if k == "name":
+        if k == "name" and n.get("id") not in idle:
             out.append(n.get("id") or "")
         elif k == "field":
             out.append(n.get("name") or "")
-        elif k == "local":
+        elif k == "local" and n.get("name") not in idle:
             out += [n.get("name") or "", n.get("type") or ""]
     return out
 
@@ -526,6 +544,8 @@ def _signals(model, flow_bodies: list) -> tuple[bool, bool, list, list]:
                 in_use.append((t.name, f.path))
     for body in sites.bodies(model):
         seen += [(s.name, body.f.path) for s in body.calls]
+        if id(body) in used:
+            seen += [(n, body.f.path) for n in _idle_numbers(body)]
     for module in model.modules:
         seen += [(d[1], "") for d in module.effective_dependencies + module.uncertain_dependencies]
         for cv in model.config_for(f"{module.dir}/_" if module.dir else "_").entries():
@@ -1000,7 +1020,26 @@ def _compressed_size(body, n) -> bool:
         and sites.simple(body.type_of(n.get("obj"))) in ("MultipartFile", "Part")
 
 
+def _stops_on_count(body) -> bool:
+    """A loop that counts a variable up and throws or breaks when it passes a bound."""
+    for loop in sites.walk(body.m.body):
+        if loop.get("k") not in ("for", "foreach", "while", "do"):
+            continue
+        inside = list(sites.walk(loop.get("body")))
+        counted = {(n.get("e") or {}).get("id") for n in inside
+                   if n.get("k") == "unary" and (n.get("op") or "").endswith("++")} - {None}
+        for n in inside:
+            c = n.get("c") if n.get("k") == "if" else None
+            if isinstance(c, dict) and c.get("k") == "bin" and c.get("op") in (">", ">=") \
+                    and (c.get("l") or {}).get("id") in counted and sites.literal(c.get("r")) not in (0, -1) \
+                    and any(x.get("k") in ("throw", "break") for x in sites.walk(n.get("then"))):
+                return True
+    return False
+
+
 def _counts(body) -> bool:
+    if _stops_on_count(body):
+        return True
     for n in sites.walk(body.m.body):
         if n.get("k") == "bin" and n.get("op") in ("<", "<=", ">", ">="):
             a, b = n.get("l"), n.get("r")

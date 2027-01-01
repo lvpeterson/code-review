@@ -56,9 +56,10 @@ def _unread(file: str) -> Finding:
     return _not_run(
         f"{file} could not be read by the older Java parser, so these checks did not run on it: "
         f"{_PARSER_CHECKS}. What other files' checks learn from it (entity classes for mass assignment) "
-        "is missing too. Text searches (command execution, CSRF, cookie flags, Jackson default typing) "
+        "is missing too. The engine's own JAVA- rules check most of these on every Java project, this file "
+        "included when the engine can read it. Text searches (command execution, CSRF, cookie flags, Jackson default typing) "
         "still ran, but judged CSRF and cookie flags on the whole file, so a flag set elsewhere in it "
-        "may hide one. The engine's routes, authentication and injection (JAVA-*) results are not affected. "
+        "may hide one. The engine's routes and JAVA- findings are not affected. "
         "Review this file by hand.", file)
 
 
@@ -136,6 +137,15 @@ def _covered(old: Finding, engine: list[Finding]) -> bool:
                and _RANK.get(f.severity, 0) >= _RANK.get(old.severity, 0) for f in engine)
 
 
+def _not_certain(findings: list[Finding], accepted: dict) -> None:
+    """A certain older finding on a line the engine read and found no problem with is REVIEW, never dropped."""
+    for f in findings:
+        reason = accepted.get(_place(f.check_id, f))
+        if reason and f.confidence is None:
+            f.confidence = "REVIEW"
+            f.description += f" Review: the newer check read this and reports nothing, because {reason}."
+
+
 def _carry(findings: list[Finding], matcher: _Matcher, engine: list[Finding]) -> list[Finding]:
     reported: dict = {}
     for f in engine:
@@ -177,7 +187,9 @@ class SpringCombinedAnalyzer(engine_analyzers.SpringEngineAnalyzer):
         token = spring_analyzer.unread_files.set(unread)
         try:
             old = spring_analyzer.SpringAnalyzer(self.target_path).analyze()
-            result.findings += _carry(old.findings, _Matcher(self.model, routes), reported)
+            kept = _carry(old.findings, _Matcher(self.model, routes), reported)
+            _not_certain(kept, self.model.cache.get("config_accepted", {}))
+            result.findings += kept
             result.framework_version = old.framework_version
             result.framework_version_label = old.framework_version_label
             result.framework_version_source = old.framework_version_source
@@ -185,8 +197,9 @@ class SpringCombinedAnalyzer(engine_analyzers.SpringEngineAnalyzer):
             reason = f"the older Spring checks failed ({type(exc).__name__})"
             result.findings.append(_not_run(
                 f"The older Spring analyzer failed ({type(exc).__name__}: {exc}), so none of these checks "
-                f"ran on any file: {_ALL_CHECKS}. The engine's routes, authentication and injection (JAVA-*) "
-                "results are not affected. Review the code for these by hand.", self._anchor()))
+                f"ran on any file: {_ALL_CHECKS}. The engine's routes and JAVA- findings are not affected: its "
+                "own rules check most of these on every Java project, with their own limits. Review the code "
+                "for these by hand.", self._anchor()))
             result.degraded = "; ".join(filter(None, (result.degraded, reason)))
         finally:
             spring_analyzer.unread_files.reset(token)
