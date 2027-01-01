@@ -1514,3 +1514,19 @@ def test_a_role_check_is_one_that_refuses(tmp_path, js_mode, check, role):
 ])
 def test_a_test_against_the_clients_value_is_no_role_check(tmp_path, js_mode, body, expected):
     _expect(_express(tmp_path, _route(body, "put", path="/me")), "JS-AUTHZ-005", expected, js_mode)
+
+
+@pytest.mark.parametrize("body,twice", [
+    ("const u = repo.create(req.body);\nawait repo.save(u);", False),
+    ("let u;\nu = repo.create(req.body);\nawait repo.save(u);", False),
+    ("await repo.save(\n  repo.create(req.body)\n);", False),
+    ("const u = repo.create(req.body);\nawait repo.save(u);\nawait logs.save(req.body);", True),
+    ("let u = repo.create(req.body);\nif (req.query.x) u = req.body;\nawait repo.save(u);", True),
+    ("const u = repo.create(req.body);\nawait logs.save(u);", True),
+    ("await repo.save(req.body);\nawait logs.save(req.body);", True),
+])
+def test_an_object_that_is_built_and_then_saved_is_one_write(tmp_path, js_mode, body, twice):
+    head = ("const { DataSource } = require('typeorm');\nconst ds = new DataSource({});\n"
+            "const repo = ds.getRepository('User');\nconst logs = ds.getRepository('Log');\n")
+    found = _expect(_express(tmp_path, head + _route(body, "post", path="/me")), "JS-AUTHZ-005", "review", js_mode)
+    assert ("also writes" in found.description) == twice, found.description

@@ -762,6 +762,34 @@ def _copied(code: Code, entry: Entry, where: Where) -> list:
     return out
 
 
+def _saves_only(model, file: str, line: int, made: int) -> bool:
+    """Does the line only store what line `made` built: `const u = repo.create(body); await repo.save(u);`, or
+    the two nested over several lines?"""
+    for fn in model.ir[file].functions:
+        nodes = list(_walk(fn.body))
+        calls = [n for n in nodes if n.get("k") == "call" and n.get("line") == line and n.get("args")]
+        if not calls:
+            continue
+        if not all(_method(c) == "save" for c in calls):
+            return False
+        built = [n for n in nodes if n.get("k") == "call" and n.get("line") == made and _method(n) == "create"]
+        for c in calls:
+            e = c["args"][0]
+            if e.get("k") == "name":
+                # a name that is set once, to what was built there
+                sets = [n.get("init") or n.get("value") for n in nodes
+                        if n.get("k") == "var" and n.get("name") == e.get("id") and n.get("init")
+                        or n.get("k") in ("assign", "assignx") and (n.get("target") or {}).get("id") == e.get("id")]
+                e = sets[0] if len(sets) == 1 and sets[0] else {}
+            while e.get("k") == "await":
+                e = e.get("e") or {}
+            if not any(e is b for b in built) or render((e.get("callee") or {}).get("obj") or {}) \
+                    != render((c.get("callee") or {}).get("obj") or {}):
+                return False
+        return True
+    return False
+
+
 def _mass_findings(model, found: list) -> list:
     best: dict = {}
     places: dict = {}  # route -> where the request is written to a record
@@ -778,7 +806,10 @@ def _mass_findings(model, found: list) -> list:
         _, severity, _, _, route, text = max(items, key=lambda x: (x[1] == "high", x[0]))
         if len(items) > 1:
             text += f" {len(items) - 1} other routes write here too."
-        if also := sorted(places[_route_key(route)] - {(file, line)}):
+        also = sorted(places[_route_key(route)] - {(file, line)})
+        also = [(f, at) for f, at in also if f != file or not (
+            _saves_only(model, file, at, line) or _saves_only(model, file, line, at))]
+        if also:
             text += " The route also writes request data to a record at " \
                     + ", ".join(f"{f}:{at}" for f, at in also[:3]) + (", ..." if len(also) > 3 else "") + "."
         out.append(js_finding(
