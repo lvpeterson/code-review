@@ -613,7 +613,8 @@ Server code only. There is one finding for each rule and sink line.
 
 Not covered: validators that are handed a pattern (`zod`, `express-validator`), merges and setters that walk
 the objects in some other way than a recursive call or `reduce` with a start value, a path walk that a helper
-returns to its caller, writes by `Reflect.set` or `Object.defineProperty`, and other libraries.
+returns to its caller, writes by `Reflect.set` or `Object.defineProperty`, a `$regex` in a filter that is handed to
+a helper which makes the query (`const search = (f) => User.find(f)`), and other libraries.
 
 A key check written as an `if` is read as protecting although it does not in these forms, so the finding stays
 silent: `if (bad(k)) continue;` after the write, by a helper or written out; `try { if (bad(k)) throw .. }

@@ -945,3 +945,26 @@ def test_the_options_of_a_query_are_not_its_filter(tmp_path, js_mode):
     body = ("const f = { name: { $regex: req.query.q } };\nconst opts = Object.assign({}, req.session.paging);\n"
             "User.find(f, null, opts);")
     _expect(_handler(tmp_path, body, _MONGO), "JS-RES-004", "certain", js_mode)
+
+
+@pytest.mark.parametrize("before,expected", [
+    # handed to a helper or a callback, which may have changed it
+    ("run(f);", "review"),
+    ("run.call(f);", "review"),
+    ("const o = { where: f };\nrun(o);", "review"),
+    ("const part = f.name;\nrun(part);", "review"),
+    ("[f].forEach((o) => { Object.assign(o, { name: 'a' }); });", "review"),
+    ("const all = [f];\nall.forEach((o) => { o.name = 'a'; });", "review"),
+    ("Promise.resolve(f).then((o) => { Object.assign(o, { name: 'a' }); });", "review"),
+    # nothing could have changed it
+    ("", "certain"),
+    ("run({ page: 1 });", "certain"),
+    ("run(req.query.q);", "certain"),
+    ("const q = req.query.q;\nrun(q);", "certain"),
+    ("console.log(f);\nconst text = JSON.stringify(f);", "certain"),
+    ("const n = User.countDocuments(f);", "certain"),
+])
+def test_a_filter_handed_to_other_code_is_review(tmp_path, js_mode, before, expected):
+    head = _MONGO + "function run(o) { Object.assign(o, { name: 'a' }); }\n"
+    body = "const f = { name: { $regex: req.query.q } };\n" + before + "\nUser.find(f);"
+    _expect(_handler(tmp_path, body, head), "JS-RES-004", expected, js_mode)

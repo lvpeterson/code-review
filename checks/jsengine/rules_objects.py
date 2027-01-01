@@ -1867,6 +1867,8 @@ def _judge_regex(model, flow) -> Optional[list]:
         return None
     if flow.sink in QUERY_SINKS and _may_replace(model, flow):
         return ["the filter is changed on the way, which may take the pattern out of it"]
+    if flow.sink in QUERY_SINKS and _handed_to_other_code(model, flow):
+        return ["the filter is handed to other code, which may take the pattern out of it"]
     return []
 
 
@@ -2013,6 +2015,72 @@ def _made_here(e, nodes: list) -> bool:
                 return False
     values += [value for t, value in sets if t.get("k") == "name" and t.get("id") == name]
     return bool(values) and all(v.get("k") in ("obj", "call") and _made_here(v, nodes) for v in values)
+
+
+# calls that only read what they are given
+_ONLY_READ = re.compile(r"^((console|log|logger)\..+|JSON\.stringify|Object\.(keys|values|entries)|String"
+                        r"|res(ponse)?\.(json|send))$")
+_ASKS = {s.symbol.rsplit("#", 1)[-1].rsplit(".", 1)[-1] for s in QUERY_SINKS}
+
+
+def _holds_names(e) -> set:
+    """The local names whose object `e` is or holds; what a call gives back is not looked into."""
+    out, todo = set(), [e]
+    while todo:
+        d = todo.pop()
+        if isinstance(d, list):
+            todo.extend(d)
+        elif isinstance(d, dict) and d.get("k") not in ("call", "new", "func", "tpl", "bin"):
+            if d.get("k") in ("name", "member"):
+                out.add(_root(d).get("id"))
+            else:
+                todo.extend(v for v in d.values() if isinstance(v, (dict, list)))
+    return out - _HANDLER_NAMES - {None}
+
+
+def _handed_to_other_code(model, flow) -> bool:
+    """Is the filter, a part of it or what holds it given to a helper or to a callback near the flow?"""
+    places = {(flow.file, flow.line), *((s[0], s[1]) for s in flow.steps)}
+    functions = {(file, fn.id): fn for file, line in places if file in model.ir for fn in _around(model, file, line)}
+    nodes = [n for fn in functions.values() for n in _walk(fn.body)]
+    calls = [n for n in nodes if n.get("k") in ("call", "new")]
+    on_the_way = {(s[1], s[2]) for s in flow.steps}
+    way = {id(c) for c in _calls_named(model, flow)} | {
+        id(c) for c in calls if (c.get("line"), f"passed to `{render(c.get('callee'))}`") in on_the_way}
+    sets = [(_holds_names(n.get("pattern") or n.get("target") or {"k": "name", "id": n.get("name")}),
+             n.get("init") or n.get("value")) for n in nodes if n.get("k") in ("var", "assign", "assignx")]
+    # a text read from the request is no object that could be changed
+    texts = {x for names, value in sets if value and not _holds_names(value) and _walks_no_object(value) for x in names}
+    held = {x for c in calls if id(c) in way for x in _holds_names(c.get("args"))} - texts
+    while True:
+        more = set()
+        for names, value in sets:
+            inside = _holds_names(value) if value else set()
+            if names & held or inside & held:
+                more |= (names | inside) - held - texts
+        if not more:
+            break
+        held |= more
+    for c in calls:
+        callee = c.get("callee") or {}
+        if id(c) in way or _ONLY_READ.match(render(callee)) or callee.get("prop") in _ASKS:
+            continue
+        if render(callee) in _ASSIGNS or callee.get("prop") in _ADDS:
+            continue  # `_may_replace` judges those
+        if _holds_names(c.get("args")) & held:
+            return True
+        if any(a.get("k") == "func" for a in c.get("args") or []) and _holds_names(callee.get("obj")) & held:
+            return True
+    return False
+
+
+def _walks_no_object(value) -> bool:
+    """A read from the request, text, or a call that makes text."""
+    if value.get("k") == "call":
+        callee = value.get("callee") or {}
+        return render(callee) == "String" or callee.get("prop") in ("trim", "toString", "toLowerCase", "toUpperCase",
+                                                                     "replace", "slice", "substring")
+    return value.get("k") in ("member", "str", "num", "bool", "null", "tpl", "bin", "cond", "regex")
 
 
 def _may_replace(model, flow) -> bool:
