@@ -469,6 +469,7 @@ slow (3,000 methods in one class, or 1,500 documentation mounts, take 10 to 15 s
 - **IDOR-001**: id-like path or body parameter, as for the other languages.
 - **JS-PATH-001, JS-SSRF-001, JS-REDIR-001, JS-INJ-006**: see "Places and addresses".
 - **JS-XSS-001, JS-XSS-002, JS-LOG-001**: see "Output and logs".
+- **JS-PROTO-001, JS-RES-004, JS-DESER-001, JS-XXE-001**: see "Objects and parsers".
 
 A crash in one rule module does not stop the scan: it becomes a scan note
 (`<module> failed (<Type>); its findings are missing`).
@@ -584,6 +585,40 @@ Server code only.
 
 Not covered: browser DOM sinks, `res.locals` in templates, values that reach `dangerouslySetInnerHTML`
 through a function or component, template engines not named above, and `pino-pretty`.
+
+## Objects and parsers (data flow)
+
+The same data-flow analysis (`checks/jsengine/taint_tables_objects.py`, `checks/jsengine/rules_objects.py`).
+Server code only. There is one finding for each rule and sink line.
+
+- **JS-PROTO-001** prototype pollution: request data as the key that picks the object of a nested write
+  (`obj[a][b] = v`, `obj[a][b]++`, also through a variable); a path followed by `reduce` or by a recursive
+  setter; `Object.assign`, `_.assign`, `_.extend` or `_.merge` into `obj[key]`; and request data merged by a
+  recursive merge written in the code or by a library (`lodash` `merge`, `defaultsDeep`, `set`, `deep-extend`,
+  `merge`, `dot-prop`, `set-value`, `object-path` and a few more) in a release the lock file or `package.json`
+  shows to be affected. An unknown release is `REVIEW`. A check that refuses `__proto__` (and `constructor`
+  for deeper paths), `Object.create(null)` and a fixed prefix in the key silence it; other checks leave
+  `REVIEW`. A single `obj[key] = v`, spread, and `Object.assign` into an object the key does not pick are not
+  reported.
+- **JS-RES-004** regular expressions: request data used as a pattern without an escape function (`RegExp`,
+  `$regex` in a MongoDB or Mongoose query, `match`, `matchAll` and `search` of a string; `REVIEW` when what
+  has the method may not be a string), and request text matched by a pattern written in the code that
+  backtracks without end (nested or overlapping repeats; `REVIEW` when the text is cut to a fixed length or a
+  length is compared). The patterns are parsed, never run.
+- **JS-DESER-001** `node-serialize`, `funcster`, `serialize-to-js`, `v8.deserialize`, `js-yaml` `load` before
+  version 4 without a safe schema, and custom tags. `JSON.parse` and `js-yaml` 4 are not reported.
+- **JS-XXE-001** `libxmljs`/`libxmljs2` with `noent` (or `replaceEntities`); `fast-xml-parser` with
+  `processEntities: true` is `REVIEW`. `xml2js` and `xmldom` are not reported.
+
+Not covered: validators that are handed a pattern (`zod`, `express-validator`), merges and setters that walk
+the objects in some other way than a recursive call or `reduce` with a start value, a path walk that a helper
+returns to its caller, writes by `Reflect.set` or `Object.defineProperty`, and other libraries.
+
+A key check written as an `if` is read as protecting although it does not in these forms, so the finding stays
+silent: `if (bad(k)) continue;` after the write, by a helper or written out; `try { if (bad(k)) throw .. }
+catch {}` followed by the write; and the check in an earlier loop over another object whose variable has the
+same name. The scan's notes list the lines of the key checks it relied on; look there whether each check stands
+before the write, in the same loop.
 
 ## What still needs a human
 
