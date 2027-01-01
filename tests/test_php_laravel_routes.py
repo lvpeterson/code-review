@@ -195,6 +195,11 @@ def test_high_when_an_existing_record_is_changed(tmp_path, body):
     assert (finding.confidence, finding.severity) == ("REVIEW", "high")
 
 
+def test_a_post_that_counts_is_high(tmp_path):
+    result = handled(tmp_path, "Post::where('id', $id)->increment('balance', 5);")
+    assert [f.severity for f in s.auth_findings(result, P)] == ["high"]
+
+
 def test_high_for_a_bound_model(tmp_path):
     result = handled(tmp_path, "$post->delete();", params="Post $post")
     assert s.auth_findings(result, P)[0].severity == "high"
@@ -214,6 +219,23 @@ def test_medium_when_no_existing_record_is_seen_to_change(tmp_path, body):
 def test_open_by_design_is_not_high(tmp_path, middleware):
     result = handled(tmp_path, "Post::destroy($id);", DEL[:-1] + f"->middleware('{middleware}');")
     assert [f.severity for f in s.auth_findings(result, P)] == ["medium"]
+
+
+GET = "Route::get('/admin/posts/{id}', [PostController::class, 'destroy']);"
+
+
+@pytest.mark.parametrize("body,severity", [
+    ("Post::destroy($id);", "high"),
+    ("$post = Post::findOrFail($id);\n $post->update(['a' => 1]);", "high"),
+    ("Post::where('id', $id)->increment('views');\n Post::destroy($id);", "high"),
+    ("Post::where('id', $id)->increment('views');", "medium"),       # a page that counts its visitors
+    ("$post = Post::findOrFail($id);\n $post->decrement('left');", "medium"),
+    ("Post::create(['a' => 1]);", "medium"),
+    ("return Post::findOrFail($id);", "low")])
+def test_a_get_is_rated_by_what_it_does(tmp_path, body, severity):
+    finding, = s.auth_findings(handled(tmp_path, body, GET), "/admin/posts/{id}")
+    assert (finding.confidence, finding.severity) == ("REVIEW", severity)
+    assert ("link" in finding.description) == (severity == "high")
 
 
 def test_a_get_that_deletes_and_a_get_that_only_reads(tmp_path):

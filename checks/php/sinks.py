@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
-from checks.php import tables
+from checks.php import outbound, tables
 from checks.php.parse import _preorder
 from checks.php.tables import Use
 from checks.php.values import PLAIN, PLAIN_VALUE, TAINTED, UNKNOWN_STATE, Value, concat, is_number, join, judge, lit
@@ -363,7 +363,12 @@ class Sinks:
         elif name == "curl_setopt" and len(nodes) > 2 and self.text(nodes[1]).lstrip("\\") == "CURLOPT_URL":
             give(Use.URL, 2)
             self.handle(nodes[0], arg(2))
+        elif name == "curl_setopt" and len(nodes) > 2:
+            outbound.curl(self, node, label, self.text(nodes[1]).lstrip("\\"), arg(2), nodes[2])
+        elif name == "stream_context_create" and values:
+            outbound.stream(self, node, label, values[0])
         elif name == "curl_setopt_array" and len(values) > 1:
+            outbound.curl_array(self, node, label, values[1])
             for key, value in values[1].fields or ():
                 if key == "CURLOPT_URL":
                     self.hit(Use.URL, node, label, value)
@@ -429,8 +434,10 @@ class Sinks:
         if http:
             url = 0 if method in tables.HTTP_VERBS else 1 if method in tables.HTTP_REQUESTS else None
             based = holder.marks & {"based"}
+            kept = outbound.facade(cls, holder, static)
+            outbound.client(self, node, label, method, values, bool(kept))
             if url is None:
-                return Value(marks=frozenset({"http"}) | based)
+                return Value(marks=frozenset({"http"}) | based | kept)
             asked = None
             if len(values) > url:
                 address = values[url]
@@ -442,7 +449,7 @@ class Sinks:
                 return self.reply(node, label, asked)
             if first is not None and first.state == PLAIN:
                 based = frozenset({"based"})
-            return Value(marks=frozenset({"http"}) | based)
+            return Value(marks=frozenset({"http"}) | based | kept)
         if "process" not in holder.marks and method in tables.REPLY_NUMBERS and holder.state == TAINTED \
                 and (holder.source or "").startswith(tables.REPLY):
             return Value(TAINTED, holder.source, safe=tables.NUMBER_SAFE, marks=frozenset({"num"}))
@@ -509,6 +516,8 @@ class Sinks:
         if cls in tables.HTTP_CLASSES or cls.startswith("guzzlehttp\\"):
             base = dict(values[0].fields or ()).get("base_uri") if values else None
             based = {"based"} if base is not None and base.state == PLAIN else set()
+            if cls in tables.HTTP_CLASSES:
+                outbound.client(self, node, label, "", values, False)
             return replace(result, marks=result.marks | {"http"} | based)
         if cls == "twig\\environment":
             return replace(result, marks=result.marks | {"twig"})

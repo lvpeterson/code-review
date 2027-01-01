@@ -193,12 +193,12 @@ def _finding(route: Route, does: Does, open_by_design: bool, doubled: bool, name
         text = (f"{where}: whether a login is required is not known: {route.meta['auth']['reasons'][0]}. "
                 f"{_NAMED}. Check it by hand.")
     elif state == "unprotected" and (changing or does.writes or does.by_id):
-        high = changing and does.existing and not (open_by_design or does.secret or doubled)
+        high = (does.existing if changing else does.replaces) and not (open_by_design or does.secret or doubled)
         severity = "high" if high else "medium" if changing or does.writes else "low"
         title = "Route without a login check"
         if high:
             text = (f"{where} changes or deletes an existing record, and no login check was found on the way to it; "
-                    "confirm that anyone may do this.")
+                    "confirm that anyone may do this." + ("" if changing else " Opening a link is enough to do it."))
         else:
             what = "changes data" if changing or does.writes else "loads a record that the client chooses"
             text = f"{where} {what}, and no login check was found on the way to it. Confirm that anyone may do this."
@@ -311,7 +311,7 @@ def found(project) -> Framework | None:
         states[state] += 1
         if reasons:
             why[_PLACE.sub("", reasons[0])] += 1
-        does = Does(False, False, False, False)
+        does = Does(False, False, False, False, False)
         if func is not None and not reasons:
             does = application.handlers.does(func)
         finding = _finding(route, does, open_by_design, doubled, named)

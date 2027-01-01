@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from checks.php import files, rules_uses, rules_xss, tables
+from checks.php import files, outbound, rules_uses, rules_xss, tables
 from checks.php.flow import CANDIDATES, Hit, Use
 from checks.php.order import bundled, guessed, ordered
 from checks.php.project import Project
@@ -17,6 +17,8 @@ SCAN_STEPS = 12_000_000     # nodes walked in a whole project, about six minutes
 LIBRARY_STEPS = 3_500_000   # nodes walked in all when no more functions of a bundled library are begun
 SCAN_SECONDS = 1_200.0      # only a safety stop: what the clock ends differs between runs
 _PLACES = 20
+_PICKED = {"proxy": "the proxy that the request is sent through",    # what a hit on an address may be, too
+           "target": "the machine that the server connects to for another name, like a proxy"}
 _PLACE = re.compile(r"\(([^()]*) line (\d+)\)")
 
 _RULES = {
@@ -112,6 +114,8 @@ def _rule(hit: Hit) -> rules_uses.Rule:
     elif rule is None:
         check_id, title, phrase = _RULES[hit.use]
         rule = rules_uses.Rule(check_id, title, phrase, "high")
+    if hit.use is Use.URL and hit.kind in _PICKED:
+        rule = rule._replace(phrase=_PICKED[hit.kind])
     if rules_uses.reply_only(hit):
         return rules_uses.CONSUME._replace(phrase=rule.phrase)
     return rule
@@ -195,10 +199,11 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
         for hit in found.hits:
             how = level(hit) if phar or hit.use is not Use.PHAR else None
             if how:
-                sink = (hit.func.file, hit.node.start_byte, hit.node.end_byte, hit.use)
+                sink = (hit.func.file, hit.node.start_byte, hit.node.end_byte, hit.use,
+                        hit.kind if hit.use is Use.URL else "")
                 sinks.setdefault(sink, {}).setdefault(how, []).append((hit, func.file))
     findings, counted, others, unfollowed = [], [], [], {}
-    for sink in sorted(sinks, key=lambda s: (s[0], s[1], s[2], s[3].name)):
+    for sink in sorted(sinks, key=lambda s: (s[0], s[1], s[2], s[3].name, s[4])):
         ways = sinks[sink]
         how = next(h for h in ("certain", "review", "grouped", "counted") if h in ways)
         hit = ways[how][0][0]
@@ -210,7 +215,7 @@ def scan(project: Project) -> tuple[list[Finding], list[str]]:
             counted.append(f"{sink[0]}:{hit.node.start_point[0] + 1}")
         elif sink[3] is not Use.PHAR or not any(s[:3] == sink[:3] and s[3] is not Use.PHAR for s in sinks):
             others.append(f"{sink[0]}:{hit.node.start_point[0] + 1} ({rules_uses.RULES[sink[3]].check_id})")
-    findings = _once(findings) + rules_xss.grouped(unfollowed)
+    findings = _once(findings) + rules_xss.grouped(unfollowed) + outbound.findings(project)
     notes = []
     unread = [f"{rel}:{span.start_line} ({span.why})" for rel, span in project.unread]
     if unread:
