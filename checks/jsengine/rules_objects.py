@@ -1614,7 +1614,7 @@ class _Solver(taint.Solver):
             self.by_file[rel] = {fn.id: fn for fn in self.model.ir[rel].functions}
         return self.by_file[rel]
 
-    def walks(self, frame) -> dict:
+    def reduce_walks(self, frame) -> dict:
         fid = frame.fn.id
         if fid not in self.walked:
             self.walked[fid] = _walked(self.functions(frame.rel), frame.fn)
@@ -1630,7 +1630,7 @@ class _Solver(taint.Solver):
             if fid not in self.held:
                 self.held[fid] = _held(frame.fn)
             found = self.held[fid].get(e.get("id"), [])
-            walk = self.walks(frame).get(e.get("id"))
+            walk = self.reduce_walks(frame).get(e.get("id"))
         out = []
         if walk:
             path, start, callback, _ = walk
@@ -1653,7 +1653,7 @@ class _Solver(taint.Solver):
         while e.get("k") == "member":
             e, level = _unwrapped(e.get("obj")), level + 1
         if e.get("k") == "name":
-            walk = self.walks(frame).get(e.get("id"))
+            walk = self.reduce_walks(frame).get(e.get("id"))
         else:
             walk = _reduce_walk(self.functions(frame.rel), e)
         if walk:
