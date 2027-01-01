@@ -1,4 +1,14 @@
 {
+  "credit": {
+    "see": "CREDITS.md",
+    "note": "Entries were selected and changed; each row links to the original.",
+    "parts": {
+      "advisories": {
+        "source": "GitHub Advisory Database (https://github.com/advisories)",
+        "licence": "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)"
+      }
+    }
+  },
   "as_of": "2026-12-24",
   "advisories": [
     {"package": "django", "ghsa": "GHSA-c7wh-8726-4mmj", "cve": "CVE-2026-132092", "url": "https://github.com/advisories/GHSA-c7wh-8726-4mmj", "affected": ">=5.2,<5.2.20||>=6.0,<6.0.11||>=6.1,<6.1.4", "fixed": ["5.2.20", "6.0.11", "6.1.4"], "severity": "critical", "summary": "SQL injection through range and in lookups with values containing percent signs"},

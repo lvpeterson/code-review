@@ -34,6 +34,7 @@ from checks import secrets, shell
 from core.fsutil import _SKIP_DIRS, read_text_safe, walk_files
 from core.models import Finding
 from core.rulescan import LineRule, make_finding, mask_comments, rel, scan_text
+from core.secret_masking import hide_login
 
 _RESERVED = {"stages", "variables", "include", "default", "workflow", "image", "services",
              "before_script", "after_script", "cache", "spec", "pages:deploy"}
@@ -167,12 +168,12 @@ def _image_checks(masked: str, relative: str) -> list[Finding]:
         last = ref.rsplit("/", 1)[-1]
         if ":" not in last:
             findings.append(make_finding(
-                "GL-IMG-001", "low", f"CI image without a tag: {ref}",
+                "GL-IMG-001", "low", f"CI image without a tag: {hide_login(ref)}",
                 "No tag means :latest -- the job silently runs whatever was pushed most recently. Pin "
                 "a version tag, ideally plus @sha256 digest.", relative, i + 1))
         elif last.endswith(":latest"):
             findings.append(make_finding(
-                "GL-IMG-001", "low", f"CI image pinned to :latest: {ref}",
+                "GL-IMG-001", "low", f"CI image pinned to :latest: {hide_login(ref)}",
                 "Pin a version tag, ideally plus @sha256 digest, so a compromised or broken upstream "
                 "image doesn't flow straight into the pipeline (which holds deploy credentials).",
                 relative, i + 1))
@@ -194,7 +195,7 @@ def _include_checks(masked: str, relative: str) -> list[Finding]:
             re.match(r"^\s*-\s*[\"']?(https?://\S+?)[\"']?\s*$", item[0][1])
         if remote and "integrity:" not in body:
             findings.append(make_finding(
-                "GL-INC-001", "medium", f"Remote CI include without integrity check: {remote.group(1)}",
+                "GL-INC-001", "medium", f"Remote CI include without integrity check: {hide_login(remote.group(1))}",
                 "Whoever controls that URL controls this pipeline's jobs (and their secrets). Vendor "
                 "the file into a project you control, or add `integrity: sha256-...`.",
                 relative, first_line))

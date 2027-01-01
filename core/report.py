@@ -7,7 +7,8 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from core.models import Finding, ScanResult
+from core.models import Finding, Route, ScanResult
+from core.secret_masking import hide_in_source
 from core.unknown_auth import count_text, from_tests, summary_lines
 
 _SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
@@ -113,11 +114,18 @@ def _finding_to_dict(finding: Finding) -> dict:
     }
 
 
+def _route_to_dict(route: Route) -> dict:
+    data = asdict(route)
+    if route.raw_snippet:        # rules read the full text, so it is only hidden here
+        data["raw_snippet"] = hide_in_source(route.raw_snippet, route.source_file or route.file)
+    return data
+
+
 def _scan_result_to_dict(result: ScanResult) -> dict:
     data = {
         "language": result.language,
         "framework": result.framework,
-        "routes": [asdict(route) for route in result.routes],
+        "routes": [_route_to_dict(route) for route in result.routes],
         "entry_points": [asdict(ep) for ep in result.entry_points],
         "findings": [_finding_to_dict(f) for f in result.findings],
         "notes": result.notes,
