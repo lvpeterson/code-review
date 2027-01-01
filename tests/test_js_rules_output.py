@@ -757,3 +757,58 @@ def test_fastify_type_through_an_alias(tmp_path, js_mode, body, expected):
 ])
 def test_hono_type_through_an_alias(tmp_path, js_mode, body, expected):
     _expect(_hono(tmp_path, "", body), "JS-XSS-001", expected, js_mode)
+
+
+# -- what a service gives back is not proven to be text -----------------------------------
+
+_SIGNS = ("class Store {\n  from(b) { return this; }\n"
+          "  async sign(paths) { return Promise.all(paths.map(async (path) => ({ path, error: null }))); }\n}\n")
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("const out = await req.storage.from('b').sign(req.body.paths);\nres.send(out);", "review"),
+    ("res.send(await req.storage.from('b').sign(req.body.paths));", "review"),
+    ("const out = await req.storage.sign(req.body.paths);\nres.status(200).send(out.items);", "review"),
+    ("const { items } = await req.storage.sign(req.body.paths);\nres.send(items);", "review"),
+    ("const store = new Store();\nconst out = await store.sign(req.body.paths);\nres.send(out[0]);", "review"),
+    ("const out = await req.storage.from('b').sign(req.body.paths);\nres.json(out);", None),
+    ("res.send(req.body.paths.map((path) => ({ path })));", None),
+    # still text that the request brought
+    ("res.send(req.get('x-name'));", "certain"),
+    ("const name = req.header('x-name');\nres.send(name);", "certain"),
+    ("const b = JSON.parse(req.body.data);\nres.send(b.name);", "certain"),
+    ("const { name } = req.query;\nres.send(name || 'x');", "certain"),
+])
+def test_what_a_service_gives_back_is_not_proven_text(tmp_path, js_mode, body, expected):
+    found = [f for f in _handler(tmp_path, body, _SIGNS + "app.use((req, res, next) => {\n"
+             "  req.storage = new Store();\n  next();\n});\n") if f.check_id == "JS-XSS-001"]
+    if expected == "review":  # quiet is right too: it is JSON
+        assert all(f.confidence == "REVIEW" for f in found), [f.description for f in found]
+    else:
+        _expect(found, "JS-XSS-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("files,discover", [
+    ({"x.controller.ts": "import { Controller, Post, Body, Req, Res } from '@nestjs/common';\n"
+      "@Controller('x')\nexport class X {\n  constructor(private svc: Svc) {}\n"
+      "  @Post('a') a(@Body('paths') paths: string[]) { return this.svc.sign(paths); }\n"
+      "  @Post('b') async b(@Req() request, @Res() res) { const o = await request.storage.sign(request.body.paths);"
+      " res.send(o); }\n"
+      "  @Post('c') async c(@Body('paths') paths: string[]) { const o = await sign(paths); return o.items; }\n}\n"
+      "async function sign(paths) { return { items: paths.map((path) => ({ path })) }; }\n",
+      "package.json": '{"dependencies":{"@nestjs/common":"10"}}'}, routes_nestjs.discover),
+    ({"pages/api/a.js": "export default async function handler(req, res) {\n"
+      "  const o = await req.storage.sign(req.body.paths);\n  res.send(o);\n}\n",
+      "package.json": '{"dependencies":{"next":"15.0.0"}}'}, routes_nextjs.discover),
+    ({"s.js": "const fastify = require('fastify')();\nfastify.post('/a', async (request, reply) => {\n"
+      "  const o = await request.storage.sign(request.body.paths);\n  reply.type('text/html').send(o);\n});\n"
+      "fastify.post('/b', async (request, reply) => {\n  reply.type('text/html');\n"
+      "  const o = await request.storage.sign(request.body.paths);\n  return o;\n});\n"},
+     routes_fastify.discover),
+    ({"s.js": "const Koa = require('koa');\nconst Router = require('@koa/router');\nconst router = new Router();\n"
+      "router.post('/a', async (ctx) => {\n  const o = await ctx.request.storage.sign(ctx.request.body.paths);\n"
+      "  ctx.type = 'text/html';\n  ctx.body = o;\n});\nnew Koa().use(router.routes());\n"}, routes_koa.discover),
+])
+def test_a_list_from_a_service_is_never_certain_html(tmp_path, js_mode, files, discover):
+    found = [f for f in _scan(tmp_path, files, discover) if f.check_id == "JS-XSS-001"]
+    assert all(f.confidence == "REVIEW" for f in found), [f.description for f in found]

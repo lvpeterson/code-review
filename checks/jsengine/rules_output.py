@@ -301,6 +301,44 @@ def _is_object(scope: Scope, e, text_body: bool, depth: int = 0) -> bool:
                               "Buffer.from", "Buffer.concat")
 
 
+_OF_REQUEST = r"^((req|request|c\.req|ctx\.(req|request))\.|ctx\.)"
+_TEXT_READS = re.compile(_OF_REQUEST + r"(get|header|param|query|text|(nextUrl\.)?searchParams\.get)$")
+# calls that give what the request holds, as an object
+_REQUEST_PARSERS = re.compile(_OF_REQUEST + r"(json|parseBody|formData|param|query|valid|cookies\.get)$"
+                              r"|^(JSON|url|qs|querystring)\.parse$|^URL(SearchParams)?$")
+
+
+def _gives_text(e: dict) -> bool:
+    """A call that reads one text from the request: `req.get('x')`; not every call on something the request
+    carries, like `request.storage.list(names)`."""
+    text = render(e.get("callee"))
+    return bool(_TEXT_READS.match(text)) and (bool(e.get("args")) or text.endswith(".text"))
+
+
+def _sent_as_text(scope: Scope, e, depth: int = 0) -> bool:
+    """Is a value that is sent as it is not a part of what some call gave, which may be a list or an object?"""
+    e = _strip(e)
+    k = e.get("k")
+    if depth > 6:
+        return False
+    if k == "cond" or k == "bin" and e.get("op") in ("||", "??"):
+        sides = (e.get("then"), e.get("else")) if k == "cond" else (e.get("l"), e.get("r"))
+        return all(_sent_as_text(scope, x, depth + 1) for x in sides)
+    if k == "name":
+        init, _ = scope.binding(e.get("id"))
+        return not isinstance(init, dict) or _sent_as_text(scope, init, depth + 1)
+    if k != "member":
+        return True  # `_plain` knows these
+    while e.get("k") == "member":
+        e = _strip(e.get("obj"))
+        if e.get("k") == "name":
+            init, _ = scope.binding(e.get("id"))
+            if isinstance(init, dict) and depth < 6:
+                e, depth = _strip(init), depth + 1
+    return e.get("k") not in ("call", "new") or _gives_text(e) \
+        or bool(_REQUEST_PARSERS.match(render(e.get("callee"))))
+
+
 def _plain(scope: Scope, e, depth: int = 0) -> bool:
     """A string put together in sight from constants and reads: nothing that could make it an object or
     change its characters stands between."""
@@ -324,7 +362,7 @@ def _plain(scope: Scope, e, depth: int = 0) -> bool:
         return not isinstance(init, dict) or _plain(scope, init, depth + 1)
     if k == "call":
         callee = e.get("callee") or {}
-        if render(callee) in ("String", "JSON.stringify") or render(callee).startswith(("req.", "request.", "c.req.", "ctx.get")):
+        if render(callee) in ("String", "JSON.stringify") or _gives_text(e):
             return True
         return callee.get("prop") in _STRING_METHODS and _plain(scope, callee.get("obj"), depth + 1)
     return False
@@ -1080,9 +1118,9 @@ def _judge_one(model, flow, expr, value) -> Optional[list]:
         sent = [(s, a) for s, a in given if _reads_request(s, a)] or given
         if sent and all(_is_object(s, a, text_body) for s, a in sent) and not write:
             return None
-        if not sent or not all(_plain(s, a) for s, a in sent):
+        if not sent or not all(_plain(s, a) and _sent_as_text(s, a) for s, a in sent):
             doubts.append("what the function is given may be an object, which is not sent as HTML")
-    elif not _plain(scope, value):
+    elif not _plain(scope, value) or not _sent_as_text(scope, value):
         doubts.append("whether what is sent is text is not proven")
 
     if kind is None:
