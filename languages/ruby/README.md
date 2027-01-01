@@ -630,7 +630,9 @@ are judged too. So is SQL text with a placeholder in `find_by` or `where`, also 
 Not seen (quiet although the record may be changed; some are in the gap above, the rest leave nothing): a change made by
 a service or presenter whose name and method do not say so; a model method without `!` that writes through another
 object, or whose model is not under `models/`; an attribute set without `save`; a record that goes on through `tap` with
-`it` / `_1`, a renamed keyword argument or an instance variable of another object; the result of a finder reached
+`it` / `_1`, a renamed keyword argument, a keyword argument of `new` (`Remover.new(post: post).call`) or an instance
+variable of another object; what a class method finds, when it is kept in `@post` and then only used through
+`attr_reader :post`; the result of a finder reached
 through another class's instance (`Finder.new(slug).call.destroy`); a scope reached through an association or given the
 person; `load_and_authorize_resource find_by:`, `rewhere`, Arel and `where.not`; a lookup whose columns come as a whole
 hash (`find_by(params.permit(:slug))`), or SQL text with the value written into it (that line is reported as SQL

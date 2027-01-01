@@ -162,12 +162,28 @@ def _scopes(fir):
 
 
 def _own_finder(project, expr, cls: str | None) -> bool:
-    """`find_by_slug(x)` called inside a model that writes that method itself: the lookup inside it is the one judged."""
+    """`find_by_slug(x)` called inside a model that writes that method itself: the lookup inside it is the one judged, when
+    it plainly runs with what the method is given (not in a block, which may not be followed)."""
     r = expr.receiver
     if not expr.name.startswith("find_by_") or not (r is None or r.kind == "self") or cls not in project.classes:
         return False
     m = project.find_method(cls, expr.name, singleton=True)
-    return m is not None and any(x.kind == "call" and x.name != expr.name and column_keys(x) for x in inner(m.body))
+    if m is None:
+        return False
+    blocks = {id(y) for x in inner(m.body) if x.kind == "call" and x.block is not None for y in inner(x.block.body)}
+    return any(x.kind == "call" and x.name != expr.name and id(x) not in blocks
+               and any(v.kind == "lvar" and str(v.value) in m.params for _, k in column_keys(x) for v in _parts(k))
+               for x in inner(m.body))
+
+
+def _parts(e) -> list:
+    """`e` and every expression inside it."""
+    out, todo = [], [e]
+    while todo:
+        x = todo.pop()
+        out.append(x)
+        todo += [y for y in (x.receiver, *x.args, *x.parts, *x.kwargs.values()) if y is not None]
+    return out
 
 
 def _sql_owned(judge, site) -> bool:
