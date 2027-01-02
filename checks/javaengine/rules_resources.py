@@ -1020,26 +1020,7 @@ def _compressed_size(body, n) -> bool:
         and sites.simple(body.type_of(n.get("obj"))) in ("MultipartFile", "Part")
 
 
-def _stops_on_count(body) -> bool:
-    """A loop that counts a variable up and throws or breaks when it passes a bound."""
-    for loop in sites.walk(body.m.body):
-        if loop.get("k") not in ("for", "foreach", "while", "do"):
-            continue
-        inside = list(sites.walk(loop.get("body")))
-        counted = {(n.get("e") or {}).get("id") for n in inside
-                   if n.get("k") == "unary" and (n.get("op") or "").endswith("++")} - {None}
-        for n in inside:
-            c = n.get("c") if n.get("k") == "if" else None
-            if isinstance(c, dict) and c.get("k") == "bin" and c.get("op") in (">", ">=") \
-                    and (c.get("l") or {}).get("id") in counted and sites.literal(c.get("r")) not in (0, -1) \
-                    and any(x.get("k") in ("throw", "break") for x in sites.walk(n.get("then"))):
-                return True
-    return False
-
-
 def _counts(body) -> bool:
-    if _stops_on_count(body):
-        return True
     for n in sites.walk(body.m.body):
         if n.get("k") == "bin" and n.get("op") in ("<", "<=", ">", ">="):
             a, b = n.get("l"), n.get("r")

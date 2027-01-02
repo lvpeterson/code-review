@@ -1336,13 +1336,6 @@ def _accept(model, rule: str, file: str, line: int, reason: str) -> None:
     model.cache.setdefault("config_accepted", {})[(rule, file.replace("\\", "/"), line)] = reason
 
 
-def _read_in_full(model, body) -> bool:
-    """Everything that can add a login to this chain is written here or in a project class."""
-    return not _opaque(body) and all(
-        s.args and model.index.resolve_type(body.type_of(s.args[0]) or "", body.f) is not None
-        for s in _enabled(body, *_FILTERS))
-
-
 def _csrf(model, routes) -> list:
     out = []
     logins: dict[int, object] = {}
@@ -1379,9 +1372,6 @@ def _csrf(model, routes) -> list:
         got = logins[id(body)] if proven else \
             ("medium", False, "the builder this is called on could not be identified")
         if got is None:
-            if _read_in_full(model, body):
-                _accept(model, "AUTH-003", s.file, _at(model, s.file, s.line, "csrf"),
-                        "the chain has no login a browser sends by itself (stateless or bearer token only)")
             continue
         severity, certain, why = got
         if not sure:
@@ -1707,8 +1697,18 @@ def _default_health_is_public(model, mod) -> bool:
         and not any(x in a for a in artifacts for x in _OTHER_SECURITY)
 
 
-def _accept_exposure(model, cv, reason: str) -> None:
-    if model.cache.get("config_profile") is None:
+_SWITCH_KEY = re.compile(r"management\.(server\.port|endpoints\.web\.exposure\.exclude(\[\d+\])?"
+                         r"|endpoints?\..*(enabled|enabledbydefault|access|access\.default|maxpermitted))")
+
+
+def _unsettled(config) -> bool:
+    """A path mapping moves an endpoint, or a placeholder decides what is switched off."""
+    return bool(config.keys("management.endpoints.web.path-mapping")) or any(
+        _SWITCH_KEY.fullmatch(k) and config.get(k) and not _value(config.get(k))[1] for k in config.keys("management"))
+
+
+def _accept_exposure(model, config, cv, reason: str) -> None:
+    if model.cache.get("config_profile") is None and not _unsettled(config):
         line = _anchor(model, cv)
         for at in (line, line - 1):         # nested YAML: the older check points at `exposure:`
             _accept(model, "AUTH-004", cv.file, at, reason)
@@ -1736,7 +1736,7 @@ def _actuator(model, routes) -> list:
         port, port_literal, port_cv = _setting(config, "management.server.port")
         if port == "-1":
             if cv is not None:
-                _accept_exposure(model, cv, "the settings switch off the management port")
+                _accept_exposure(model, config, cv, "the settings switch off the management port")
             continue
         separate = port_cv is not None and port != (_setting(config, "server.port")[0] or "8080")
         unread = [c for c in written if _value(c)[0] is None]
@@ -1758,7 +1758,7 @@ def _actuator(model, routes) -> list:
             values = _setting(config, "management.endpoint.env.show-values")[0] == "always" \
                 or _setting(config, "management.endpoint.configprops.show-values")[0] == "always"
             if not names and not unread and listed:
-                _accept_exposure(model, cv, "every sensitive endpoint it lists is switched off or excluded")
+                _accept_exposure(model, config, cv, "every sensitive endpoint it lists is switched off or excluded")
             if names or unread:
                 state = _worst(_access(model, mod, f"{base}/{n}") for n in names) if names else "unknown"
                 if state != "protected" or (values and {"env", "configprops"} & set(names)):
@@ -1786,7 +1786,7 @@ def _actuator(model, routes) -> list:
                     out.append(_finding("JAVA-CFG-003", severity, title, what + missing, cv.file,
                                         _anchor(model, cv), certain))
                 elif names and not unread and "shutdown" not in names and not separate and base_literal:
-                    _accept_exposure(model, cv, "the security configuration requires a login for the exposed "
+                    _accept_exposure(model, config, cv, "the security configuration requires a login for the exposed "
                                                 "endpoints; check which users may call them")
         shown_health = (cv is None or "*" in include or "health" in include or bool(unread)) \
             and not {"health", "*"} & set(_items(config, "management.endpoints.web.exposure.exclude")[0]) \

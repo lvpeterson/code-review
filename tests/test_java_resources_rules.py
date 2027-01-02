@@ -478,12 +478,12 @@ def test_res006_the_compressed_size_is_no_cap(tmp_path):
 
 
 
-def test_res006_entries_counted_under_a_short_name(tmp_path):
+def test_res006_entries_counted_under_a_short_name_are_still_review(tmp_path):
     files = java('@PostMapping("/u") public void u(MultipartFile f) throws Exception {'
                  ' ZipInputStream z = new ZipInputStream(f.getInputStream()); int n = 0;'
                  ' while (z.getNextEntry() != null) { n++; if (n > 100) { throw new IllegalStateException(); } } }',
                  head=UPLOAD)
-    assert not run(tmp_path, files, "JAVA-RES-006")
+    assert got(run(tmp_path, files, "JAVA-RES-006")) == [("JAVA-RES-006", "REVIEW")]
 
 
 @pytest.mark.parametrize("loop", [
@@ -493,6 +493,20 @@ def test_res006_a_counter_that_stops_nothing_is_no_cap(tmp_path, loop):
     files = java('@PostMapping("/u") public void u(MultipartFile f) throws Exception {'
                  ' ZipInputStream z = new ZipInputStream(f.getInputStream()); int n = 0; ' + loop + ' }'
                  ' void log() {}', head=UPLOAD)
+    assert got(run(tmp_path, files, "JAVA-RES-006")) == [("JAVA-RES-006", "REVIEW")]
+
+
+_UNZIP = "while (z.getNextEntry() != null) { z.transferTo(java.io.OutputStream.nullOutputStream()); }"
+
+
+@pytest.mark.parametrize("body", [
+    "int n = 0; for (String t : tags) { n++; if (n > 10) break; } " + _UNZIP,
+    "int n = 0; while (true) { try { " + _UNZIP + " break; }"
+    " catch (java.io.IOException e) { n++; if (n > 3) throw e; } }",
+    "while (z.getNextEntry() != null) { for (int i = 0; i < 20; i++) { if (i > 10) break; } }"])
+def test_res006_a_count_of_something_else_is_no_cap(tmp_path, body):
+    files = java('@PostMapping("/u") public void u(MultipartFile f, String[] tags) throws Exception {'
+                 ' ZipInputStream z = new ZipInputStream(f.getInputStream()); ' + body + ' }', head=UPLOAD)
     assert got(run(tmp_path, files, "JAVA-RES-006")) == [("JAVA-RES-006", "REVIEW")]
 
 

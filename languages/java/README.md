@@ -110,9 +110,8 @@ The older rules that remain:
   same-method-only check: a session established by a *different*
   `SecurityFilterChain`, or a token that ends up riding in on a cookie
   instead of a header, are both invisible to it. It is REVIEW, with the
-  reason in its text, where the engine read the same chain and found no login a
-  browser sends by itself (every added filter being a class of the project), or
-  the chain is not used in production.
+  reason in its text, where the code that turns CSRF off is not used in
+  production.
 - **AUTH-004/005** -- Actuator hygiene. AUTH-004 fires when
   `management.endpoints.web.exposure.include` names a sensitive endpoint
   (`env`, `heapdump`, `beans`, `configprops`, `shutdown`, `mappings`,
@@ -745,7 +744,8 @@ What can be missed or suppressed:
 - RES-004 does not report a value whose type is a number, id or enum. A restricted or unknown type is REVIEW.
   split, replaceAll and matches on a receiver of unknown type (other than a lambda parameter) are not checked.
 - CONSUME-001 follows a StringBuilder that took the value, not other containers.
-- Any comparison of a count or size silences RES-006, without proof that it stops the read.
+- Any comparison of a count or size silences RES-006, without proof that it stops the read. Counted entries
+  under a name that does not say so still give REVIEW.
 - Exponential patterns built from overlapping alternatives, such as (a|aa)+, are not detected.
 - Body limits set in Java code are not checked, and neither are unresolved placeholders.
 - A response returned to the client as JSON, or passed to another method first, is not followed.

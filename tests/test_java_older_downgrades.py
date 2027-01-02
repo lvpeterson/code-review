@@ -42,16 +42,55 @@ _BEARER = "\n    http.oauth2ResourceServer(o -> o.jwt(j -> {}));"
 _ALL_LOGIN = "\n    http.authorizeHttpRequests(a -> a.anyRequest().authenticated());\n    http.httpBasic(b -> {});"
 
 
-@pytest.mark.parametrize("body, annotation, words", [
-    (_STATELESS, "", "no login a browser sends by itself"),
-    (_STATELESS + _BEARER, "", "no login a browser sends by itself"),
-    ("http.csrf().disable();\n    http.formLogin(f -> {});", '@Profile("dev")\n', "not used in production"),
-])
-def test_csrf_the_engine_read_and_accepts_is_review(tmp_path, body, annotation, words):
-    result = _scan(tmp_path, {"src/main/java/com/example/Sec.java": _chain(body, annotation)})
+def test_csrf_not_used_in_production_is_review(tmp_path):
+    chain = _chain("http.csrf().disable();\n    http.formLogin(f -> {});", '@Profile("dev")\n')
+    result = _scan(tmp_path, {"src/main/java/com/example/Sec.java": chain})
     assert not [f for f in result.findings if f.check_id == "JAVA-CSRF-001"]
     old = _older(result, "AUTH-003")
-    assert old.confidence == "REVIEW" and words in old.description
+    assert old.confidence == "REVIEW" and "not used in production" in old.description
+
+
+@pytest.mark.parametrize("body", [_STATELESS, _STATELESS + _BEARER])
+def test_csrf_off_on_a_stateless_chain_stays_certain(tmp_path, body):
+    result = _scan(tmp_path, {"src/main/java/com/example/Sec.java": _chain(body)})
+    old = _older(result, "AUTH-003")
+    assert old.confidence is None and "no login a browser sends by itself" not in old.description
+
+
+def _java(name, text):
+    return {f"src/main/java/com/example/{name}.java":
+            "package com.example;\nimport jakarta.servlet.http.*;\nimport org.springframework.web.util.WebUtils;\n"
+            "import org.springframework.web.filter.OncePerRequestFilter;\n" + text + "\n"}
+
+
+_FILTER_BODY = ("protected void doFilterInternal(HttpServletRequest q, HttpServletResponse r, "
+                "jakarta.servlet.FilterChain c) throws java.io.IOException, jakarta.servlet.ServletException "
+                "{ %s c.doFilter(q, r); }")
+_COOKIE = 'WebUtils.getCookie(q, "token");'
+_ADD = "\n    http.addFilterBefore(new TokenFilter(), Object.class);"
+
+
+@pytest.mark.parametrize("body, classes", [
+    (_STATELESS + _ADD, [
+        ("Tokens", "public class Tokens { static Object read(HttpServletRequest q) { return " + _COOKIE[:-1] + "; } }"),
+        ("TokenFilter", "public class TokenFilter extends OncePerRequestFilter { "
+         + _FILTER_BODY % "Tokens.read(q);" + " }")]),
+    (_STATELESS + _ADD, [
+        ("BaseFilter", "public abstract class BaseFilter extends OncePerRequestFilter { "
+         "Object token(HttpServletRequest q) { return " + _COOKIE[:-1] + "; } }"),
+        ("TokenFilter", "public class TokenFilter extends BaseFilter { " + _FILTER_BODY % "token(q);" + " }")]),
+    (_STATELESS + _BEARER, [
+        ("Resolver", "@org.springframework.context.annotation.Configuration public class Resolver { "
+         "@org.springframework.context.annotation.Bean "
+         "org.springframework.security.oauth2.server.resource.web.BearerTokenResolver resolver() { "
+         'return q -> WebUtils.getCookie(q, "token").getValue(); } }')]),
+], ids=["helper", "superclass", "resolver bean"])
+def test_csrf_with_a_token_read_from_a_cookie_stays_certain(tmp_path, body, classes):
+    files = {"src/main/java/com/example/Sec.java": _chain(body)}
+    for name, text in classes:
+        files.update(_java(name, text))
+    old = _older(_scan(tmp_path, files), "AUTH-003")
+    assert old.confidence is None and "no login a browser sends by itself" not in old.description
 
 
 @pytest.mark.parametrize("body", [
@@ -75,6 +114,18 @@ def test_actuator_the_engine_read_and_accepts_is_review(tmp_path, config, body, 
     assert not [f for f in result.findings if f.check_id == "JAVA-CFG-003"]
     old = _older(result, "AUTH-004")
     assert old.confidence == "REVIEW" and words in old.description
+
+
+@pytest.mark.parametrize("config", [
+    "management.endpoints.web.exposure.include=env\nmanagement.endpoint.env.enabled=${ENV_ON:false}\n",
+    "management.endpoints.web.exposure.include=env\nmanagement.server.port=${MPORT:-1}\n",
+    "management.endpoints.web.exposure.include=env\nmanagement.endpoints.web.path-mapping.env=public/env\n",
+    "management.endpoints.web.exposure.include=env\nmanagement.endpoints.web.pathMapping.env=public/env\n",
+], ids=["endpoint placeholder", "port placeholder", "path mapping", "path mapping camel"])
+def test_actuator_not_settled_by_the_settings_is_not_downgraded(tmp_path, config):
+    result = _scan(tmp_path, {"src/main/java/com/example/Sec.java": _chain(_ALL_LOGIN),
+                              "src/main/resources/application.properties": config})
+    assert _older(result, "AUTH-004").confidence is None
 
 
 def test_actuator_in_nested_yaml_behind_a_login_is_review(tmp_path):
