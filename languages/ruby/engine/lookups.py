@@ -5,12 +5,31 @@ summarised) becomes a hit of kind "lookup", so it goes through method summaries 
 `rules_idor.py` judges the call itself; this module does not decide whether it is scoped."""
 from __future__ import annotations
 
+import re
+
 from checks.idor import _is_id_like
 from languages.ruby.engine.ir import Expr
 from languages.ruby.engine.taint_tables import HTTP_CALLS
 from languages.ruby.engine.taint_values import Flow, Origin
 
 LOOKUP = "lookup"
+COLUMN = "column:"          # label prefix of a lookup through another column (slug, name ..)
+_BY_COLUMN = frozenset("find_by find_by! where destroy_by delete_by find_or_create_by find_or_create_by! "
+                       "find_or_initialize_by find_sole_by".split())
+_SQL_TAKERS = frozenset("where find_by find_by! find_sole_by destroy_by delete_by".split())
+# only who was given such a value has it: the lookup is the check itself (a bare `code` is a coupon or a country)
+_SECRET = re.compile(r"(?:\w*_)?token|\w*_digest|api_key|secret|hashed_(?:\w+_)?(?:key|secret)|(?:\w*_)?token_hash"
+                     r"|otp(?:_\w+)?|passcode|(?:\w*_)?(?:invite|invitation|reset|verification|confirmation|activation"
+                     r"|unlock|recovery|backup|authorization|access|login|magic|security|secret|auth)_code")
+# a `code` is a secret when the model, the column or the parameter says what it is for
+_CODE_FOR = ("invit", "reset", "confirm", "verif", "activat", "otp", "login", "magic")
+_GOODS = ("coupon", "promo", "discount", "voucher", "gift", "product", "bonus", "card", "countr", "currenc")
+_JOINS = frozenset("joins left_joins left_outer_joins includes eager_load references from merge".split())
+# `slug = ? AND user_id = :u`, and nothing else
+_EQUAL = r"""\s*["`]?\w+["`]?\s*=\s*(?:\?|:\w+)\s*"""
+_ONLY_EQUALS = re.compile(rf"{_EQUAL}(?:\band\b{_EQUAL})*", re.I)
+_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+_LAST_KEY = re.compile(r"(?::|\")(\w+)\"?\]$")
 _POSITIONAL = frozenset("find find! get get! [] exists? find_sole with_pk with_pk! find_one destroy delete update "
                         "update!".split())
 _KEYED = frozenset("find_by find_by! where exists? destroy_by delete_by find_or_create_by find_or_create_by! "
@@ -64,6 +83,147 @@ def lookup_keys(e: Expr) -> list:
     return out
 
 
+def _sql_columns(e: Expr) -> list:
+    """`where("slug = ?", x)`, `where("lower(name) LIKE :n", n: x)`: [(column, the placeholder's number or name)]. Text
+    with the value written into it is SQL injection, reported as that."""
+    if e.kind != "str":
+        return []
+    text = re.sub(r"'%'\s*\|\||\|\|\s*'%'", " ", str(e.value))      # `'%' || ? || '%'`
+    for mark in ("(", ")", ".", ",", '"', "`"):
+        text = text.replace(mark, " ")
+    words = [w for w in text.replace("=", " = ").split() if w.lower() not in ("lower", "upper", "trim")]
+    out, number = [], -1
+    for i, w in enumerate(words):
+        if w == "?":
+            number += 1
+        elif len(w) < 2 or not w.startswith(":"):
+            continue
+        if i >= 2 and words[i - 1].lower() in ("=", "in", "like", "ilike") and words[i - 2].isidentifier() \
+                and words[i - 2].lower() != "not":
+            out.append((words[i - 2], number if w == "?" else w[1:]))
+    return out
+
+
+def _named(a: Expr) -> dict:
+    """The named values written in an array: `{s: x}`, or the bare pair `s: x`."""
+    if a.kind == "hash":
+        return a.kwargs
+    pair = a.kind == "other" and a.value == "pair" and len(a.args) == 2 and a.args[0].kind in ("sym", "str")
+    return {str(a.args[0].value).lstrip(":"): a.args[1]} if pair else {}
+
+
+def _sql_keys(positional: list, kwargs: dict) -> list:
+    """[(column, its value)] of SQL text with placeholders; a value of a placeholder that was not read goes to every
+    column that is no secret."""
+    if not positional:
+        return []
+    text, binds = positional[0], positional[1:]
+    if text.kind == "array" and text.args:
+        text, binds = text.args[0], [*text.args[1:], *binds]
+        kwargs = dict(kwargs)
+        for a in binds:
+            kwargs.update(_named(a))
+        binds = [a for a in binds if not _named(a)]
+    columns = _sql_columns(text)
+    out = []
+    for column, key in columns:
+        value = (binds[key] if key < len(binds) else None) if isinstance(key, int) else kwargs.get(key)
+        if value is not None:
+            out.append((column, value))
+    used = {key for _, key in columns}
+    spare = [v for i, v in enumerate(binds) if i not in used]
+    return out + [(c, v) for c, _ in out if not secret_column(c) for v in spare]
+
+
+def _arguments(e: Expr) -> tuple:
+    """(positional, keywords); a hash written as an argument counts as keywords."""
+    kwargs = dict(e.kwargs)
+    positional = []
+    for a in e.args:
+        if a.kind == "hash":
+            kwargs.update(a.kwargs)
+        else:
+            positional.append(a)
+    return positional, kwargs
+
+
+def _sql_text(e: Expr) -> str:
+    """The SQL text a condition call is given, "" when it is given none."""
+    positional, _ = _arguments(e)
+    if e.name not in _SQL_TAKERS or not positional:
+        return ""
+    text = positional[0]
+    if text.kind == "array" and text.args:
+        text = text.args[0]
+    return str(text.value) if text.kind == "str" else ""
+
+
+def _either(e: Expr) -> bool:
+    """SQL text with OR: a row may be picked without the secret column."""
+    return re.search(r"\bor\b", _sql_text(e), re.I) is not None
+
+
+def sql_equals(e: Expr) -> dict:
+    """{column: value} of SQL text that is nothing but `column = ?` parts joined by AND, about the model's own table."""
+    if not _ONLY_EQUALS.fullmatch(_sql_text(e)):
+        return {}
+    r = e.receiver
+    while r is not None and r.kind == "call":
+        if r.name in _JOINS:
+            return {}
+        r = r.receiver
+    return dict(_sql_keys(*_arguments(e)))
+
+
+def column_keys(e: Expr) -> list:
+    """[(the column, its expression)] when `e`, as written, may pick a record by something other than an id."""
+    name, r = e.name, e.receiver
+    by_name = name.startswith("find_by_") and name != "find_by_sql"
+    if e.kind != "call" or not (by_name or name in _BY_COLUMN) \
+            or r is not None and r.kind == "call" and r.receiver is None and r.name in _REQUEST_ROOTS:
+        return []
+    positional, kwargs = _arguments(e)
+    if by_name:
+        out = list(zip(name[len("find_by_"):].rstrip("!").split("_and_"), positional))
+    else:
+        out = [(k.lstrip(":").strip("\"'"), v) for k, v in kwargs.items()]
+        if name in _SQL_TAKERS:
+            out = _sql_keys(positional, kwargs) or out
+    return [(k, v) for k, v in out if not _is_id_like(k)]
+
+
+def secret_column(name: str) -> bool:
+    return _SECRET.fullmatch(name) is not None
+
+
+def _says(text: str) -> bool:
+    """`InvitationRequest`, `reset_code`; not the state a thing is in (`ActivatedCoupon`, `confirmed`)."""
+    words = [w.lower() for w in _WORD.findall(text)]
+    return any(w.startswith(_CODE_FOR) and not w.endswith("ed") for w in words)
+
+
+def _proves(ev, e: Expr, column: str, x: Expr, values: dict) -> bool:
+    """The visitor fills a column that only its holder knows."""
+    code = column == "code" or column.endswith("_code")
+    if not (code or secret_column(column)):
+        return False
+    flows = _flows(ev, e, x, values)
+    if not flows or secret_column(column):
+        return bool(flows)
+    r, root = e.receiver, chain_root(e.receiver)
+    # a scope between the model and the lookup (`Coupon.activated`) says nothing about the code
+    model = str(root.value) if root is not None and root.kind == "const" else \
+        r.name if r is not None and r.kind == "call" else ev.frame.cls or "" if r is None or r.kind == "self" else ""
+    keys = [(_LAST_KEY.search(o.detail) or (None, o.detail))[1] for o in flows]
+    names = [column, model, *keys]
+    chain = list(names)
+    while r is not None and r.kind == "call":
+        chain.append(r.name)
+        r = r.receiver
+    goods = any(w.lower().startswith(_GOODS) for name in chain for w in _WORD.findall(name))
+    return not goods and any(map(_says, names))
+
+
 def chain_root(e: Expr | None) -> Expr | None:
     while e is not None and e.kind == "call" and e.receiver is not None:
         e = e.receiver
@@ -98,9 +258,9 @@ def _of_records(ev, e: Expr, recv) -> bool:
 
 
 def record(ev, e: Expr, recv, args: list, kwargs: dict) -> None:
-    """Add a hit for each request value `e` uses as the id of a lookup."""
-    keys = lookup_keys(e)
-    if not keys or not _of_records(ev, e, recv):
+    """Add a hit for each request value `e` uses to pick a record: by an id, else through another column."""
+    keys, columns = lookup_keys(e), column_keys(e)
+    if not (keys or columns) or not _of_records(ev, e, recv):
         return
     if e.block is not None and e.name in ("find", "find!"):
         return
@@ -110,17 +270,41 @@ def record(ev, e: Expr, recv, args: list, kwargs: dict) -> None:
     for i, a in enumerate(e.args):
         if a.kind == "hash":
             values.update({id(x): args[i].fields.get(k.lstrip(":")) for k, x in a.kwargs.items()})
-    label = f"{e.name}"
+        elif columns and a.kind == "array" and a.args and a.args[0].kind == "str":
+            for x in a.args[1:]:        # `where(["slug = ?", x])`, `["slug = :s", {s: x}]`
+                values.update({id(y): ev.expr(y) for y in (_named(x).values() if _named(x) else [x])})
+    found: list = []
     for _, x in keys:
-        v = values.get(id(x))
-        flows = {} if v is None else {o: f for o, f in v.flows.items() if o.kind in ("source", "param", "ivar")}
-        if not flows:       # a route requirement or a check made the key harmless for sinks, not for ownership
-            direct = _param_read(x)
-            if direct:
-                flows = {Origin("source", direct, ev.frame.file, e.line): Flow()}
-        for origin, flow in flows.items():
-            if not any(s in origin.detail for s in _SEALED):
-                ev.add_hit(LOOKUP, label, ev.frame.file, e.line, origin, flow, flow.weak, "")
+        found += _request_values(ev, e, x, values)
+    label = e.name
+    if not found:
+        # a secret only its holder has, filled by the visitor, is the check
+        if not _either(e) and any(_proves(ev, e, k, x, values) for k, x in columns):
+            return
+        label = COLUMN + e.name
+        for _, x in columns:
+            found += _request_values(ev, e, x, values)
+    for origin, flow in found:
+        key = (LOOKUP, ev.frame.file, e.line, origin)
+        old = ev.hits.get(key)
+        if old is not None and old.label.startswith(COLUMN) and not label.startswith(COLUMN):
+            del ev.hits[key]        # the id lookup on the same line is the one to keep
+        ev.add_hit(LOOKUP, label, ev.frame.file, e.line, origin, flow, flow.weak, "")
+
+
+def _request_values(ev, e: Expr, x: Expr, values: dict) -> list:
+    """[(origin, flow)] of the request data, or of a method's input, in the key expression `x`."""
+    return [(o, f) for o, f in _flows(ev, e, x, values).items() if not any(s in o.detail for s in _SEALED)]
+
+
+def _flows(ev, e: Expr, x: Expr, values: dict) -> dict:
+    v = values.get(id(x))
+    flows = {} if v is None else {o: f for o, f in v.flows.items() if o.kind in ("source", "param", "ivar")}
+    if not flows:       # a route requirement or a check made the key harmless for sinks, not for ownership
+        direct = _param_read(x)
+        if direct:
+            flows = {Origin("source", direct, ev.frame.file, e.line): Flow()}
+    return flows
 
 
 def _param_read(x: Expr) -> str:

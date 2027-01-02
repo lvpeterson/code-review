@@ -1,4 +1,22 @@
 {
+ "credit": {
+  "see": "CREDITS.md",
+  "note": "Entries were selected and changed; each row links to the original.",
+  "parts": {
+   "modules": {
+    "source": "Go vulnerability database (https://pkg.go.dev/vuln/)",
+    "licence": "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)"
+   },
+   "go_releases": {
+    "source": "Go release history (https://go.dev/doc/devel/release)",
+    "licence": "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)"
+   },
+   "unmaintained": {
+    "source": "the projects' own pages (URL in each row)",
+    "licence": "not checked; notes in our own words"
+   }
+  }
+ },
  "as_of": "2026-12-20",
  "modules": [
   {

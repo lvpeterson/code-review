@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from languages.ruby.engine import exposures
 from languages.ruby.engine.ir import Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.records import looks_like
 from languages.ruby.engine.sinks import SinkCtx, _is_model
@@ -163,6 +164,7 @@ class Members:
         self.delegates: dict = {}       # name -> (target, method name, file, line)
         self.made: set = set()          # names from `define_method`: never certain
         self.declared: set = set()      # names from macros that make no method here
+        self.exposed: set = set()       # names from decent_exposure's `expose`
         self.module_function = False
 
 
@@ -225,6 +227,7 @@ class Resolver:
                         if meth.name not in m.inst:
                             m.inst[meth.name] = [meth]
                 for d in info.defs:
+                    exposures.define(self.project, m, cls, d)
                     self._macros(m, cls, d.file, d.body + d.concern_included)
                     s = _STRUCT.match(d.superclass or "")
                     if s:

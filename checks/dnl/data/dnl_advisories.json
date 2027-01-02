@@ -1,4 +1,22 @@
 {
+ "credit": {
+  "see": "CREDITS.md",
+  "note": "Entries were selected and changed; each row links to the original.",
+  "parts": {
+   "nuget": {
+    "source": "GitHub Advisory Database (https://github.com/advisories)",
+    "licence": "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)"
+   },
+   "js": {
+    "source": "GitHub Advisory Database (https://github.com/advisories)",
+    "licence": "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)"
+   },
+   "eol": {
+    "source": "Microsoft, .NET support policy (URL in each row)",
+    "licence": "not stated on that page"
+   }
+  }
+ },
  "nuget": [
   {
    "id": "Newtonsoft.Json",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
+from languages.ruby.engine import exposures
 from languages.ruby.engine.ir import Expr
 from languages.ruby.engine import lookups
 from languages.ruby.engine.rejects import framework_call, harmless, library
@@ -30,7 +31,7 @@ CONTENT = "__content_"
 # calls whose result is thrown away and that are no check of what they are given
 _NO_CHECK = frozenset(("__rb_body __rb_body_unsure puts print p pp log debug info warn error fatal render redirect_to "
                        "redirect head halt body raise fail send_file send_data respond_to create create! save save! "
-                       "update update! insert perform_later perform_async deliver_later deliver_now set_header "
+                       "update update! insert __devise_redirect__ perform_later perform_async deliver_later deliver_now set_header "
                        "expires_in fresh_when stale? content_type status headers URI String Array Hash format sprintf __rb_out __rb_raw content_for provide").split())
 _VALIDATOR = re.compile(r"(validate|check|verify|assert|ensure|authorize|sanitize|restrict)")
 
@@ -392,6 +393,7 @@ class Calls(Results):
         result = self.frame.call(self.frame, e, recv, args, kwargs, self.env)
         if result is None:
             return None
+        result = exposures.doubted(self.frame.project, result)
         self.checked |= result.checked
         for h in result.hits:
             self.add_hit(h.kind, h.label, h.file, h.line, h.origin, h.flow, h.review, h.why)
@@ -534,7 +536,7 @@ class Calls(Results):
             ret = result.ret
             if result.yields and block_value is not None:
                 ret = merge(ret, block_value)
-            if not result.certain:      # it may as well be a call nothing is known about
+            if not result.certain and not result.read:  # it may as well be a call nothing is known about
                 ret = merge(ret, weaken(self.unresolved(e, recv, args, kwargs, keys, block_value)))
                 ret = self.kept_rows(e, recv, args, ret, block_value)
             return self.current(e, ret)

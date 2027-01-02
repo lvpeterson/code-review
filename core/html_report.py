@@ -7,6 +7,7 @@ needs to open straight from disk, including on an air-gapped machine.
 """
 from __future__ import annotations
 
+import contextvars
 import functools
 import hashlib
 import html
@@ -27,6 +28,7 @@ from core.owasp_isr import ISR_TITLES, isr_code
 from core.owasp_web import TITLES as OWASP_TITLES
 from core.paths import extract_path_param_names
 from core.sarif_report import build_sarif
+from core.secret_masking import Masker
 from core.snippet_secrets import has_credentials, setup_py_hidden
 from core.unknown_auth import count_text, from_tests, route_text, summary_lines
 
@@ -64,8 +66,28 @@ def _get_lexer(language: str, filename: str):
     return get_lexer_by_name("text", stripnl=False)
 
 
-def _esc(value: object) -> str:
+_MASKER: contextvars.ContextVar = contextvars.ContextVar("masker", default=None)   # of the report being rendered
+
+
+def _masker() -> Masker:
+    return _MASKER.get() or Masker()
+
+
+def _esc(value: object, words=()) -> str:
+    """Text for the page, with its secrets hidden."""
+    return html.escape(_masker().text(str(value), words), quote=True)
+
+
+def _esc_name(value: object) -> str:
+    """A file name, or a link to a file: shown as it is."""
     return html.escape(str(value), quote=True)
+
+
+def _shown_lines(target_path: Path, file_rel: str, numbered: list) -> list:
+    """Numbered lines of a file, with their secrets hidden before they are highlighted."""
+    path = target_path / file_rel
+    masked = _masker().lines(path, file_rel, _file_lines(path), numbered[0][0], numbered[-1][0])
+    return [(n, text) for (n, _), text in zip(numbered, masked)]
 
 
 def _worst_severity(findings: list[Finding]) -> str:
@@ -160,15 +182,15 @@ def _render_code_block(target_path: Path, route: Route, language: str) -> str:
 
     header = f"""
     <div class="code-header">
-      <span class="code-path">{_esc(source_file)}:{route.line}</span>
-      <a class="ide-link" href="{_esc(ide_link)}">open in editor &rarr;</a>
+      <span class="code-path">{_esc_name(source_file)}:{route.line}</span>
+      <a class="ide-link" href="{_esc_name(ide_link)}">open in editor &rarr;</a>
     </div>"""
 
     if error:
-        return header + f'<p class="code-error">{_esc(error)}</p>'
+        return header + f'<p class="code-error">{_esc_name(error)}</p>'
     note = '<p class="code-note">handler body not automatically resolved -- showing the registration line only.</p>' if unresolved else ""
 
-    code_text = "\n".join(text for _, text in numbered_lines)
+    code_text = "\n".join(text for _, text in _shown_lines(target_path, source_file, numbered_lines))
     hl_lines = [route.line - start + 1] if start <= route.line <= end else []
     formatter = HtmlFormatter(
         style=_PYGMENTS_STYLE,
@@ -205,15 +227,15 @@ def _render_entry_point_code_block(target_path: Path, entry_point: EntryPoint, l
 
     header = f"""
     <div class="code-header">
-      <span class="code-path">{_esc(source_file)}:{entry_point.line}</span>
-      <a class="ide-link" href="{_esc(ide_link)}">open in editor &rarr;</a>
+      <span class="code-path">{_esc_name(source_file)}:{entry_point.line}</span>
+      <a class="ide-link" href="{_esc_name(ide_link)}">open in editor &rarr;</a>
     </div>"""
 
     if error:
-        return header + f'<p class="code-error">{_esc(error)}</p>'
+        return header + f'<p class="code-error">{_esc_name(error)}</p>'
     note = '<p class="code-note">handler body not automatically resolved -- showing the registration line only.</p>' if unresolved else ""
 
-    code_text = "\n".join(text for _, text in numbered_lines)
+    code_text = "\n".join(text for _, text in _shown_lines(target_path, source_file, numbered_lines))
     hl_lines = [entry_point.line - start + 1] if start <= entry_point.line <= end else []
     formatter = HtmlFormatter(
         style=_PYGMENTS_STYLE,
@@ -227,12 +249,13 @@ def _render_entry_point_code_block(target_path: Path, entry_point: EntryPoint, l
 
 
 def _render_finding(finding: Finding) -> str:
+    words = _masker().words(finding.file, finding.line)
     return f"""
     <div class="finding sev-{_esc(finding.severity)}">
       <span class="finding-tag">{_esc(finding.check_id)}</span>
       <span class="finding-sev">{_esc(_SEVERITY_LABEL.get(finding.severity, finding.severity))}</span>
-      <p class="finding-title">{_esc(finding.title)}</p>
-      <p class="finding-desc">{_esc(finding.description)}</p>
+      <p class="finding-title">{_esc(finding.title, words)}</p>
+      <p class="finding-desc">{_esc(finding.description, words)}</p>
     </div>"""
 
 
@@ -325,7 +348,10 @@ def _render_validation_note(route: Route) -> str:
 
 
 def _route_search_blob(route: Route) -> str:
-    return _esc(" ".join([route.path, route.handler_name, route.file, " ".join(route.methods)]).lower())
+    # masked before it is lowered; the file name stays as it is, so it can be searched for
+    masker = _masker()
+    parts = [masker.text(route.path), masker.text(route.handler_name), route.file, " ".join(route.methods)]
+    return _esc_name(" ".join(parts).lower())
 
 
 _TEST_BADGE = '<span class="badge" title="Only test code makes this route">from test code</span>'
@@ -348,7 +374,7 @@ def _render_route(route: Route, findings: list[Finding], target_path: Path, lang
     code_html = _render_code_block(target_path, route, language)
 
     return f"""
-      <details class="route-card sev-{worst}" data-severity="{worst}" data-methods="{_esc(methods_attr)}" data-file="{_esc(route.file)}"{test_attr} data-search="{_route_search_blob(route)}">
+      <details class="route-card sev-{worst}" data-severity="{worst}" data-methods="{_esc(methods_attr)}" data-file="{_esc_name(route.file)}"{test_attr} data-search="{_route_search_blob(route)}">
         <summary>
           <input type="checkbox" class="review-toggle" data-item-id="{_esc(route_id)}" title="Mark reviewed" aria-label="Mark this route reviewed">
           <span class="methods">{method_badges}</span>
@@ -394,15 +420,15 @@ def _render_group(result: ScanResult, target_path: Path, route_ids: itertools.co
         )
         sev = version_finding.severity if version_finding else "info"
         version_html = (
-            f'<a class="version-badge sev-{_esc(sev)}" href="{_esc(ide_link)}" '
-            f'title="{_esc(vdescription)} ({_esc(vfile)}:{vline})">'
+            f'<a class="version-badge sev-{_esc(sev)}" href="{_esc_name(ide_link)}" '
+            f'title="{_esc(vdescription)} ({_esc_name(vfile)}:{vline})">'
             f'{_esc(result.framework_version_label)} {_esc(result.framework_version)}</a>'
         )
 
     gaps_html = ""
     if result.analysis_gaps:
         items = "".join(
-            f"<li>{_esc(gfile)}:{gline} -- {_esc(greason)}</li>" for gfile, gline, greason in result.analysis_gaps
+            f"<li>{_esc_name(gfile)}:{gline} -- {_esc(greason)}</li>" for gfile, gline, greason in result.analysis_gaps
         )
         gaps_html = (
             f'<details class="analysis-gaps"><summary>Analysis gaps ({len(result.analysis_gaps)})</summary>'
@@ -475,7 +501,11 @@ def _render_finding_snippet(finding: Finding, target_path: Path, language: str) 
     if error or not numbered_lines:
         return ""
     first = numbered_lines[0][0]
-    numbered_lines = _without_secrets(target_path, finding.file, numbered_lines)
+    # which lines are replaced is told from the file as it is; the others are shown masked
+    kept = _without_secrets(target_path, finding.file, numbered_lines)
+    masked = _shown_lines(target_path, finding.file, numbered_lines)
+    numbered_lines = [shown if text == raw else (n, text)
+                      for (n, raw), (_, text), shown in zip(numbered_lines, kept, masked)]
     code_text = "\n".join(text for _, text in numbered_lines)
     formatter = HtmlFormatter(
         style=_PYGMENTS_STYLE,
@@ -505,6 +535,7 @@ def _render_standalone_finding(finding: Finding, target_path: Path, item_id: str
     cards already do matters here too.
     """
     ide_link = _vscode_uri(target_path, finding.file, finding.line)
+    words = _masker().words(finding.file, finding.line)
     review_badge = (
         '<span class="finding-confidence" title="The check itself can\'t decide this one -- needs manual verification">review</span>'
         if finding.confidence == "REVIEW" else ""
@@ -527,10 +558,10 @@ def _render_standalone_finding(finding: Finding, target_path: Path, item_id: str
         {isr_badge}
         {owasp_badges}
         {review_badge}
-        <a class="ide-link finding-loc" href="{_esc(ide_link)}">{_esc(finding.file)}:{finding.line} &rarr;</a>
+        <a class="ide-link finding-loc" href="{_esc_name(ide_link)}">{_esc_name(finding.file)}:{finding.line} &rarr;</a>
       </div>
-      <p class="finding-title">{_esc(finding.title)}</p>
-      <p class="finding-desc">{_esc(finding.description)}</p>
+      <p class="finding-title">{_esc(finding.title, words)}</p>
+      <p class="finding-desc">{_esc(finding.description, words)}</p>
       {_render_finding_snippet(finding, target_path, language)}
     </div>"""
 
@@ -612,13 +643,14 @@ def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_pa
         status_sev = "clean"
         status_text = "covered"
 
+    words = _masker().words(auth_finding.file, auth_finding.line) if auth_finding is not None else ()
     return f"""
       <tr class="auth-row sev-{_esc(status_sev)}" data-severity="{_esc(status_sev)}" data-search="{_route_search_blob(route)}">
         <td>{methods_badges}</td>
         <td class="path">{_esc(route.path)}</td>
         <td class="handler">{_esc(route.handler_name)}</td>
-        <td class="auth-status sev-{_esc(status_sev)}">{_esc(status_text)}</td>
-        <td><a class="ide-link" href="{_esc(ide_link)}">{_esc(route.file)}:{route.line} &rarr;</a></td>
+        <td class="auth-status sev-{_esc(status_sev)}">{_esc(status_text, words)}</td>
+        <td><a class="ide-link" href="{_esc_name(ide_link)}">{_esc_name(route.file)}:{route.line} &rarr;</a></td>
       </tr>"""
 
 
@@ -648,7 +680,7 @@ def _render_auth_tab(results: list[ScanResult], target_path: Path, item_ids: ite
         ide_link = _vscode_uri(target_path, gfile, gline)
         global_auth_html += f"""
       <p class="group-note global-auth-note">
-        Global auth mechanism detected: <a class="ide-link" href="{_esc(ide_link)}">{_esc(gfile)}:{gline}</a>
+        Global auth mechanism detected: <a class="ide-link" href="{_esc_name(ide_link)}">{_esc_name(gfile)}:{gline}</a>
         &mdash; {_esc(gdescription)}.
       </p>"""
 
@@ -965,7 +997,8 @@ def _render_entry_point(
         or '<p class="no-findings">No dangerous-sink finding directly inside this method (a sink reached through a helper method it calls wouldn\'t show up here -- see the note below).</p>'
     )
     code_html = _render_entry_point_code_block(target_path, entry_point, language)
-    search_blob = _esc(f"{entry_point.kind} {entry_point.detail} {entry_point.handler_name} {entry_point.file}".lower())
+    masked = _masker().text(f"{entry_point.kind} {entry_point.detail} {entry_point.handler_name}")
+    search_blob = _esc_name(f"{masked} {entry_point.file}".lower())
 
     return f"""
       <details class="entry-point-card sev-{worst}" data-severity="{worst}" data-search="{search_blob}">
@@ -1014,9 +1047,82 @@ def _render_entry_points_tab(results: list[ScanResult], target_path: Path, item_
     </section>"""
 
 
+def _learn_secrets(masker: Masker, results: list[ScanResult], target_path: Path) -> None:
+    """Makes every secret of the report known before any of it is rendered, so that the order does not matter."""
+    def lines_of(file_rel: str):
+        try:
+            return target_path / file_rel, _file_lines(target_path / file_rel)
+        except OSError:
+            return None, None
+
+    for result in results:                   # what the report names as a route stays readable elsewhere
+        for item in [*result.routes, *result.entry_points]:
+            names = [getattr(item, "path", ""), item.handler_name, *getattr(item, "methods", ())]
+            masker.public.update(str(name).lower() for name in names if name)
+    for result in results:
+        for finding in result.findings:
+            path, lines = lines_of(finding.file)
+            if lines is None:
+                continue
+            masker.learn_statement(path, finding, lines)
+            masker.learn(path, finding.file, lines, finding.line - _SNIPPET_CONTEXT_LINES,
+                         finding.line + _SNIPPET_CONTEXT_LINES)
+        for item in [*result.routes, *result.entry_points]:
+            file_rel = getattr(item, "source_file", None) or item.file
+            path, lines = lines_of(file_rel)
+            if lines is None:
+                continue
+            start, end = item.source_start_line, item.source_end_line
+            if start is None or end is None:
+                start = end = item.line
+            masker.learn(path, file_rel, lines, start, end)
+    masker.resolve()
+
+
+def _masked_sarif(sarif: dict, masker: Masker) -> dict:
+    """The SARIF dict of the download button with every text masked, as a copy. Ids, links and file names stay."""
+    by_rule: dict = {}                       # a rule's text is that of one of its results
+    for run in sarif["runs"]:
+        for result in run["results"]:
+            by_rule.setdefault(result["ruleId"], set()).update(_words_at(result, masker))
+    return _masked(sarif, masker, by_rule)
+
+
+def _words_at(result: dict, masker: Masker) -> set:
+    place = result["locations"][0]["physicalLocation"]
+    uri, line = place["artifactLocation"]["uri"], place["region"]["startLine"]
+    return set(masker.words(uri, line) or masker.words(uri.replace("/", "\\"), line))
+
+
+def _masked(value, masker: Masker, by_rule: dict, words=()):
+    if isinstance(value, str):
+        return masker.text(value, words)
+    if isinstance(value, list):
+        return [_masked(item, masker, by_rule, words) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if "locations" in value:
+        words = _words_at(value, masker)
+    elif "shortDescription" in value:
+        words = by_rule.get(value["id"], ())
+    return {key: item if key in ("uri", "ruleId", "$schema", "file") else _masked(item, masker, by_rule, words)
+            for key, item in value.items()}
+
+
 def render_html(results: list[ScanResult], target_path: Path) -> str:
     _file_lines.cache_clear()
     _hidden_lines.cache_clear()
+    masker = Masker()
+    token = _MASKER.set(masker)
+    try:
+        _learn_secrets(masker, results, target_path)
+        return _render_page(results, target_path)
+    finally:
+        _MASKER.reset(token)
+        _file_lines.cache_clear()
+
+
+def _render_page(results: list[ScanResult], target_path: Path) -> str:
     all_findings = [f for r in results for f in r.findings]
     all_routes = [rt for r in results for rt in r.routes]
     # Scoped to findings that actually attach to a route card -- the
@@ -1103,14 +1209,14 @@ def render_html(results: list[ScanResult], target_path: Path) -> str:
     # (route cards) and AUTH-* project-wide findings already have their own
     # reviewed checkboxes in the Auth tab -- neither belongs in this export.
     sarif_json = json.dumps(
-        build_sarif(results, route_none_only=True, exclude_auth=True)
+        _masked_sarif(build_sarif(results, route_none_only=True, exclude_auth=True), _masker())
     ).replace("</script", "<\\/script")
 
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Appsec review -- {_esc(target_path.name)}</title>
+<title>Appsec review -- {_esc_name(target_path.name)}</title>
 <style>
 {HtmlFormatter(style=_PYGMENTS_STYLE).get_style_defs(".highlight")}
 {_CSS}
@@ -1125,7 +1231,7 @@ def render_html(results: list[ScanResult], target_path: Path) -> str:
       <span class="brand-mark">&sect;</span>
       <div>
         <h1>Appsec Review</h1>
-        <p class="meta">{_esc(target_path.name)} &middot; generated {generated_at} &middot; {len(all_routes)} route{"s" if len(all_routes) != 1 else ""}{count_text(all_routes)}</p>
+        <p class="meta">{_esc_name(target_path.name)} &middot; generated {generated_at} &middot; {len(all_routes)} route{"s" if len(all_routes) != 1 else ""}{count_text(all_routes)}</p>
       </div>
     </div>
     <div class="topbar-actions">
