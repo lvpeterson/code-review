@@ -109,16 +109,11 @@ The older rules that remain:
   apply. Still flagged (never silently dropped) even then, since this is a
   same-method-only check: a session established by a *different*
   `SecurityFilterChain`, or a token that ends up riding in on a cookie
-  instead of a header, are both invisible to it. It is REVIEW, with the
-  reason in its text, where the code that turns CSRF off is not used in
-  production.
+  instead of a header, are both invisible to it.
 - **AUTH-004/005** -- Actuator hygiene. AUTH-004 fires when
   `management.endpoints.web.exposure.include` names a sensitive endpoint
   (`env`, `heapdump`, `beans`, `configprops`, `shutdown`, `mappings`,
-  `threaddump`, `httptrace`, `loggers`, or `*`). AUTH-004 is REVIEW where the
-  engine read the same setting and every such endpoint needs a login, is
-  switched off or excluded, or the management port is off. It stays certain where a
-  placeholder decides one of these, or a path mapping is set. AUTH-005 fires when a
+  `threaddump`, `httptrace`, `loggers`, or `*`). AUTH-005 fires when a
   regex reading of the `SecurityFilterChain` matcher rules resolves the
   Actuator's *actual* base path (`management.endpoints.web.base-path`,
   defaulting to `/actuator`) to `permitAll()`.

@@ -137,15 +137,6 @@ def _covered(old: Finding, engine: list[Finding]) -> bool:
                and _RANK.get(f.severity, 0) >= _RANK.get(old.severity, 0) for f in engine)
 
 
-def _not_certain(findings: list[Finding], accepted: dict) -> None:
-    """A certain older finding on a line the engine read and found no problem with is REVIEW, never dropped."""
-    for f in findings:
-        reason = accepted.get(_place(f.check_id, f))
-        if reason and f.confidence is None:
-            f.confidence = "REVIEW"
-            f.description += f" Review: the newer check read this and reports nothing, because {reason}."
-
-
 def _carry(findings: list[Finding], matcher: _Matcher, engine: list[Finding]) -> list[Finding]:
     reported: dict = {}
     for f in engine:
@@ -187,9 +178,7 @@ class SpringCombinedAnalyzer(engine_analyzers.SpringEngineAnalyzer):
         token = spring_analyzer.unread_files.set(unread)
         try:
             old = spring_analyzer.SpringAnalyzer(self.target_path).analyze()
-            kept = _carry(old.findings, _Matcher(self.model, routes), reported)
-            _not_certain(kept, self.model.cache.get("config_accepted", {}))
-            result.findings += kept
+            result.findings += _carry(old.findings, _Matcher(self.model, routes), reported)
             result.framework_version = old.framework_version
             result.framework_version_label = old.framework_version_label
             result.framework_version_source = old.framework_version_source
