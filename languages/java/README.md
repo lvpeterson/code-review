@@ -117,7 +117,8 @@ The older rules that remain:
   (`env`, `heapdump`, `beans`, `configprops`, `shutdown`, `mappings`,
   `threaddump`, `httptrace`, `loggers`, or `*`). AUTH-004 is REVIEW where the
   engine read the same setting and every such endpoint needs a login, is
-  switched off or excluded, or the management port is off. AUTH-005 fires when a
+  switched off or excluded, or the management port is off. It stays certain where a
+  placeholder decides one of these, or a path mapping is set. AUTH-005 fires when a
   regex reading of the `SecurityFilterChain` matcher rules resolves the
   Actuator's *actual* base path (`management.endpoints.web.base-path`,
   defaulting to `/actuator`) to `permitAll()`.

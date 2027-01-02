@@ -44,9 +44,29 @@ CC BY 4.0 is the [Creative Commons Attribution 4.0 International licence](https:
 | `eol`: `rails` | [Ruby on Rails maintenance policy](https://rubyonrails.org/maintenance) | not stated on that page | Dates only |
 | `eol`: `ruby` | [Ruby maintenance branches](https://www.ruby-lang.org/en/downloads/branches/) | not stated on that page | Dates only |
 
+## Java: `checks/javaengine/data/java_advisories.json`
+
+| Part | Source | Licence | What was changed |
+|---|---|---|---|
+| `advisories` | [GitHub Advisory Database](https://github.com/advisories), read from the Maven export of [OSV](https://osv.dev/) | CC BY 4.0 ([licence file](https://github.com/github/advisory-database/blob/main/LICENSE.md)) | A selection of packages and fields; ranges converted to this tool's notation; summaries shortened |
+
+## Java: `checks/javaengine/data/java_boot_versions.json`
+
+| Part | Source | Licence | What was changed |
+|---|---|---|---|
+| versions | The `spring-boot-dependencies` files of [Spring Boot](https://repo1.maven.org/maven2/org/springframework/boot/spring-boot-dependencies/) | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) | Versions of selected packages only, as a table |
+
+## Java: `checks/javaengine/data/java_eol.json`
+
+| Part | Source | Licence | What was changed |
+|---|---|---|---|
+| `products` (end-of-support dates) | [endoflife.date](https://endoflife.date/), page linked in each row | not checked | Dates only |
+
 ## Adding or refreshing data
 
-These files are updated by hand; there is no refresh program. Each one starts with a `credit` entry holding the same
-source, licence and change note. Keep it when rows are added, and add a source here and there when a row comes from a new one.
-`tests/test_data_credits.py` fails when a credit is missing. For a new data file, add a section above in the
+These files are updated by hand, except the first two Java files: `tools/refresh_java_advisories.py` and
+`tools/refresh_java_boot_versions.py` build them from files already on the computer and write source, licence and changes
+at the top. In Java's dates each row names its page. Every other file starts with a `credit` entry holding the same
+source, licence and change note. Keep it when rows are added, and add a source here and there when a row comes from a
+new one. `tests/test_data_credits.py` fails when a credit is missing. For a new data file, add a section above in the
 same layout and a line to `FILES` in that test.
