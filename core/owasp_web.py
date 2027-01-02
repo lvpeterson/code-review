@@ -426,8 +426,19 @@ _grp(["PHP-012"], _INTEGRITY, "API10", "always")
 
 # JavaScript / TypeScript engine (checks/jsengine, languages/javascript).
 _add(["JS-AUTHZ-001", "JS-AUTHZ-002"], "A01", "A01", "API5")
+_add(["JS-AUTHZ-004"], "A01", "A01", "API1")                  # a record named by the request (IDOR-001)
+_add(["JS-AUTHZ-005", "JS-AUTHZ-006"], "A06", "A04", "API3")  # mass assignment and exposed fields, as MASS-001
 _add(["JS-CFG-001"], "A02", "A05", "API8")
+_add(["JS-INJ-001", "JS-INJ-002", "JS-INJ-003", "JS-INJ-004", "JS-INJ-005", "JS-INJ-007"], "A05", "A03", "API8")
 _add(["JS-NODE-001"], "A01", "A01", "API9", "always")
+_add(["JS-INJ-006"], "A05", "A03", "API8")
+_add(["JS-PATH-001", "JS-REDIR-001"], "A01", "A01", None)
+_add(["JS-SSRF-001"], "A01", "A10", "API7", "always")
+_add(["JS-XSS-001", "JS-XSS-002"], "A05", "A03", None)
+_add(["JS-LOG-001"], "A09", "A09", None)
+_add(["JS-PROTO-001", "JS-DESER-001"], "A08", "A08", None)
+_add(["JS-RES-004"], "A06", "A04", "API4")
+_add(["JS-XXE-001"], "A02", "A05", "API8")
 
 # Ruby (languages/ruby)
 _add(["RB-AUTHN-001", "RB-AUTHN-002", "RB-AUTHZ-001", "RB-AUTHZ-002", "RB-AUTHZ-003", "RB-AUTHZ-004"], "A01", "A01", "API5")

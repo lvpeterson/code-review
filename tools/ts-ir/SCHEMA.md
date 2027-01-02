@@ -28,7 +28,7 @@ Stmt      var    {"k":"var","line","name":str|null,"pattern":Expr|null,"init":Ex
           return {"k":"return","line","e":Expr|null}
           throw  {"k":"throw","line","e":Expr}
           if     {"k":"if","line","cond":Expr,"then":[Stmt],"else":[Stmt]}
-          loop   {"k":"loop","line","head":[Expr],"body":[Stmt]}
+          loop   {"k":"loop","line","head":[Expr],"body":[Stmt],"of"?: n}
           switch {"k":"switch","line","e":Expr,"cases":[{"test":Expr|null,"body":[Stmt]}]}
           try    {"k":"try","line","body":[Stmt],"param":str|null,"catch":[Stmt]|null,"finally":[Stmt]|null}
           block  {"k":"block","line","body":[Stmt]}
@@ -61,6 +61,10 @@ Sym       "<rel>#<name>@<line>"   first-party declaration (a variable, function,
 fid       "<rel>#f<n>"  numbered in source order per file; "<rel>#f0" is the module body
 
 `too_deep` is true when something in the file was nested too deeply to lower and is `unknown` in the IR: a write there is not visible, so rules must not take anything it could change as proven. Optional, false when absent.
+
+`of` is on a `for..of` loop: the first `n` statements of its body give the loop variables; their `init` or `value` is the whole list that is walked, not one element. Optional, absent for every other loop.
+
+`broken` is set only by the tree-sitter frontend: the line of the first code its grammar could not read. Code around it may be missing from the file entry. Optional, 0 when absent.
 
 A non-ambient `enum` (also `const enum`) is a `var` of its name whose `init` is an `obj` with one prop per member; `col` is that of the name. A member without an initialiser has its number when it follows from a literal number (or it is the first), else an `unknown`; a value that is the bare name of a member is an `unknown`, and one that uses such a name is a `seq` that ends in an `unknown`. When the members may not be read right (the name is declared by another enum or namespace, two members have one name, a syntax error) the last prop is a spread of an `unknown`. A `declare enum` has no statement.
 
