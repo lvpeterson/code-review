@@ -329,15 +329,32 @@ def _parsed(scope, kind: str, parses: list, tainted: dict) -> list:
     return out
 
 
+def _factory(site) -> str | None:
+    """The XML factory type a call or `new` is on, also when it is written out in full without an import."""
+    found = next((q for q in _FACTORIES if site.on(q)), None)
+    if found:
+        return found
+    e, parts = site.node.get("obj"), []
+    while isinstance(e, dict) and e.get("k") == "field":
+        parts.append(e.get("name") or "")
+        e = e.get("obj")
+    if not (parts and isinstance(e, dict) and e.get("k") == "name"):
+        return None
+    text = ".".join([e.get("id") or "", *reversed(parts)])
+    return text if text in _FACTORIES else None
+
+
 def _xxe(model, tainted: dict) -> list:
     found = [s for s in sites.sites(model, "newInstance", "newDefaultInstance", "newNSInstance",
-                                    "newDefaultNSInstance", "newFactory", "newDefaultFactory", "createXMLReader")
-             if s.on(*_FACTORIES)]
-    found += [s for s in sites.news(model, "SAXReader", "SAXBuilder") if s.on(*_FACTORIES)]
+                                    "newDefaultNSInstance", "newFactory", "newDefaultFactory", "createXMLReader")]
+    found += sites.news(model, "SAXReader", "SAXBuilder")
     out = []
     for site in found:
-        kind = next(v for q, v in _FACTORIES.items() if site.on(q))
-        label = sites.simple(site.owner)
+        factory = _factory(site)
+        if factory is None:
+            continue
+        kind = _FACTORIES[factory]
+        label = sites.simple(factory)
         name, is_field = _holder(site.body, site.node)
         use = _Use()
         if name is None:

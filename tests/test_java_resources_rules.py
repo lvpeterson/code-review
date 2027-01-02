@@ -476,3 +476,50 @@ def test_res006_the_compressed_size_is_no_cap(tmp_path):
     assert got(run(tmp_path, post("MultipartFile f", body), "JAVA-RES-006")) == [("JAVA-RES-006", "REVIEW")]
 
 
+
+
+def test_res006_entries_counted_under_a_short_name_are_still_review(tmp_path):
+    files = java('@PostMapping("/u") public void u(MultipartFile f) throws Exception {'
+                 ' ZipInputStream z = new ZipInputStream(f.getInputStream()); int n = 0;'
+                 ' while (z.getNextEntry() != null) { n++; if (n > 100) { throw new IllegalStateException(); } } }',
+                 head=UPLOAD)
+    assert got(run(tmp_path, files, "JAVA-RES-006")) == [("JAVA-RES-006", "REVIEW")]
+
+
+@pytest.mark.parametrize("loop", [
+    "while (z.getNextEntry() != null) { n++; if (n > 100) { log(); } }",
+    "while (z.getNextEntry() != null) { n++; } if (n > 100) { throw new IllegalStateException(); }"])
+def test_res006_a_counter_that_stops_nothing_is_no_cap(tmp_path, loop):
+    files = java('@PostMapping("/u") public void u(MultipartFile f) throws Exception {'
+                 ' ZipInputStream z = new ZipInputStream(f.getInputStream()); int n = 0; ' + loop + ' }'
+                 ' void log() {}', head=UPLOAD)
+    assert got(run(tmp_path, files, "JAVA-RES-006")) == [("JAVA-RES-006", "REVIEW")]
+
+
+_UNZIP = "while (z.getNextEntry() != null) { z.transferTo(java.io.OutputStream.nullOutputStream()); }"
+
+
+@pytest.mark.parametrize("body", [
+    "int n = 0; for (String t : tags) { n++; if (n > 10) break; } " + _UNZIP,
+    "int n = 0; while (true) { try { " + _UNZIP + " break; }"
+    " catch (java.io.IOException e) { n++; if (n > 3) throw e; } }",
+    "while (z.getNextEntry() != null) { for (int i = 0; i < 20; i++) { if (i > 10) break; } }"])
+def test_res006_a_count_of_something_else_is_no_cap(tmp_path, body):
+    files = java('@PostMapping("/u") public void u(MultipartFile f, String[] tags) throws Exception {'
+                 ' ZipInputStream z = new ZipInputStream(f.getInputStream()); ' + body + ' }', head=UPLOAD)
+    assert got(run(tmp_path, files, "JAVA-RES-006")) == [("JAVA-RES-006", "REVIEW")]
+
+
+@pytest.mark.parametrize("local", ["int rateLimit = 5;", "var rateLimit = 5;", "long maxLoginAttempts = 3L;"])
+def test_res002_a_plain_local_number_is_no_rate_limit(tmp_path, local):
+    files = java('@PostMapping("/login") public String login(@RequestBody String b) { ' + local + ' return b; }')
+    out = run(tmp_path, files, "JAVA-RES-002")
+    assert got(out) == [("JAVA-RES-002", "REVIEW")]
+    assert local.split()[1] in out[0].description
+
+
+def test_res002_a_local_number_that_is_compared_still_silences(tmp_path):
+    files = java('Counter c; @PostMapping("/login") public String login(@RequestBody String b) {'
+                 ' int rateLimit = 5; if (c.next(b) > rateLimit) { throw new IllegalStateException(); }'
+                 ' return b; }')
+    assert not run(tmp_path, files, "JAVA-RES-002")

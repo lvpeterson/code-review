@@ -313,3 +313,18 @@ def test_jsp_expressions_that_are_switched_off_are_review(tmp_path):
               "<el-ignored>true</el-ignored></jsp-property-group></jsp-config></web-app>")
     found = run(tmp_path, {"src/main/webapp/a.jsp": "<p>${param.q}</p>\n", "src/main/webapp/WEB-INF/web.xml": webxml})
     assert [c for _, _, c in rules(found, "JAVA-XSS-002")] == ["REVIEW"]
+
+
+def test_xxe_fully_qualified_factory_without_an_import(tmp_path):
+    text = java('''
+  void bad(java.io.InputStream in) throws Exception {
+    javax.xml.parsers.DocumentBuilderFactory f = javax.xml.parsers.DocumentBuilderFactory.newInstance();
+    f.newDocumentBuilder().parse(in); }
+  void safe(java.io.InputStream in) throws Exception {
+    javax.xml.parsers.SAXParserFactory g = javax.xml.parsers.SAXParserFactory.newInstance();
+    g.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+    g.newSAXParser().parse(in, null); }
+''')
+    found = run(tmp_path, {SRC + "C.java": text})
+    assert rules(found, "JAVA-XXE-001") == at(text, [("f = javax.xml", "medium", None)])
+    assert found[0].title == "XML external entities allowed by DocumentBuilderFactory"
