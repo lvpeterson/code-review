@@ -9,7 +9,7 @@ from typing import NamedTuple, Optional
 
 from checks.jsengine.exprs import pattern_names, text as render
 from checks.jsengine.findings import js_finding
-from checks.jsengine.ir import _walk, iter_calls
+from checks.jsengine.ir import _walk, body_nodes, iter_calls
 from checks.jsengine.taint_tables_records import OWNERSHIP_RULE, READS
 from checks.jsengine.rules_records_checks import (_passes, _ensures, _exempt, _waited, _user_side, _same_record,
                                                   _traced, _anchors, _on_every_path,
@@ -140,7 +140,7 @@ def _built_from(fn, names: set) -> set:
     out = set(names)
     for _ in range(6):
         before = len(out)
-        for d in _walk(fn.body):
+        for d in body_nodes(fn):
             k = d.get("k")
             if k == "var" and _mentions(d.get("init"), out):
                 out |= {d.get("name")} | {n.get("id") for n, _, _ in pattern_names(d.get("pattern"))}
@@ -246,7 +246,7 @@ class Way:
         if re.search(r"(OrFail|OrThrow)$", _method(call)) or any(
                 _method(c) == "orFail" for c in _chain_of(self.where.code, fn, call)):
             return self.before(fn, call.get("line", 0))
-        for s in _walk(fn.body):
+        for s in body_nodes(fn):
             k = s.get("k")
             if k in ("if", "cond"):
                 test = s.get("cond") if k == "if" else s.get("test")
@@ -293,12 +293,28 @@ def _decides(way: Way, fn, s, matches: bool) -> bool:
                                  for c, at in way.where.callers.get(fn.id, ()))
 
 
+_TESTS = ("if", "return", "cond")
+
+
+def _looked_at(fn, only_tests):
+    """The nodes of `fn` in order; those that hold no test are left out once `only_tests` says so."""
+    nodes = body_nodes(fn)
+    for at, s in enumerate(nodes):
+        if only_tests():
+            tests = fn.__dict__.get("_tests")
+            if tests is None:
+                tests = fn.__dict__["_tests"] = [(i, x) for i, x in enumerate(nodes) if x.get("k") in _TESTS]
+            yield from (x for i, x in tests if i >= at)
+            return
+        yield s
+
+
 def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way, anchors: set, target) -> Ties:
     tied, role, unread, hidden, user_seen, unclear = [], None, None, None, False, None
     # a login check reads the user too; only what the handler runs counts as looking at them
     own = {fn.id for fn in code.reach([where.handler])}
     for fn in where.fns:
-        for s in _walk(fn.body):
+        for s in _looked_at(fn, lambda f=fn: f.id not in own or user_seen):
             k = s.get("k")
             if k in ("name", "member", "call") and not user_seen and fn.id in own and where.is_user(fn, s):
                 user_seen = True
@@ -330,7 +346,7 @@ def _ties(code: Code, where: Where, entry: Entry, keys: set, way: Way, anchors: 
                 for a in (right or {}).get("args") or []:
                     f = code.function(a.get("ref")) if a.get("k") == "func" else None
                     if f:  # `members.some(m => m.id === user.id)`
-                        pairs = [(f, x, f, y, matches == inner) for d in _walk(f.body) if d.get("k") == "return"
+                        pairs = [(f, x, f, y, matches == inner) for d in body_nodes(f) if d.get("k") == "return"
                                  for x, y, inner, _ in _comparisons(d.get("e"))]
                 for lf, x, rf, y, same in pairs:
                     lu, ru = where.is_user(lf, x), where.is_user(rf, y)
@@ -470,7 +486,7 @@ def _key_reads(where: Where, access: Access, flow) -> list:
 def _names_of(fn, call) -> list:
     """The names that are given what the call answers."""
     out = []
-    for d in _walk(fn.body):
+    for d in body_nodes(fn):
         k = d.get("k")
         value = d.get("init") if k == "var" else d.get("value") if k in ("assign", "assignx") else None
         if value and any(x is call for x in _walk(value)):

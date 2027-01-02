@@ -48,12 +48,13 @@ def better(a: Trace, b: Trace) -> Trace:
 
 
 def add(into: dict, t: Trace) -> None:
-    old = into.get(t.key)
+    key = t.key  # both have the same one
+    old = into.get(key)
     if old is None:
-        into[t.key] = t
+        into[key] = t
         return
     best = better(old, t)
-    into[t.key] = best if old.whole == t.whole or not best.whole else best._replace(whole=False)
+    into[key] = best if old.whole == t.whole or not best.whole else best._replace(whole=False)
 
 
 class Val:

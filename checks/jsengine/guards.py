@@ -486,8 +486,18 @@ class _Analysis:
             cache[key] = [(i, anytime, n) for i, (n, anytime) in enumerate(events)
                           if n.get("k") == "call" and id(n) not in later]
         stop = next((i for i, (n, _) in enumerate(self._events(f)) if n is call), None)
-        return any((anytime or stop is None or i < stop) and self._stores(f.rel, f.scope.fn, n, set())
+        return any((anytime or stop is None or i < stop) and self._may_store(f.rel, f.scope.fn, n)
                    for i, anytime, n in cache[key])
+
+    def _may_store(self, rel, fn, call) -> bool:
+        """`_stores`, worked out once for each call."""
+        cache = self.model.cache.setdefault("jsguard_stores", {})
+        # what resolves while proving is less than what resolves while reading routes
+        key = (rel, fn.id, id(call), bool(self.model.cache.get("js_proving")), hidden_writes(self.model))
+        if key not in cache:
+            # the call is kept too, so that its id is never that of another one
+            cache[key] = call, self._stores(rel, fn, call, set())
+        return cache[key][1]
 
     def _stores(self, rel, fn, call, seen) -> bool:
         """Does `call` set a cookie or a header, itself or in a first-party function it runs?"""
@@ -506,7 +516,7 @@ class _Analysis:
             seen.add((o.file, h.id))
             todo = [h]
             while todo:
-                for n in nodes(todo.pop().body):
+                for n in iter_calls(todo.pop()):
                     if n.get("k") != "call":
                         continue
                     if self._stores(o.file, h, n, seen):

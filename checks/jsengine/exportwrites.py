@@ -133,20 +133,27 @@ def default_overwritten(model, rel: str) -> bool:
                 and all(is_name(v) and v.get("sym") in syms for v in written))
 
 
+def _exported_literals(model, rel: str) -> list:
+    """The properties of each literal `module.exports = {..}` in `rel`."""
+    cache = model.cache.setdefault("jsbind_export_literals", {})
+    if rel not in cache:
+        cache[rel] = [n["value"].get("props") or [] for fn in model.ir[rel].functions for n in nodes(fn.body)
+                      if n.get("k") in _ASSIGN and (n.get("value") or {}).get("k") == "obj"
+                      and _is_module_exports(n.get("target"))]
+    return cache[rel]
+
+
+def _is_module_exports(target) -> bool:
+    base, props = chain(target)
+    return is_name(base, "module") and props == ("exports",)
+
+
 def replaced_by_key(model, rel: str, name: str) -> bool:
     """Is `name` a member of the literal `module.exports = {..}` that a later computed key or spread
     may replace?"""
-    for fn in model.ir[rel].functions:
-        for n in nodes(fn.body):
-            if n.get("k") not in _ASSIGN or (n.get("value") or {}).get("k") != "obj":
-                continue
-            base, props = chain(n.get("target"))
-            if is_name(base, "module") and props == ("exports",):
-                given = n["value"].get("props")
-                # the export records name plain keys only, so `['name']: other` counts as a replacement
-                if shadowed(given, name) or any((pr.get("computed") or {}).get("v") == name for pr in given or []):
-                    return True
-    return False
+    # the export records name plain keys only, so `['name']: other` counts as a replacement
+    return any(shadowed(given, name) or any((pr.get("computed") or {}).get("v") == name for pr in given)
+               for given in _exported_literals(model, rel))
 
 
 def member_rewritten(model, rel: str, prop: str) -> bool:
@@ -196,16 +203,24 @@ def _changed_by(model, rel, name: str, local: str, seen: set) -> bool:
 
 def _writes_through_require(model, irel, spec: str, name: str) -> bool:
     """`require('./m').name = ..` without a name for the module."""
-    for fn in model.ir[irel].functions:
-        for n in nodes(fn.body):
-            if n.get("k") not in _ASSIGN:
-                continue
-            target = n.get("target") or {}
-            base = target.get("obj") if target.get("k") == "member" else None
-            if (isinstance(base, dict) and base.get("k") == "call" and is_name(base.get("callee"), "require")
-                    and base.get("args") and base["args"][0].get("v") == spec and _key(target) in (name, _EVERY)):
-                return True
-    return False
+    return any(given == spec and key in (name, _EVERY) for given, key in _required_writes(model, irel))
+
+
+def _required_writes(model, irel) -> list:
+    """[(what is required, the member)] of each write `require(..).name = ..` in `irel`."""
+    cache = model.cache.setdefault("jsbind_required_writes", {})
+    if irel not in cache:
+        cache[irel] = found = []
+        for fn in model.ir[irel].functions:
+            for n in nodes(fn.body):
+                if n.get("k") not in _ASSIGN:
+                    continue
+                target = n.get("target") or {}
+                base = target.get("obj") if target.get("k") == "member" else None
+                if (isinstance(base, dict) and base.get("k") == "call" and is_name(base.get("callee"), "require")
+                        and base.get("args")):
+                    found.append((base["args"][0].get("v"), _key(target)))
+    return cache[irel]
 
 
 def rewritten(model, rel: str, name: str) -> bool:

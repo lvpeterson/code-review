@@ -167,9 +167,19 @@ def iter_exprs(node: dict | list) -> Iterator[dict]:
             yield d
 
 
+def body_nodes(fn: FunctionIR) -> list:
+    """Every dict in fn's own body, in the order of `_walk`. Kept on the function: many rules read the
+    same bodies, and the IR is never changed once it is loaded."""
+    found = fn.__dict__.get("_nodes")
+    if found is None:
+        found = fn.__dict__["_nodes"] = list(_walk(fn.body))
+    return found
+
+
 def iter_calls(fn: FunctionIR) -> Iterator[dict]:
     """`call` and `new` exprs in fn's own body; nested function literals are
     separate FunctionIRs and are not entered."""
-    for e in iter_exprs(fn.body):
-        if e["k"] in ("call", "new"):
-            yield e
+    found = fn.__dict__.get("_calls")
+    if found is None:
+        found = fn.__dict__["_calls"] = [e for e in _walk(fn.body) if e.get("k") in ("call", "new")]
+    return iter(found)
