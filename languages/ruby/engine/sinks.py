@@ -419,6 +419,9 @@ class _Match(ViewSinks, SqlSinks):
         name = self.name
         if not self.bare:
             return
+        if name == "__devise_redirect__":       # what a Devise path hook returns
+            self.redirect_to(*self.arg(0), self.call.value)
+            return
         if name == "__location__":
             self.location(*self.arg(0), "the Location header")
             return

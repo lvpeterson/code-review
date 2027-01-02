@@ -287,17 +287,17 @@ def _auth_finding(made: Route, what, asked: bool, guarded: bool, form: str) -> F
                         f"{verbs} {made.path}: whether a login is required is not known: "
                         f"{made.meta['auth_unresolved']}. Check it by hand.")
     open_ = f"{verbs} {made.path}: no login check was found"
-    if changing and what.changes and not what.login and not guarded:
+    if what.changes and not what.login and not guarded:
         return _finding(made, "high", "Route that changes data without a login check",
                         f"{open_} on the way to it; confirm that anyone may do this. The handler changes or deletes "
-                        "existing records.")
+                        "existing records." + ("" if changing else " Opening a link is enough to do it."))
     if what.writes or changing:
         does = "the handler writes, deletes or sends something" if what.writes else "it takes a verb that changes data"
     elif what.by_id:
         does = "it loads a record that the client chooses"
     else:
         return None
-    return _finding(made, "medium" if changing else "low", "Route without a login check",
+    return _finding(made, "medium" if changing or what.writes else "low", "Route without a login check",
                     f"{open_}, and {does}. Confirm that anyone may do this.")
 
 

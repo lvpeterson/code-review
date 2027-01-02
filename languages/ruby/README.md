@@ -507,7 +507,7 @@ and role checks guarding a deny.
 | RB-AUTHZ-003 | low, REVIEW | one finding per scanned project that lists every controller that includes Pundit without `after_action :verify_authorized` (or with it skipped by `skip_after_action` / `skip_after_filter` / `skip_callback :process_action, :after`), with the reason per controller; one finding per controller that uses CanCanCan without `check_authorization` (or with `skip_authorization_check`) |
 | RB-AUTHZ-004 | high / medium REVIEW | a known admin tool (Sidekiq::Web, Resque, RailsAdmin, Flipper, PgHero, Blazer ...) mounted without authentication (`unprotected`), or with authentication that could not be determined (`unknown`) |
 | RB-CSRF-001 | low to medium, REVIEW | no `protect_from_forgery` where the Rails version does not default it on (before 5.2), or `ActionController::API` with the forgery module; `skip_forgery_protection` / `skip_before_action :verify_authenticity_token` on a state-changing action; conditional `protect_from_forgery`; `with: :null_session` on a session-authenticated controller; a routed controller that is not a project class; a state-changing-looking action reachable by GET; a Sinatra app with sessions and no token-based protection |
-| RB-IDOR-001 | medium, or low REVIEW | a record looked up by an id from the request with no ownership check found (see below) |
+| RB-IDOR-001 | medium, or low REVIEW | a record looked up by an id from the request, or by another value and then changed, with no ownership check found (see below) |
 
 ## Records looked up by an id (RB-IDOR-001)
 
@@ -593,6 +593,54 @@ Known limits (these stay quiet or unseen):
   `Ability.class_eval`, an `ApplicationPolicy#initialize` that replaces `@user`, and an error handler that renders
   `e.record` or rescues `Pundit::Error`. A `current_<noun>` chosen through an aliased session or a cache (`Rails.cache`,
   Redis) is still an owner, and an all-capitals model (`FAQ`) keeps only the low route finding.
+
+### Records found by another column
+
+A slug, a name or a user name can be guessed or read from a page, so `find_by` / `find_by!`, `find_by_<column>`,
+`where(column: value)`, `destroy_by` / `delete_by` and `find_or_create_by` / `find_or_initialize_by` with a request value
+are judged too. So is SQL text with a placeholder in `find_by` or `where`, also as an array (`=`, `IN`, `LIKE`, `ILIKE`,
+`?` or `:name`, with `lower(..)` on either side). Always REVIEW.
+
+- Reported only when a change of the record, or of something reached from it, is seen; the finding names its line:
+  `update*`, `save`, `destroy`, `delete`, `toggle!`, `increment!` (also through `try`), `create` or `build` + `save` on
+  its relations, `post.tag_ids = ..` / `post.tags = ..`, `Post.destroy(post.id)`, `Post.where(id: post.id).update_all`,
+  `[post].each(&:destroy)` (also through a variable), another bang method, a model method that writes, or a call that
+  says so by its name (`DeletePostJob.perform_later(post)`). **A read alone is quiet**, so a public page shown by its
+  slug is not reported.
+- The record is followed to the lookup's callers: a loader (also inherited), an `attr_reader` / `attr_accessor` of the
+  class or its ancestors, `new(record)` inside the class that holds the lookup, a class method or a scope called on the
+  model itself (`Post.by_slug!(x)`, `Post.slugged(x).first`).
+- The lookup is counted in one analysis gap per project, which names the first places, when the record goes where it is
+  not followed (`self.x =` or `other.x =`, a hash, a destructuring, `yield`, `instance_variable_set`, a job with the
+  record or `post.id`, `new(post)` of a class that writes), or when its use could not be followed (a search lambda, a
+  scope with no change seen).
+- Quiet when the record is scoped or checked in one of the ways listed above for ids. SQL text counts like the hash
+  form when it has no `OR` or `NOT`; `where` with `user_id = ?` in its text is also read as an id lookup, as before.
+- Quiet when the request fills a column only its holder knows: `token`, `*_token`, `*_digest`, `*token_hash`,
+  `hashed_*key`, `api_key`, `secret`, `otp*`, `passcode`, `invite_code`, `reset_code`, `verification_code` and the like;
+  also `code` / `*_code` when the model, the column or the parameter says what it is for (invite, reset, confirm, verify,
+  activate, otp, login, magic). Another `code` (a coupon, a country or a product) is no secret. SQL text with `OR` is
+  never quiet for this. A fixed value in such a column checks nothing. `uuid` counts as an id, as before.
+- Quiet for `email`, `username`, `login` or `phone` when `authenticate`, `valid_password?`, `authenticated?` or a
+  secret or `code` of the record itself is checked on every path before each change. A new value for any name of the
+  record ends the check, and in a callback a plain `return` is no refusal. A reset-request step that changes the record
+  without such a check stays REVIEW.
+- A lookup by an id and another column is the id's finding.
+
+Not seen (quiet although the record may be changed; some are in the gap above, the rest leave nothing): a change made by
+a service or presenter whose name and method do not say so; a model method without `!` that writes through another
+object, or whose model is not under `models/`; an attribute set without `save`; a record that goes on through `tap` with
+`it` / `_1`, a renamed keyword argument, a keyword argument of `new` (`Remover.new(post: post).call`) or an instance
+variable of another object; what a class method finds, when it is kept in `@post` and then only used through
+`attr_reader :post`; a `code` lookup over an association whose last scope sounds like a secret
+(`@shop.orders.awaiting_confirmation.find_by(code: ..)`); a model's own `find_by_slug` that looks up inside an arrow lambda
+or wraps the result (`[find_by(slug: s)].compact.first`); the result of a finder reached
+through another class's instance (`Finder.new(slug).call.destroy`); a scope reached through an association or given the
+person; `load_and_authorize_resource find_by:`, `rewhere`, Arel and `where.not`; a lookup whose columns come as a whole
+hash (`find_by(params.permit(:slug))`), or SQL text with the value written into it (that line is reported as SQL
+injection). Other SQL forms are not read: `CONCAT`, `CAST`, `::text`, `COALESCE`, `ANY`, constants and `squish`. An owner
+check by the caller of a scope or class method is not credited. The change is followed by variable name without regard
+to order, so it may name a line that runs on another path.
 
 ## Rules over the route list
 
@@ -775,7 +823,7 @@ Sinatra `configure :development` / `:test` blocks are not read; another environm
 | RB-INT-003 | -- | webhook route where nothing compares or verifies the request (followed into methods); a check that cannot be read is named |
 | RB-LOG-002 | -- | `params`, `request.headers`, `request.env` or a secret-sounding value written to the log |
 | RB-LOG-004 | -- | one finding listing `rescue_from` handlers of auth errors that do not log |
-| RB-MASS-001 | `permit!`, raw `to_unsafe_h` / `to_h` or a permit list of all columns reaching a record write, directly, through one local, one `*_params` method or `expose`, with no callback or `params` override that may change `params` | not proven to reach a record; a filter callback or `params` override that may change `params`; privilege key in `permit` (not in admin-only controllers) |
+| RB-MASS-001 | `permit!`, raw `to_unsafe_h` / `to_h` or a permit list of all columns reaching a record write, directly, through one local, one `*_params` method or `expose`, with no callback or `params` override that may change `params` | not proven to reach a record; a filter callback or `params` override that may change `params`; privilege key in `permit`, at any depth, named by its path such as `membership.role` (not in admin-only controllers). `expect` is not read |
 | RB-MASS-002 | -- | a whole model rendered as JSON while its table has secret columns, unless its own JSON is proven to leave them out |
 | RB-RES-001 | -- | an index action returns a whole table (a date window needs a lower bound) |
 | RB-RES-004 | -- | one finding per class listing outbound calls with no timeout. Request-controlled sizes are not traced |
@@ -795,9 +843,35 @@ renders are then read with the same values (see "Views"). Code no route reaches 
   are not sources: the Rails router sets them. In Sinatra and Grape the client sets them, so they count there.
 - `request`: the body, the query string and parameters, headers, cookies, the user agent, the path and the URL.
 - `request.env` / `env` keys the client writes (`HTTP_*`, `QUERY_STRING`, `CONTENT_TYPE`, `rack.input`, the path keys),
-  and `headers[...]` in Grape.
+  and `headers[...]` in Grape. OmniAuth's `omniauth.origin` and `omniauth.params` are among them: the visitor sets them.
+  `omniauth.auth` is the provider's answer and counts as another service's response (RB-CONSUME-001, REVIEW).
 - `cookies`. Signed and encrypted cookies only give REVIEW.
 - Stored data and the responses of HTTP clients (see below). These only give REVIEW.
+
+**`expose` (decent_exposure).** `expose(:u) { .. }`, `expose :u do .. end`, `expose :u, -> { .. }` and `expose!`, in a
+controller, a parent or a concern, are read as a helper method of the controller: actions, callbacks, other exposes and
+views call it. A bare `expose :post` is a stored record of the model (`expose :posts`: its records); where the project
+defines `post_params`, also what those build (REVIEW). With any other option, argument or block parameter, a call of it is
+never certain and a gap names it; so is a name that is not literal, or a bare one with no model. Ownership of the record a
+bare `expose` looks up is not judged.
+
+A name may have several values: each `expose` of it anywhere in the hierarchy of a controller that has it, and what
+`self.u =` assigns there. Each is judged by itself, the findings are united, and none is certain; this holds too where
+Ruby would take only one, as when a subclass exposes a parent's name again. Nor is any `expose` certain in a project
+whose Gemfile and lockfile do not name `decent_exposure`. Limits: where one value is a record and another is request
+data, a column read off the name is judged on the request data only; what `self.u, other = ..` assigns is not read back
+(the name is not certain, but that value is not followed).
+
+**Devise path hooks.** With `devise` in the project, every value returned by `after_sign_in_path_for`,
+`after_sign_out_path_for`, `after_sign_up_path_for`, `after_inactive_sign_up_path_for`, `after_update_path_for`,
+`after_resetting_password_path_for`, `after_confirmation_path_for`, `after_omniauth_failure_path_for`,
+`after_accept_path_for` or `after_invite_path_for` of a controller is judged as a `redirect_to` target (RB-REDIR-001).
+It is certain in a subclass of a Devise controller, and for sign in and sign out also in what
+`ApplicationController` has; otherwise REVIEW (Devise's controllers define the other hooks themselves). A column of the
+record the hook is given, or of another record, is stored data and only REVIEW; given to a `*_path` route helper it
+stays inside the application and is not reported (a `*_url` helper is). A column that cannot name a host in practice, such
+as an e-mail address or an enum, is reported like any text column. An instance variable the hook reads but
+does not set is not followed, and is named in a gap.
 
 ### Rules
 
@@ -981,6 +1055,7 @@ Everything the engine could not evaluate is recorded as an analysis gap
 `(file, line, reason)` and shown in the report. Each gap is reported once, in
 the first Ruby result. The engine records gaps for, among others:
 
+- one note for each of decent_exposure, Mongoid and Draper, when the project uses it, naming what is not followed;
 - files that cannot be read or parse with errors (the partial file is still
   analyzed, nothing it is missing is treated as absent);
 - routes: non-literal paths, options, `only:` / `except:`, loops over runtime
@@ -1009,15 +1084,13 @@ the first Ruby result. The engine records gaps for, among others:
 Remove a line once it is repaired.
 
 **No finding in these places is not an all-clear.** They came up when four real applications were read by hand, and several
-are common. No note in the report points to them, so search for them by hand:
+are common. Only some are named in a note of the report, so search for them by hand:
 
-- Common: `expose(:x) { params[:x] }` (`decent_exposure`). A value from such a block is followed to **no** dangerous call.
-- Common: the path a project returns from Devise's `after_sign_in_path_for` is not read as a redirect target.
-- Common: a record found by a slug or another column (`find_by!(slug: params[:slug])`) and changed without an owner check.
-  RB-IDOR-001 looks at ids only.
-- Common: `redirect_to request.env["omniauth.origin"]`, also with `omniauth.params`.
-- Common: a role or another sensitive column nested in `permit` (`permit(membership: [:role])`). RB-MASS-001 reads the top
-  level only.
+- A sensitive column in `params.expect(..)`, or in a `permit` list held in a constant or method
+  (`permit(membership: ROLES)`).
+- The record a bare `expose :post` looks up by id is not judged by RB-IDOR-001 (named in the gap for the library).
+- `expose` blocks that use each other in a circle are cut after a few rounds: a finding inside one can be missing or
+  REVIEW. A gap (`no fixed point for ..`) names the block.
 - Common with these libraries: a Mongoid `field` used in a method of its own model (`HTTParty.post(addr)`), a Mongoid
   relation inside a loop (`p.svc.url`), records in Draper's `decorate_collection`, and `h.link_to`, `h.raw` or
   `helpers.raw` in a decorator.

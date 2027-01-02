@@ -170,7 +170,7 @@ def test_degraded_idor_and_sink_findings_are_review(tmp_path, monkeypatch):
     found = [f for r in js for f in r.findings]
     ids = {f.check_id for f in found}
     assert any(i.startswith("IDOR") for i in ids), ids
-    assert ids - {"IDOR-001", "JS-AUTHZ-001"}, ids  # a dangerous-sink finding is present
+    assert "JS-PATH-001" in ids, ids
     assert all(f.confidence == "REVIEW" for f in found)
 
 
@@ -239,7 +239,7 @@ def test_one_route_of_each_framework_end_to_end(tmp_path, js_mode):
     found = [f for res in results.values() for f in res.findings]
     assert not [f.check_id for f in found if not f.owasp]
     assert len([f for f in found if f.check_id == "JS-CFG-001"]) == 1
-    assert len([f for f in found if f.check_id == "PATH-001"]) == 1
+    assert len([f for f in found if f.check_id == "JS-PATH-001"]) == 1
     authz = sorted(f.route.path for f in found if f.check_id == "JS-AUTHZ-001")
     assert authz == sorted(p for paths in _PATHS.values() for p in paths)
 

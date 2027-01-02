@@ -88,6 +88,7 @@ class FileIR:
     classes: list[ClassIR] = field(default_factory=list)
     top: str = ""
     too_deep: bool = False  # something was nested too deeply to lower, and is `unknown` here
+    broken: int = 0  # line of the first code that could not be read; what is around it may be missing
     _by_id: dict = field(default_factory=dict, repr=False, compare=False)
 
     def function(self, fid: str) -> FunctionIR | None:
@@ -128,7 +129,7 @@ def load_file(d: dict) -> FileIR:
         exports=[ExportIR(e.get("name", ""), e.get("sym"), e.get("line", 0), e.get("value"), e.get("local"), e.get("via"))
                  for e in d.get("exports") or []],
         functions=funcs, classes=[_class(c) for c in d.get("classes") or []], top=d.get("top", ""),
-        too_deep=bool(d.get("too_deep")),
+        too_deep=bool(d.get("too_deep")), broken=int(d.get("broken") or 0),
         _by_id={f.id: f for f in funcs},
     )
 

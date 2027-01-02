@@ -145,12 +145,19 @@ def test_credentials_in_another_python_file(tmp_path, name, url):
 @pytest.mark.parametrize("name, language, line", [
     ("noxfile.py", "python", "U = 'https://h.example.com/zqmka?q=1'"),
     ("noxfile.py", "python", "U = 'https://h.example.com:8080/x' + 'zqmka@y'"),
+])
+def test_other_snippets_are_unchanged(tmp_path, name, language, line):
+    assert "zqmka" in page(tmp_path, line + "\n", name=name, language=language)
+
+
+@pytest.mark.parametrize("name, language, line", [
     ("app.js", "javascript", "const u = 'https://bob:zqmka@h.example.com';"),
     ("main.tf", "infra", "url = \"https://bob:zqmka@h.example.com\""),
     ("setup.py.txt", "python", "U = 'https://bob:zqmka@h.example.com'"),
 ])
-def test_other_snippets_are_unchanged(tmp_path, name, language, line):
-    assert "zqmka" in page(tmp_path, line + "\n", name=name, language=language)
+def test_other_snippets_keep_the_line_and_mask_the_password(tmp_path, name, language, line):
+    got = page(tmp_path, line + "\n", name=name, language=language)
+    assert "h.example.com" in got and "****" in got and HIDDEN not in got and "zqmka" not in got
 
 
 @pytest.mark.parametrize("source", [

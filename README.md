@@ -45,6 +45,20 @@ python main.py <target_path> --allow-degraded   # continue without the Roslyn (.
 python main.py <target_path> --sca              # + known-vulnerable dependencies via osv-scanner (on PATH)
 ```
 
+The HTML report hides the secrets it can tell (a long value keeps its first four characters), in code, texts and the
+downloaded SARIF; the file, line and name stay, and findings never change.
+The `--json`, `--sarif` and console outputs do not quote the code around a finding. In a route's `raw_snippet` (JSON)
+secrets are hidden, and so is the login part of the addresses named by GL-INC-001, GL-IMG-001 and DNL-SCA-005.
+
+**An HTML report can still contain readable secrets. Check it before you share it.** Not every secret can be told. These can stay readable:
+
+- one in a route path or a message topic (the other outputs show it too)
+- a plain word where no name, call or rule marks it: `client.auth("...")`, a password handed to a project's own method, a key
+  compared with a header that was read into a variable with another name
+- a header key compared through a helper (`Objects.equals(...)`, `hmac.compare_digest(...)`) or looked up by a constant
+  (`getHeader(Constants.API_KEY)`)
+- a password in a C# dictionary whose key is a constant (`{ Keys.Password, "..." }`) or in Java's `Map.of("password", "...")`
+
 C# / .NET targets (ASP.NET Core and .NET Framework) need the Roslyn helper in `tools/roslyn-ir`. It
 is built automatically on first use if the .NET 8 SDK is installed (Windows:
 `winget install Microsoft.DotNet.SDK.8`; Linux: `apt install dotnet-sdk-8.0`,
@@ -238,7 +252,7 @@ checks/                    heuristics that build Finding objects from Route data
   validation.py               VALID-001/002 -- Bean Validation wiring (Spring only)
   xml.py                       XML-001 -- XXE-adjacent produces/consumes detection (Spring only)
   deserialization.py            DESER-001 -- unsafe Jackson polymorphic typing (Spring only)
-  injection.py                   CMD-001/PATH-001/SSRF-001/REDIRECT-001 -- dangerous-sink checks (Java, JS/TS; Go has its own taint rules)
+  injection.py                   CMD-001/PATH-001/SSRF-001/REDIRECT-001 -- dangerous-sink checks (Java; JS/TS except CMD-001; Go has its own taint rules)
   binding.py                      MASS-001/SORT-001 -- request-binding shape checks (Spring only)
   sqli.py                          SQLI-001 -- SQL/JPQL built via string concatenation (Spring only)
   aop.py                            PROXY-001 -- AOP proxy self-invocation bypass (Spring only)
@@ -394,10 +408,10 @@ javascript/express (per handler), javascript/hono, go (gin, echo, fiber, grpc), 
 |---|---|---|---|---|---|
 | python | 97 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | java | 87 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
-| javascript | 9 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 API9 | API2 API3 API4 API6 API10 |
+| javascript | 25 | A01 A02 A05 A06 A08 A09 | A03 A04 A07 A10 | API1 API3 API4 API5 API7 API8 API9 | API2 API6 API10 |
 | go | 62 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | ruby | 64 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
-| php | 29 | A01 A02 A04 A05 A06 A07 A08 A09 | A03 A10 | API7 API10 | API1 API2 API3 API4 API5 API6 API8 API9 |
+| php | 30 | A01 A02 A04 A05 A06 A07 A08 A09 | A03 A10 | API7 API10 | API1 API2 API3 API4 API5 API6 API8 API9 |
 | dotnet | 82 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | sql | 106 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API7 API8 API9 API10 | none |
 | infra | 155 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API5 API8 | API1 API2 API3 API4 API6 API7 API9 API10 |
@@ -522,3 +536,8 @@ is unknown (REVIEW), never protected.
   dangerous API was called with a non-literal (or, for SQL specifically,
   concatenated) argument, not that user input actually reaches it. That
   trace is always manual.
+
+## Credits
+
+The offline dependency checks use bundled data taken from public advisory databases and support pages, selected and
+changed. Sources and licences: [CREDITS.md](CREDITS.md).

@@ -24,6 +24,7 @@ from checks.dnl.files import read_source
 from checks.dnl.findings import dnl_finding
 from checks.dnl.project import ProjectModel
 from core.models import Finding
+from core.secret_masking import hide_login
 
 _DATA = Path(__file__).resolve().parent / "data" / "dnl_advisories.json"
 _SEV_ORDER = {"low": 0, "medium": 1, "high": 2}
@@ -334,7 +335,7 @@ def _check_nuget_config(model: ProjectModel, notes: list[str]) -> list[Finding]:
                 if url.lower().startswith("http://") and not _LOOPBACK.match(url):
                     findings.append(dnl_finding(
                         "DNL-SCA-005", "medium", "NuGet package source over http",
-                        f"nuget.config lists the package source {url}. Packages fetched over plain http can be "
+                        f"nuget.config lists the package source {hide_login(url)}. Packages fetched over plain http can be "
                         "swapped in transit; use an https feed.", model.rel(path), _line_of(text, m.start())))
     return findings
 

@@ -1710,7 +1710,8 @@ class _Lower:
             # `for await` lets the caller go on, like any `await`
             awaited = any(c.type == "await" for c in n.children)
             head = {"k": "await", "line": self.line(n), "e": it} if awaited else it
-            return [{"k": "loop", "line": self.line(n), "head": [head],
+            each = {"of": 1} if self.f.text(n.child_by_field_name("operator")) == "of" else {}
+            return [{"k": "loop", "line": self.line(n), **each, "head": [head],
                      "body": bound + self.body(n.child_by_field_name("body"))}]
         finally:
             self.scope = prev
@@ -2127,7 +2128,18 @@ def _lower_one(f: _File, safety_net: bool = True) -> FileIR:
     d["lang"] = "tsx" if ext == ".tsx" else "jsx" if ext == ".jsx" else "ts" if ext in (".ts", ".mts", ".cts") else "js"
     d["approx"] = True
     d["too_deep"] = f.too_deep
+    d["broken"] = _first_error(f.root)
     return load_file(d)
+
+
+def _first_error(root) -> int:
+    """The line of the first code the grammar could not read, or 0."""
+    n = root
+    while n.has_error and n.type != "ERROR" and not n.is_missing:
+        n = next((c for c in n.children if c.has_error or c.is_missing), None)
+        if n is None:
+            return root.start_point[0] + 1
+    return n.start_point[0] + 1 if n.type == "ERROR" or n.is_missing else 0
 
 
 def lower_files(model: ProjectModel, rels: list[str]) -> dict[str, FileIR]:

@@ -177,7 +177,8 @@ no framework is detected at all.
   or its condition is a negative login test. A request may be passed on before it only under a
   positive login test. Middleware that denies only for some requests (some methods or paths, an
   optional token, an environment switch) is `unknown`.
-- **Project-wide findings** (JS-AUTHZ-002, JS-CFG-001, JS-NODE-001, dangerous sinks) are reported
+- **Project-wide findings** (JS-AUTHZ-002, JS-CFG-001, the injection and
+  address rules, the output and log rules, JS-NODE-001) are reported
   once, by the first JavaScript analyzer that runs in the scan (also under a forced
   `--framework`). Route findings
   (JS-AUTHZ-001, IDOR-001) go to the analyzer owning the route.
@@ -460,50 +461,263 @@ slow (3,000 methods in one class, or 1,500 documentation mounts, take 10 to 15 s
   reasons listed).
 - **JS-AUTHZ-002** (A01): auth-looking middleware on which no path denies a request
   (no 401/403, no thrown auth error, no redirect to login, no `next(error)`).
+- **JS-AUTHZ-004, -005, -006**: see "Records (data layer)".
 - **JS-NODE-001**: see "Plain Node servers".
 - **JS-CFG-001** (Web 2025 A02): CORS configured for any origin (`cors()` with no options,
   `origin: true`, `'*'`, a match-all regex, an origin callback that reflects the request),
   `high` when credentials are enabled; options that cannot be resolved are `REVIEW`.
+- **JS-INJ-001 to -005 and -007**: see "Injection rules".
 - **IDOR-001**: id-like path or body parameter, as for the other languages.
-- **CMD-001/PATH-001/SSRF-001/REDIRECT-001**: see "Dangerous sinks".
+- **JS-PATH-001, JS-SSRF-001, JS-REDIR-001, JS-INJ-006**: see "Places and addresses".
+- **JS-XSS-001, JS-XSS-002, JS-LOG-001**: see "Output and logs".
+- **JS-PROTO-001, JS-RES-004, JS-DESER-001, JS-XXE-001**: see "Objects and parsers".
 
 A crash in one rule module does not stop the scan: it becomes a scan note
 (`<module> failed (<Type>); its findings are missing`).
 
-## Dangerous sinks (CMD-001/PATH-001/SSRF-001/REDIRECT-001)
+## Injection rules (data flow)
 
-One shared module, `languages/javascript/dangerous_sinks.py`, called once per scan
-by the project-wide owner analyzer -- these scans look at raw
-Node/browser-fetch APIs that show up identically no matter which framework
-registered the route that (maybe) calls them, so duplicating the scan
-per-analyzer (like the small CORS check does) wasn't worth it here; this is
-substantial enough to share. Same philosophy as every other dangerous-sink
-check in this tool (`checks/injection.py`): presence-only, flags a call
-with a non-literal argument, never a real taint trace.
+Request data is followed through the first-party code to a call of a known library
+(`checks/jsengine/taint.py`, tables in `checks/jsengine/taint_tables.py`, findings in
+`checks/jsengine/rules_injection.py`). There is one finding for each sink line.
 
-- **CMD-001**: `exec()`/`execSync()` (shell-interpreted, so a non-literal
-  command argument is the whole risk) are flagged directly. `spawn()`/
-  `execFile()` are safe by default (array args, no shell) and only flagged
-  when their options object sets `shell: true`.
-- **PATH-001**: `fs.readFile/readFileSync/writeFile/writeFileSync/unlink/
-  unlinkSync/createReadStream/createWriteStream` called with a non-literal
-  first argument -- the string-to-path construction moment, same idea as
-  Java's `new File(...)`. A `path.join(base, userInput)` argument is
-  itself a non-literal `call_expression`, so it's caught with no extra
-  tracing across statements needed.
-- **SSRF-001**: bare `fetch(url)`, plus `<obj>.get/post/put/patch/delete/
-  request(url)` restricted to `<obj>` being literally named `axios`/
-  `http`/`https` -- deliberately narrow, since `get`/`post`/etc are far too
-  generic a method name to flag on any object (Express's/Hono's own
-  `app.get(path, handler)` route registrations would otherwise match; a
-  regression test for exactly this exists).
-- **REDIRECT-001**: any `<obj>.redirect(nonLiteralArg)` call, matched by
-  method name alone regardless of the object -- catches Express's
-  `res.redirect()`, Hono's `c.redirect()`, and Next's
-  `NextResponse.redirect()` in one check with no framework branching.
-- **Not covered**: `axios(url)`/`axios({ url })` (only `axios.<method>()`
-  is checked), WebSocket-based outbound connections, and (as always) SQL
-  injection -- no template-literal-built-query check exists for JS at all.
+- **JS-INJ-001** SQL text: `pg`, `mysql`, `mysql2`, `mariadb`, `sqlite3`, `sqlite`, `better-sqlite3`,
+  `node:sqlite`, `mssql`, `oracledb`, `postgres`, `pg-promise`, `sequelize`, `knex` raw methods, Prisma
+  `$queryRawUnsafe`/`$executeRawUnsafe`, TypeORM `query` and builder conditions, Drizzle `sql.raw`, and
+  a few more. Bound parameters and tagged `sql` queries are not reported.
+- **JS-INJ-002** NoSQL: a request object used as a Mongoose or MongoDB filter, and request data in code
+  the database runs (`$where`). A value turned into text or a number is not reported.
+- **JS-INJ-003** commands: `child_process`, `execa`, `shelljs`, `cross-spawn`, SSH libraries. A program run
+  without a shell is reported only when the program path comes from the request, or the program reads
+  an argument as code (`sh -c`, `node -e`).
+- **JS-INJ-004** code: `eval`, `Function`, `vm`, `vm2`, timers given a string, `require`/`import()` of a
+  request value.
+- **JS-INJ-005** templates: request data compiled as a template, or a request object used as the render
+  options. Values written into the render object are not reported.
+- **JS-INJ-007** XPath and LDAP searches.
+
+A finding is certain only when the source, each step and the sink are proven. Otherwise it is `REVIEW`
+and names the doubt. For SQL, commands and code, a value that is neither a constant nor traced to a
+request is also listed, as `REVIEW`. Without Node everything is `REVIEW`.
+
+On a very large app, with thousands of functions that call each other, the analysis can reach its work
+limit. What was found until then is reported, and each function that was not followed to the end is listed
+as an analysis gap: a flow through it may be missing. Where functions call each other in circles, details
+of large objects are given up after a while, which can make a certain finding `REVIEW`.
+
+Not covered: libraries that are not in the tables, Prisma filter objects, Redis, the name of a view given
+to `render`, and validation by schema libraries other than a direct `zod` number or string.
+
+## Places and addresses (data flow)
+
+The same data-flow analysis, with its own tables (`checks/jsengine/taint_tables_places.py`) and findings
+(`checks/jsengine/rules_places.py`). There is one finding for each rule and sink line. All of it is server
+code.
+
+- **JS-PATH-001** path traversal: `fs`, `fs/promises`, `fs-extra`, `res.sendFile`/`download`, static roots,
+  archives that are opened or unpacked. `path.join`, `resolve` and `normalize` do not clean a name;
+  `path.basename` does. A sender given a fixed `root` is safe. A `startsWith` check counts only as complete
+  on a resolved path and with a separator; otherwise the finding is `REVIEW`. Zip slip (an archive entry
+  name that is part of a written path) is always `REVIEW`.
+- **JS-SSRF-001**: `fetch`, `axios`, `got`, `undici`, `node-fetch`, `superagent`, `needle`, Nest's
+  `HttpService`, `http(s)`, `net`, WebSocket, `page.goto` and a few more. Certain when the request can set
+  the address or its host. With a host written in the code, request data in the path or query is `REVIEW`,
+  and quiet when it goes through `encodeURIComponent`; the same holds for a `baseURL` and for an address
+  written to `url.href`. When a condition tests the host, also through a constant, the finding is `REVIEW`.
+- **JS-REDIR-001** open redirect: the `redirect` calls of the frameworks, `NextResponse.redirect`,
+  `next/navigation`, and `Location` headers. A target that starts with a fixed path (`/users/`) or a fixed
+  host is safe; a bare `/` before the value is not (`//host`). The `Referer`, the request's own path and
+  the `Host` header are `REVIEW`, also when a query parameter was written into the request's own address.
+- **JS-INJ-006** headers: a header name or object taken from the request, and `Set-Cookie` values. Other
+  values are `low` `REVIEW`: current Node refuses line breaks in them.
+
+A value that was not traced is listed only for the calls the earlier pattern checks listed (`fs` reads and
+writes, `fetch`, `axios`/`http`/`https` methods, `.redirect`), as `low` `REVIEW`, one for each line, in
+`.js` and `.ts` files. Constants, the environment, paths built from `__dirname`, and file reads in build
+scripts are left out.
+
+The same kind of finding is given, in every file, for an address whose URL object may have another host by the
+time of the call although no request data was traced to it: the host is written through a second name, an
+object, a callback or a helper of the project, it is read back with `url.origin`, or the object is handed to a
+package together with a value that is not a constant.
+
+Not covered: browser redirects (`location.href`); `headers.set` on a response made with `new Response`;
+an archive entry name handed to another function.
+
+## Output and logs (data flow)
+
+The same data-flow analysis (`checks/jsengine/taint_tables_output.py`, `checks/jsengine/rules_output.py`).
+Server code only.
+
+- **JS-XSS-001** request data in an HTML response. HTML is: a type that says so, Express `res.send(string)`
+  with no type (a string without one is text in Fastify and Hono `c.body`; there, and for a Koa body that
+  does not start with `<`, HTML set on some path, in a hook or in middleware is `REVIEW`), a Koa body that starts with `<`, Hono `c.html`, a `Response` with an HTML header. JSON,
+  `text/plain`, redirects, files and objects (literals, whole `req.body`/`req.query`, database lookups on a
+  model or `prisma`) are not reported. Only `res.type` and `ctx.response.type` are read as a type, not a
+  `type` kept deeper (`res.locals.type`). A type set through another name of the response
+  (`const r = ctx.response`), also in a helper that is given it, or in Koa a type other than HTML set after
+  the body, is not trusted: the finding is `REVIEW`. Not seen: in Koa, an HTML type set after a body that
+  does not start with `<` (`ctx.body = 'Hi <b>' + q; ctx.type = 'html'`). `write`/`end` with no type, and a type that cannot be read, are
+  `REVIEW`. JSX, Hono's `html` tag, `escape-html`, `he`, `lodash.escape`, `validator.escape`, DOMPurify,
+  `sanitize-html`, `xss` and `encodeURIComponent` count as escaping (wherever the value is then put). A
+  function of the project that uses `replace` counts only when it surely replaces every `<` with its entity:
+  a global pattern for that one character (or a class that has it, or `replaceAll('<', ..)`), and the entity
+  as text, from a table written out, or from the character code.
+  A `raw()` of Hono that is not written directly into the `html` sent (in a helper, a `.map` callback or
+  JSX) and is given something that is not surely a constant makes the finding `REVIEW`.
+  `dangerouslySetInnerHTML` that visibly reads the request is `REVIEW`. A value that was not traced is
+  listed only when it is put into text with a tag in it.
+- **JS-XSS-002** unescaped template output: ejs `<%- %>`, handlebars and mustache `{{{ }}}` and `{{& }}`,
+  pug `!=` and `!{}`, nunjucks `| safe` or autoescape off. A render call with request data under a name the
+  template (or one it includes) writes this way is one finding at the call. Other unescaped outputs are
+  one `REVIEW` for each template; include, partial, layout and `body` calls are quiet. Vendored,
+  generated, linked, minified and large files are not read. In the template itself, a `replace`, a call
+  of another function or helper (also one from `app.locals`) or another nunjucks filter makes the finding
+  `REVIEW`, however complete the escaping looks. It stays certain through string methods that keep
+  markup (called on the value, not given it, as in `helpers.trim(q)`), a `replace` whose pattern cannot
+  match `<`, `String` and `JSON.stringify`, and where the value, not a number made of it, is also joined in
+  unchanged with `+`.
+- **JS-LOG-001** (`low`) log injection: `console`, `log4js`, Nest's `Logger`, and `winston` when the project
+  sets up a text format. Nest's `Logger` is `REVIEW` when the app sets a logger of its own, which may write JSON. There is one finding for each file, which lists the other lines. Quiet: pino,
+  bunyan and the Fastify and request loggers (JSON), objects and whole request parts, `JSON.stringify`,
+  headers and the address (no line break can be in them), and values that were not traced. A `replace`
+  removes line breaks only when it is global, covers both `\r` and `\n` in one pattern and puts in text
+  without them.
+
+Not covered: browser DOM sinks, `res.locals` in templates, values that reach `dangerouslySetInnerHTML`
+through a function or component, template engines not named above, and `pino-pretty`.
+
+## Objects and parsers (data flow)
+
+The same data-flow analysis (`checks/jsengine/taint_tables_objects.py`, `checks/jsengine/rules_objects.py`).
+Server code only. There is one finding for each rule and sink line.
+
+- **JS-PROTO-001** prototype pollution: request data as the key that picks the object of a nested write
+  (`obj[a][b] = v`, `obj[a][b]++`, also through a variable); a path followed by `reduce` or by a recursive
+  setter; `Object.assign`, `_.assign`, `_.extend` or `_.merge` into `obj[key]`; and request data merged by a
+  recursive merge written in the code or by a library (`lodash` `merge`, `defaultsDeep`, `set`, `deep-extend`,
+  `merge`, `dot-prop`, `set-value`, `object-path` and a few more) in a release the lock file or `package.json`
+  shows to be affected. An unknown release is `REVIEW`. A check that refuses `__proto__` (and `constructor`
+  for deeper paths), `Object.create(null)` and a fixed prefix in the key silence it; other checks leave
+  `REVIEW`. A single `obj[key] = v`, spread, and `Object.assign` into an object the key does not pick are not
+  reported.
+- **JS-RES-004** regular expressions: request data used as a pattern without an escape function (`RegExp`,
+  `$regex` in a MongoDB or Mongoose query, `match`, `matchAll` and `search` of a string; `REVIEW` when what
+  has the method may not be a string), and request text matched by a pattern written in the code that
+  backtracks without end (nested or overlapping repeats; `REVIEW` when the text is cut to a fixed length or a
+  length is compared). The patterns are parsed, never run.
+- **JS-DESER-001** `node-serialize`, `funcster`, `serialize-to-js`, `v8.deserialize`, `js-yaml` `load` before
+  version 4 without a safe schema, and custom tags. `JSON.parse` and `js-yaml` 4 are not reported.
+- **JS-XXE-001** `libxmljs`/`libxmljs2` with `noent` (or `replaceEntities`); `fast-xml-parser` with
+  `processEntities: true` is `REVIEW`. `xml2js` and `xmldom` are not reported.
+
+Not covered: validators that are handed a pattern (`zod`, `express-validator`), merges and setters that walk
+the objects in some other way than a recursive call or `reduce` with a start value, a path walk that a helper
+returns to its caller, writes by `Reflect.set` or `Object.defineProperty`, a `$regex` in a filter that is handed to
+a helper which makes the query (`const search = (f) => User.find(f)`), and other libraries.
+
+A key check written as an `if` is read as protecting although it does not in these forms, so the finding stays
+silent: `if (bad(k)) continue;` after the write, by a helper or written out; `try { if (bad(k)) throw .. }
+catch {}` followed by the write; and the check in an earlier loop over another object whose variable has the
+same name. The scan's notes list the lines of the key checks it relied on; look there whether each check stands
+before the write, in the same loop.
+
+## Records (data layer)
+
+Access to single records (`checks/jsengine/rules_records.py` and its `_common`, `_owner`, `_assign` and
+`_exposure` modules, tables in
+`checks/jsengine/taint_tables_records.py`): Mongoose, MongoDB, Sequelize, TypeORM, Prisma, Knex, Drizzle,
+`pg` and `mysql`. There is at most one finding for each route.
+
+- **JS-AUTHZ-004** ownership: a record is loaded, changed or deleted by an id from the request, and nothing
+  was found that ties it to the signed-in user. Code cannot show that a record is not meant to be shared,
+  or that no layer elsewhere scopes it, so every finding is `REVIEW`. It is `high` for a write or delete by
+  the id alone of a record whose schema was read and names a user, owner, tenant or account; else `medium`.
+  Reads are `low`, one for each model. Records that nobody owns are one finding for each file and model.
+  Routes behind an admin or role check (one in front of the route, or a test of the user's role or flag that
+  turns the request away, on every path to the write) are one `low` finding for the app, or one for each route
+  file past 12 routes; it names every route and its check. Quiet: the filter also holds the user (`where: {id, userId: req.user.id}`), a field of the
+  record or of one it belongs to (or the id) is compared with the user and the request is refused, a second query asks for both, or
+  the query is on the user's own object. The handler, the functions it calls and the middleware that the
+  login engine found in front of it (app, router, mount, hooks, options) are all read. The user is
+  recognised as `req.user`, `req.session`, `req.auth`, `req.decoded`, `req.oidc`, `res.locals.user`,
+  `ctx.state`, `c.var.jwtPayload`, what a session call or a first-party helper that returns one answers, and
+  `getStore()`. A hook, plugin, default scope, subscriber or row level security set up for the whole app is
+  named in the finding, which is then not `high`.
+  A comparison counts only when it compares who the user is (an id, an email, the user itself; not their
+  status, address or token) with the key or with a field that names an owner or an id, on the record that is
+  used or one that leads to it, and a failed comparison really stops the write: it returns or throws (or the
+  write is inside the branch). `next(err)` without `return` stops nothing in a handler, an `async` helper
+  must be awaited, and a condition joined by `&&` to something other than a role, a permission, a membership
+  looked up for this record or the record being there does not count. The same holds for an `if` around the
+  check, or around the call of the helper that holds it, when the write is reached without it. A read is quiet
+  only when nothing built from the record goes into a response on the other way out. A filter leads from a
+  checked record to another only by an id, not by a shared field. A comparison used for a label, one that only sends a status, one that refuses
+  the owner and lets the others through, a query whose answer is never tested, and a value that may come from
+  the request as well as from the user count for nothing. A comparison that may be the check but could not be
+  shown to be one is named in the finding. A check of the user's role, against a literal, a constant or a
+  list, is a role check and never ownership. A converted id (`+id`, `Number(..)`, `ParseIntPipe`) is still
+  the client's, `save` with an id is a write, and SQL that reaches the database through a wrapper is read at
+  its caller.
+- **JS-AUTHZ-005** mass assignment: the request body or query, a spread of it, a part of it that holds an
+  object (`req.body.user`, `const { data } = await req.json()`), or a loop that copies it field by field
+  is written to a record. Every finding is `REVIEW`: what keeps a field out may stand where it is not seen.
+  `high` where the request object goes in as a whole and the model declares a privileged field that the code
+  was not seen to set itself; check whether the client can set it. A loop that copies field by field and a
+  field taken by name are `medium`. One finding for each route, on its most serious write; the text names the
+  others. Also reported: a schema with no field that gives a right or names an owner; a privileged field (`role`,
+  `isAdmin`, ...) that the code sets itself on every path before the write (on the body, a copy or the
+  record, also with `set` or `Object.assign`), which the text then does not list as the client's; a
+  privileged field written only on some paths or from its own value (a default); a call that is given what is
+  written and whose answer is not used; a middleware, validator or pipe that is not understood, on the
+  route or for the whole app (a Nest pipe other than `ValidationPipe` from `@nestjs/common`, an Express
+  `use` of a filter); and a record that is only known by being saved (`req.user`). A privileged field taken
+  from the body by name (also through `||`, `??`, `? :`, a spread, `$set` and like operators or
+  `record.role = ..`), by `pick` or by a `zod` object is `REVIEW` when no role check is on the way: one that
+  refuses, or that holds a role written in the code. Quiet: other named fields, `pick`, a `zod`
+  object schema (not `passthrough`), `joi` with `stripUnknown`, a Nest DTO behind a global `ValidationPipe`
+  with `whitelist`, a body schema with `additionalProperties: false` on that route. Settings are read from
+  the code, not from comments or test files.
+- **JS-AUTHZ-006** exposure: a whole record with a secret field (password, hash, token, secret, salt, ...)
+  is sent. The schema is read from Mongoose, Sequelize, TypeORM, Prisma (`*.prisma`) and Drizzle
+  definitions. Followed: a record made or saved here (`select: false` keeps nothing back from it), query
+  callbacks, `map` and `then` (judged by what they return), an index, a pair, `rows`, `returning()`,
+  `_doc`, `dataValues`, a name given one value after another, and related records however deep. Every
+  finding is `REVIEW`: what takes the field out may stand where it is not seen. Quiet: `select`/`omit`/`exclude` (imported lists too), `select: false`, a
+  `toJSON` transform or method that takes the field out, `@Exclude` with `ClassSerializerInterceptor`, a
+  Fastify response schema for the status that is sent that does not list the field, `delete` or a rest copy
+  of a plain object (`_doc` and `dataValues` are plain), and writing `undefined`, `null`, a fixed text or a
+  flag over the field (also with `set`). A `delete` or a write counts only when it is made on every path, on
+  the object itself, before the send. A new hash or token written to the field is still sent. On a Mongoose or Sequelize
+  document that is not lean, `delete` and a rest copy of the document itself take nothing out. Also reported,
+  and named in the text: an unread transform, a plugin, a list of fields that could not be read, a helper that picks keys as it
+  runs, a record handed to project code that is not read, a Nest interceptor other than
+  `ClassSerializerInterceptor` or a decorator that was not read, code that rewrites `res.json` or
+  `res.send`, a response schema that could not be read or that names the field somewhere else than where the
+  record stands, a removal on some paths only, after the send or from a nested object, any other call that is
+  given the record, another name for the record that is changed, and a `User` or `Account` whose schema was not
+  found. One finding for each place; other models sent by the same route are named in it.
+
+Shown as `low` although it may be more: a delete or write after `if (role === 'admin') { ..; return; }`,
+which everyone but an admin reaches, counts as behind a role check.
+
+Not covered, and silent:
+
+- A record that a stranger gets first and the owner after it, both from the same handler
+  (`if (o.owner !== req.user.id) return res.render('show', { o }); res.render('edit', { o });`).
+- An ownership check inside a `switch`, or behind `&&` as a statement (`strict && assertOwner(o, user)`).
+- A privileged field set to a fixed value on picked data and then again from the request
+  (`data.role = 'user'; if (req.body.role) data.role = req.body.role;`).
+- Next.js server actions, for 004 and 005. `getServerSideProps` is read; values that a page component
+  is otherwise given are not.
+- Tagged templates (`prisma.$executeRaw`, `sql`), and raw SQL other than a fixed `WHERE`.
+- Ids that were not traced to a request, and keys that are not named like an id (`slug`, `token`).
+- A record given to a first-party helper that sends it (`ok(res, user)`).
+- A privileged field written over a record by a helper the record is handed to, and a body filter that is
+  set up for the whole app under a name that says nothing and is not read.
+- A record sent through a package's serializer, `req.user` sent as it is, and a record read from a
+  property of another object.
+- Ownership rules that live only in the database, with nothing in the code that names them.
 
 ## What still needs a human
 
@@ -512,8 +726,7 @@ with a non-literal argument, never a real taint trace.
 - **What authentication actually proves** -- the engine sees that a middleware denies
   unauthenticated requests, not whether it checks the right credential, role or tenant.
 - **Unknown routes** -- every REVIEW finding is a pointer, not a verdict.
-- **No SQL injection check** for JS -- raw SQL built by template-literal interpolation is
-  not detected; trace it by hand.
+- **Injection in libraries the tables do not list**, and every `REVIEW` injection finding -- trace it by hand.
 - **CORS** is checked for the `cors` package only; `next.config.*` `headers()` is not.
 - **No framework-version findings** -- an outdated `express`/`next`/`hono` is not flagged; the installed
   `next` version is read only to decide whether middleware can be relied on.

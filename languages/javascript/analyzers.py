@@ -8,7 +8,9 @@ order of that table: all discoveries first, then the resolutions, so no result d
 which analyzer is asked first. Results are cached on `model.cache`.
 
 Findings tied to a framework's routes (JS-AUTHZ-001, IDOR-001) go to that framework's
-analyzer. Project-wide findings (JS-AUTHZ-002, JS-CFG-001, JS-NODE-001, dangerous sinks)
+analyzer. Project-wide findings (JS-AUTHZ-002, JS-AUTHZ-004 to -006, JS-CFG-001, JS-INJ-*, JS-PATH-001,
+JS-SSRF-001, JS-REDIR-001, JS-XSS-*, JS-LOG-001, JS-PROTO-001, JS-RES-004, JS-DESER-001, JS-XXE-001,
+JS-NODE-001)
 go to the owner, the first JS analyzer that runs in the scan, whatever the detector found,
 so a forced `--framework` never drops them.
 
@@ -23,7 +25,8 @@ from pathlib import Path
 from checks import idor as idor_checks
 from checks.jsengine import (auth, auth_fastify, auth_nestjs, auth_nextjs, project, routes_express, routes_fastify,
                              routes_hono, routes_koa, routes_nestjs, routes_nextjs, routes_node, rules_auth,
-                             rules_cors, rules_node)
+                             rules_cors, rules_injection, rules_node, rules_objects,
+                             rules_output, rules_places, rules_records, taint)
 from checks.jsengine.common import mark_test_routes, unrun
 from checks.jsengine.exprs import is_test_file
 from checks.jsengine.project import ProjectModel
@@ -31,7 +34,6 @@ from core import failures
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.registry import register
-from languages.javascript.dangerous_sinks import detect_dangerous_sinks
 
 # name -> (discover(model) -> (routes, context), resolve(model, route, context), never(model, context))
 _FRAMEWORKS = {
@@ -138,8 +140,19 @@ def _results(model: ProjectModel, target: Path) -> dict:
     shared = list(authz2.values())
     shared += _guarded(model, "rules_cors", lambda: rules_cors.check(model), [])
     shared += _guarded(model, "rules_node", lambda: rules_node.check(model), [])
-    shared += _review(model, _guarded(
-        model, "dangerous_sinks", lambda: detect_dangerous_sinks(target), []))
+    shared += _guarded(model, "rules_injection", lambda: rules_injection.check(
+        model, [r for fw in _FRAMEWORKS for r in out[fw][0]]), [], "injection was not checked")
+    shared += _guarded(model, "rules_places", lambda: rules_places.check(
+        model, [r for fw in _FRAMEWORKS for r in out[fw][0]]), [],
+        "paths, outbound addresses, redirects and headers were not checked")
+    shared += _guarded(model, "rules_output", lambda: rules_output.check(
+        model, [r for fw in _FRAMEWORKS for r in out[fw][0]]), [], "cross-site scripting and logs were not checked")
+    shared += _guarded(model, "rules_objects", lambda: rules_objects.check(
+        model, [r for fw in _FRAMEWORKS for r in out[fw][0]]), [],
+        "prototype pollution, regular expressions, deserialization and XML entities were not checked")
+    shared += _guarded(model, "rules_records", lambda: rules_records.check(
+        model, [r for fw in _FRAMEWORKS for r in out[fw][0]]), [],
+        "ownership of records, mass assignment and exposed fields were not checked")
     _guarded(model, "mark_test_routes", lambda: mark_test_routes(
         model, [r for fw in _FRAMEWORKS for r in out[fw][0]]), None)
     for fw in _FRAMEWORKS:
@@ -214,15 +227,19 @@ def _left_out(model: ProjectModel, target: Path, running: list[str]) -> list[str
     return notes
 
 
-def _route_gaps(model: ProjectModel, notes: list[str]) -> list[tuple[str, int, str]]:
+def _analysis_gaps(model: ProjectModel, notes: list[str]) -> list[tuple[str, int, str]]:
     """The places where routes may be missing from the list: those the engine kept, and each note that
-    names one. Test files the app cannot load are left out, the others come last."""
+    names one (test files the app cannot load are left out); and what the data-flow analysis did not
+    follow. Test files come last."""
     gaps = dict(model.cache.get("js_route_gaps", {}))
+    gaps.update(model.cache.get("js_unread", {}))
     for note in notes:
         m = re.match(r"(.+?):(\d+): (.*not (?:be )?listed.*)", note)
         if m and not unrun(model, m[1]):
             gaps.setdefault((m[1], int(m[2]), m[3]))
-    return sorted(gaps, key=lambda g: (is_test_file(g[0]), g))
+    found = set(gaps)
+    found.update(_guarded(model, "data-flow gaps", lambda: taint.gaps(model), []))
+    return sorted(found, key=lambda g: (is_test_file(g[0]), g))
 
 
 class _JsAnalyzer(BaseFrameworkAnalyzer):
@@ -267,7 +284,7 @@ class _JsAnalyzer(BaseFrameworkAnalyzer):
         if self.peer_frameworks is not None and not self.model.cache.get("notes_taken"):
             notes += _left_out(self.model, self.target_path, self.peer_frameworks)
         if not self.model.cache.get("notes_taken"):
-            result.analysis_gaps = _route_gaps(self.model, notes)
+            result.analysis_gaps = _analysis_gaps(self.model, notes)
         self.model.cache["notes_taken"] = True
         result.notes = notes
         result.js_model = self.model  # for `postprocess`
