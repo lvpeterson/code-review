@@ -26,6 +26,13 @@ def _provided(model) -> set:
     return out
 
 
+def program_of(model) -> "Program":
+    """The `Program` of the model, made once: it is only read."""
+    if "js_program" not in model.cache:
+        model.cache["js_program"] = Program(model)
+    return model.cache["js_program"]
+
+
 class Program:
     def __init__(self, model):
         self.model = model

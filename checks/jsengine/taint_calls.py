@@ -124,6 +124,20 @@ def match(sym: tuple, wanted: tuple) -> str | None:
     return "loose" if spec != "global" and _within(want, path) else None
 
 
+def _by_package(table: list) -> dict:
+    """package -> [(place in the table, parsed symbol, entry)]: an entry only matches symbols of its package."""
+    out: dict = {}
+    for at, (wanted, entry) in enumerate(table):
+        out.setdefault(wanted[0], []).append((at, wanted, entry))
+    return out
+
+
+def _entries(by_package: dict, syms) -> list:
+    """The entries for the packages of `syms`, in the order of the table."""
+    found = [x for package in {s[0] for s in syms} for x in by_package.get(package, ())]
+    return [(wanted, entry) for _, wanted, entry in sorted(found, key=lambda x: x[0])]
+
+
 class Calls:
     def __init__(self, solver, sinks, sanitizers, models):
         self.solver = solver
@@ -132,6 +146,8 @@ class Calls:
         self.sinks = [(parse_symbol(s.symbol), s) for s in sinks]
         self.sanitizers = [(parse_symbol(s.symbol), s) for s in sanitizers]
         self.models = [(parse_symbol(m.symbol), m) for m in models]
+        self.sanitizers_of = _by_package(self.sanitizers)
+        self.models_of = _by_package(self.models)
         self.by_last: dict = {}
         self.by_assign: dict = {}  # property -> sinks that are written to, not called
         self.by_return: dict = {}  # framework -> (property path, sink) for what a route handler returns
@@ -148,6 +164,7 @@ class Calls:
                          if not i.resolved and not i.spec.startswith((".", "/"))}
         self.patches: set = set()
         self.exporting: set = set()
+        self.exports: dict = {}  # file -> what it exports and hands on
 
     # -- names of other files ---------------------------------------------------
 
@@ -191,6 +208,18 @@ class Calls:
             return V.Val(syms=frozenset([("module:" + imp.resolved, ())]))
         return self.exported(frame, imp.resolved, name)
 
+    def exports_of(self, rel) -> tuple:
+        """({name: exports}, [(import, name)] of what `export .. from` hands on) of the file."""
+        got = self.exports.get(rel)
+        if got is None:
+            f = self.model.ir[rel]
+            named: dict = {}
+            for e in f.exports:
+                named.setdefault(e.name, []).append(e)
+            got = self.exports[rel] = named, [(imp, n) for imp in f.imports if imp.resolved in self.model.ir
+                                              for n in imp.names if n.get("local") is None]
+        return got
+
     def exported(self, frame, rel, name, depth=0) -> V.Val:
         """What the file `rel` exports as `name`."""
         key = (rel, name)
@@ -198,12 +227,10 @@ class Calls:
             return V.CONST
         self.exporting.add(key)
         try:
-            f = self.model.ir[rel]
             out = [self.solver.read_cell(frame, ("export", rel, name))]
             found = False
-            for e in f.exports:
-                if e.name != name:
-                    continue
+            named, handed_on = self.exports_of(rel)
+            for e in named.get(name, ()):
                 if e.value is not None:
                     found = True
                     out.append(self.value_in(frame, rel, e.value))
@@ -212,15 +239,14 @@ class Calls:
                     local = e.sym.rpartition("@")[0].rpartition("#")[2]
                     out.append(self.value_in(frame, rel, {"k": "name", "id": e.local or local, "sym": e.sym,
                                                           "line": e.line}))
-            for imp in f.imports:
-                for n in imp.names:
-                    if n.get("local") is None and n.get("exported") in (name, "*") and imp.resolved in self.model.ir:
-                        found = True
-                        wanted = name if n.get("imported") == "*" and n.get("exported") == "*" else n.get("imported")
-                        if n.get("imported") == "*" and n.get("exported") != "*":
-                            out.append(V.Val(syms=frozenset([("module:" + imp.resolved, ())])))
-                        else:
-                            out.append(self.exported(frame, imp.resolved, wanted, depth + 1))
+            for imp, n in handed_on:
+                if n.get("exported") in (name, "*"):
+                    found = True
+                    wanted = name if n.get("imported") == "*" and n.get("exported") == "*" else n.get("imported")
+                    if n.get("imported") == "*" and n.get("exported") != "*":
+                        out.append(V.Val(syms=frozenset([("module:" + imp.resolved, ())])))
+                    else:
+                        out.append(self.exported(frame, imp.resolved, wanted, depth + 1))
             if name != "default":
                 whole = self.solver.read_cell(frame, ("export", rel, "default"))
                 if whole is not V.CONST:
@@ -511,13 +537,13 @@ class Calls:
         return V.doubt(out, f"the call `{name}` on line {line} could not be followed")
 
     def tables(self, frame, fnv, recv, args, name) -> V.Val | None:
-        for wanted, s in self.sanitizers:
+        for wanted, s in _entries(self.sanitizers_of, fnv.syms):
             if any(match(sym, wanted) for sym in fnv.syms):
                 everything = V.join_all(V.flat(a) for a in args)
                 if "*" in s.kinds:
                     return V.CONST
                 return V.clean(V.as_text(everything), s.kinds).with_(unk=everything.unk)
-        for wanted, m in self.models:
+        for wanted, m in _entries(self.models_of, fnv.syms):
             found = next((x for sym in fnv.syms if (x := match(sym, wanted))), None)
             if found:
                 if m.passes is None:

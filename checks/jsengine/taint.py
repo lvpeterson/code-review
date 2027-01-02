@@ -16,7 +16,7 @@ from checks.jsengine import taint_doubts as D
 from checks.jsengine import taint_values as V
 from checks.jsengine.common import read_lines
 from checks.jsengine.taint_calls import Calls, _shifted
-from checks.jsengine.taint_scope import Program
+from checks.jsengine.taint_scope import program_of
 from checks.jsengine.taint_sources import Request, decorated, entries, handler_params
 from checks.jsengine.taint_types import Flow, Model, Sanitizer, Sink
 from checks.jsengine.taint_guards import narrow, path_of
@@ -107,7 +107,7 @@ class Solver:
     def __init__(self, model, routes, sinks, sanitizers, models, keep_converted=False):
         self.keep_converted = keep_converted  # a number made of request data is still the client's choice
         self.model = model
-        self.program = Program(model)
+        self.program = program_of(model)
         self.calls = Calls(self, sinks, sanitizers, models)
         self.entries = entries(model, routes)
         self.summaries: dict[str, Summary] = {}

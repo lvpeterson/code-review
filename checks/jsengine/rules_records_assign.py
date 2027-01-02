@@ -10,7 +10,7 @@ from checks.jsengine.bindings import resolve_value
 from checks.jsengine.handlers import resolve_handler
 from checks.jsengine.exprs import pattern_names, text as render
 from checks.jsengine.findings import js_finding
-from checks.jsengine.ir import _walk, iter_calls
+from checks.jsengine.ir import _walk, body_nodes, iter_calls
 from checks.jsengine.taint_tables_records import MASS_RULE
 from checks.jsengine.rules_records_common import (_PRIVILEGE, _ROLE_FIELD, _method, _links, _OWNER_FIELD, Code, Where,
                                                   _value_of, _props, _prop, _is_record, _strings_of, _state, _name,
@@ -125,7 +125,7 @@ class Mass:
                 inner = self.kind(owner, value, depth + 1)
                 if inner:
                     if any(d.get("k") == "unary" and d.get("op") == "delete"
-                           and render((d.get("e") or {}).get("obj") or {}) == e.get("id") for d in _walk(owner.body)):
+                           and render((d.get("e") or {}).get("obj") or {}) == e.get("id") for d in body_nodes(owner)):
                         return _FILTERED, "some fields are removed first"
                     return inner
             added = [{"key": k, "value": v} for k, v in code.fields(owner, e.get("id"))]
@@ -148,7 +148,7 @@ class Mass:
             return self._checked_by_route(e)
         targets = code.called(fn, e)
         if targets:
-            return _worst([self.kind(t, d["e"], depth + 1) for t in targets for d in _walk(t.body)
+            return _worst([self.kind(t, d["e"], depth + 1) for t in targets for d in body_nodes(t)
                            if d.get("k") == "return" and d.get("e")])
         inner = _worst([self.kind(fn, a, depth + 1) for a in args])
         if name in _PARSES:
@@ -298,7 +298,7 @@ class Mass:
             if re.search(r"Object\.(keys|entries)\([^)]*\)[\s\S]{0,40}?\.(every|some|filter)\(", source) \
                     or re.search(r"\.(includes|has)\(\s*(key|k|field|prop)\b", source):
                 return _FILTERED, "the keys may be checked against a list first"
-            for d in _walk(g.body):
+            for d in body_nodes(g):
                 if d.get("k") == "unary" and d.get("op") == "delete" \
                         and where.client_read(g, (d.get("e") or {}).get("obj")):
                     return _FILTERED, "some fields are removed first"
@@ -414,7 +414,7 @@ def _written(code: Code, entry: Entry, where: Where) -> list:
                  for c in iter_calls(fn) if _method(c) == "save"}
         saved |= {render(a) for c in iter_calls(fn) if _method(c) == "save" for a in c.get("args") or []}
         found = []
-        for d in _walk(fn.body):
+        for d in body_nodes(fn):
             if d.get("k") in ("assign", "assignx") and (d.get("target") or {}).get("k") == "member":
                 target = d["target"]
                 found.append((target.get("obj"), target.get("prop"), d.get("value"), d.get("line", 0)))
@@ -581,7 +581,7 @@ def _set_on(code, where: Where, fn, e, use, after=0, depth=0) -> set:
     held = render(e)
     out = set()
     for g in [owner] + ([x for x in where.fns if x is not owner] if held.startswith(("req.", "ctx.")) else []):
-        for d in _walk(g.body):
+        for d in body_nodes(g):
             if d.get("line", after) < after:
                 continue
             out |= {key for key, value in _writes_of(d, held)
@@ -627,7 +627,7 @@ def _touched(where: Where, fn, call, data) -> set:
     held = {render(e) for e, _ in data}
     held |= {render(a) for a in (call.get("args") or [])[:1]}
     held |= set(_names_of(fn, call)) if call.get("k") == "new" else set()
-    return {key for g in where.fns for d in _walk(g.body) for h in held for key, _ in _writes_of(d, h)} - {None}
+    return {key for g in where.fns for d in body_nodes(g) for h in held for key, _ in _writes_of(d, h)} - {None}
 
 
 def _unread_write(code, where: Where, fn, call, data) -> Optional[str]:
@@ -638,7 +638,7 @@ def _unread_write(code, where: Where, fn, call, data) -> Optional[str]:
     made = call.get("k") == "new"  # it is written later, by what saves it
     held |= set(_names_of(fn, call)) if made else set()
     held = {h for h in held if h not in ("?", "obj", "arr")}
-    for s in _walk(fn.body):
+    for s in body_nodes(fn):
         c = s.get("e") if s.get("k") == "expr" else s
         while (c or {}).get("k") == "await":
             c = c.get("e")
@@ -693,7 +693,7 @@ def _role_checked(where: Where) -> bool:
     """Does anything on the way test a role or a flag of the user, and refuse on it or name the role? A test
     of the user's own record against what the client sends is neither."""
     for fn in where.fns:
-        for s in _walk(fn.body):
+        for s in body_nodes(fn):
             if s.get("k") not in ("if", "cond"):
                 continue
             cond = s.get("cond") or s.get("test")
@@ -718,7 +718,7 @@ def _body_of(where: Where, fn, e) -> Optional[str]:
 def _copies(code: Code, where: Where, fn) -> list:
     """(function, the loop's statements, the loop's names, line) of each walk over the whole body."""
     out = []
-    for s in _walk(fn.body):
+    for s in body_nodes(fn):
         if s.get("k") == "loop" and s.get("head") and _body_of(where, fn, s["head"][0]):
             body = s.get("body") or []
             first = body[0] if body and body[0].get("k") == "var" else {}
@@ -766,7 +766,7 @@ def _saves_only(model, file: str, line: int, made: int) -> bool:
     """Does the line only store what line `made` built: `const u = repo.create(body); await repo.save(u);`, or
     the two nested over several lines?"""
     for fn in model.ir[file].functions:
-        nodes = list(_walk(fn.body))
+        nodes = list(body_nodes(fn))
         calls = [n for n in nodes if n.get("k") == "call" and n.get("line") == line and n.get("args")]
         if not calls:
             continue

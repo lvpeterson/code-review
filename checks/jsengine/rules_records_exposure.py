@@ -8,7 +8,7 @@ from typing import NamedTuple, Optional
 from checks.jsengine.bindings import resolve_function, resolve_value
 from checks.jsengine.exprs import pattern_names, text as render
 from checks.jsengine.findings import js_finding
-from checks.jsengine.ir import _walk, iter_calls
+from checks.jsengine.ir import _walk, body_nodes, iter_calls
 from checks.jsengine.taint_tables_records import EXPOSURE_RULE, READS
 from checks.jsengine.rules_records_common import (_DB_PACKAGES, _sensitive, _method, _links, Code, Where, _value_of,
                                                   _props, _prop, _key_of, Schemas, _strings_of, _state, _name, Entry)
@@ -139,7 +139,7 @@ class Exposure:
 
     def _position(self, fn, name) -> Optional[int]:
         """Where `name` stands in an array pattern: `const [n, users] = ..`."""
-        for d in _walk(fn.body):
+        for d in body_nodes(fn):
             pattern = d.get("pattern") if d.get("k") == "var" else None
             if pattern and pattern.get("k") == "arr":
                 for i, item in enumerate(pattern.get("items") or []):
@@ -186,7 +186,7 @@ class Exposure:
                 deleted.update(removed)
             unsure.update(unread)
         aliases = {}  # the name of a loop or a callback for the elements -> why its removals do not count
-        for d in _walk(fn.body):
+        for d in body_nodes(fn):
             if d.get("k") == "call" and _method(d) in ("forEach", "map") and d.get("args") \
                     and ((d.get("callee") or {}).get("obj") or {}).get("id") == name:
                 each = self.code.function(d["args"][0].get("ref")) if d["args"][0].get("k") == "func" else None
@@ -249,7 +249,7 @@ class Exposure:
     def _other_names(self, fn, name) -> set:
         """`const d = user._doc`: the other names of the record."""
         out = set()
-        for d in _walk(fn.body):
+        for d in body_nodes(fn):
             value = d.get("init") if d.get("k") == "var" else d.get("value") if d.get("k") == "assign" else None
             other = d.get("name") if d.get("k") == "var" else (d.get("target") or {}).get("id")
             value = value or {}
@@ -272,7 +272,7 @@ class Exposure:
                 return [(self.at[1], self.at[2])]
             for child, parent in zip(chain, chain[1:]):
                 if parent is fn:
-                    node = next((d for d in _walk(fn.body) if d.get("k") == "func" and d.get("ref") == child.id), None)
+                    node = next((d for d in body_nodes(fn) if d.get("k") == "func" and d.get("ref") == child.id), None)
                     if node is not None:
                         _, blocks, line = _place(fn, node)
                         return [(blocks, line)]
@@ -377,7 +377,7 @@ class Exposure:
 
     def _picks_keys(self, fn) -> bool:
         """Does the helper take keys out that are only known as it runs?"""
-        for d in _walk(fn.body):
+        for d in body_nodes(fn):
             if d.get("k") == "unary" and d.get("op") == "delete" and _key_of(d.get("e") or {}) is None:
                 return True
             if d.get("k") == "call" and _method(d) in ("fromEntries", "keys", "entries"):
@@ -454,11 +454,11 @@ class Exposure:
                             if r.live or r.fields - removed]
                     else:
                         self.env[f.id, node.get("id")] = []
-        return [x for d in _walk(f.body) if d.get("k") == "return" and d.get("e")
+        return [x for d in body_nodes(f) if d.get("k") == "return" and d.get("e")
                 for x in self.leaked(f, d["e"], depth + 1)]
 
     def _removed(self, fn, rest) -> set:
-        for d in _walk(fn.body):
+        for d in body_nodes(fn):
             if d.get("k") == "var" and d.get("pattern"):
                 names = list(pattern_names(d["pattern"]))
                 if rest in [n.get("id") for n, _, _ in names]:
@@ -605,7 +605,7 @@ class Exposure:
         holder = (call.get("callee") or {}).get("obj")
         targets = code.called(fn, call)
         if targets:
-            out = [x for t in targets for d in _walk(t.body) if d.get("k") == "return" and d.get("e")
+            out = [x for t in targets for d in body_nodes(t) if d.get("k") == "return" and d.get("e")
                    for x in self.leaked(t, d["e"], depth + 1)]
             return [r._replace(sure=False) for r in out] if any(self._picks_keys(t) for t in targets) else out
         if name in _PLAIN:
@@ -824,10 +824,10 @@ def _sent(code: Code, entry: Entry) -> list:
     framework = entry.route.meta.get("framework") or "express"
     inner = [handler]
     for fn in inner:  # the callbacks, and theirs
-        inner += [f for d in _walk(fn.body) if d.get("k") == "func" and (f := code.function(d.get("ref")))
+        inner += [f for d in body_nodes(fn) if d.get("k") == "func" and (f := code.function(d.get("ref")))
                   and len(inner) < 40]
     for fn in inner:
-        for d in _walk(fn.body):
+        for d in body_nodes(fn):
             k = d.get("k")
             if k == "call" and _method(d) in _SENDS and d.get("args"):
                 holder = (d.get("callee") or {}).get("obj") or {}
@@ -838,7 +838,7 @@ def _sent(code: Code, entry: Entry) -> list:
             elif k == "assign" and render(d.get("target") or {}) in ("ctx.body", "ctx.response.body"):
                 out.append((fn, d.get("value"), d.get("line", 0)))
     if framework in ("nestjs", "fastify", "hono") or entry.route.handler_name == "getServerSideProps":
-        out += [(handler, d["e"], d.get("line", 0)) for d in _walk(handler.body)
+        out += [(handler, d["e"], d.get("line", 0)) for d in body_nodes(handler)
                 if d.get("k") == "return" and d.get("e")]
     return out
 

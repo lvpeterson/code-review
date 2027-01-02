@@ -9,7 +9,7 @@ import re
 from typing import Optional
 
 from checks.jsengine.exprs import text as render
-from checks.jsengine.ir import _walk, iter_calls
+from checks.jsengine.ir import _walk, body_nodes, iter_calls
 from checks.jsengine.taint_tables_records import READS
 from checks.jsengine.rules_records_common import (_GUARD_WORDS, _PERMISSION_CALL, _ROLE_FIELD, _OWNER_FIELD, _ID_KEY,
                                                   _method, _access, _root_of, _state, Code, Where)
@@ -114,7 +114,7 @@ def _traced(code: Code, where: Where, fn, e, keys: set, depth=0, seen=None, via=
             # `req.order`, put there by a middleware
             path = render(d)
             for g in where.fns:
-                for x in _walk(g.body):
+                for x in body_nodes(g):
                     if x.get("k") in ("assign", "assignx") and render(x.get("target") or {}) == path \
                             and (g.id, path) not in seen:
                         seen.add((g.id, path))
@@ -126,7 +126,7 @@ def _traced(code: Code, where: Where, fn, e, keys: set, depth=0, seen=None, via=
                     seen.add((t.id, "return", id(d)))
                     inside = _called_by(where, t, fn, d)
                     if any(_traced(code, inside, t, r.get("e"), keys, depth + 1, seen, id(d))
-                           for r in _walk(t.body) if r.get("k") == "return"):
+                           for r in body_nodes(t) if r.get("k") == "return"):
                         return True
         elif k == "name" and d.get("id") not in ("req", "request", "res", "next", "ctx"):
             found = code.lookup(fn, d.get("id"))
@@ -177,7 +177,7 @@ def _anchors(code: Code, where: Where, access) -> set:
             elif value.get("k") == "name":
                 out.add(value.get("id"))
     for g in where.fns:
-        for d in _walk(g.body):
+        for d in body_nodes(g):
             if d.get("k") in ("assign", "assignx") and render(d.get("target") or {}) in out:
                 out.add(render(d.get("value") or {}))
     return out
@@ -269,7 +269,7 @@ def _exempt(code: Code, where: Where, way, fn, leaf, value: bool, keys: set) -> 
 
 def _is_statement(fn, call) -> bool:
     """Is the call a statement of its own, so that what it answers is thrown away?"""
-    for s in _walk(fn.body):
+    for s in body_nodes(fn):
         if s.get("k") == "expr":
             e = s.get("e")
             while (e or {}).get("k") == "await":
@@ -340,7 +340,7 @@ def _waited(helper, caller, call) -> bool:
     """Does the caller wait for what an `async` helper answers, or hand it on?"""
     if not helper.is_async:
         return True
-    for d in _walk(caller.body):
+    for d in body_nodes(caller):
         k = d.get("k")
         inner = d.get("e") if k in ("await", "return") else \
             (d.get("callee") or {}).get("obj") if k == "call" and _method(d) == "then" else None

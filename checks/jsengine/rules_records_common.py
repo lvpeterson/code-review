@@ -11,8 +11,8 @@ from checks.jsengine.bindings import resolve_function, resolve_value
 from checks.jsengine.common import is_test_file, read_lines
 from checks.jsengine.exprs import pattern_names, text as render
 from checks.jsengine.handlers import resolve_handler
-from checks.jsengine.ir import _walk, iter_calls
-from checks.jsengine.taint_scope import Program
+from checks.jsengine.ir import _walk, body_nodes, iter_calls
+from checks.jsengine.taint_scope import program_of
 from checks.jsengine.taint_tables_records import BY_ID, CHAINS, CHANGES, CREATES, DELETES, RAW, READS, SETS
 from core.fsutil import iter_files
 
@@ -91,7 +91,7 @@ class Code:
 
     def __init__(self, model):
         self.model = model
-        self.program = Program(model)
+        self.program = program_of(model)
         self.calls_by_line: dict = {}  # (rel, line) -> [(fn, call)]
         for rel, f in model.ir.items():
             for fn in f.functions:
@@ -100,6 +100,8 @@ class Code:
         self._defs: dict = {}
         self._fields: dict = {}
         self._targets: dict = {}
+        self._called: dict = {}
+        self._reached: dict = {}
         self._text = None
         self._settings = None
 
@@ -152,7 +154,7 @@ class Code:
         out = self._defs.get(fn.id)
         if out is None:
             out = self._defs[fn.id] = {}
-            for d in _walk(fn.body):
+            for d in body_nodes(fn):
                 k = d.get("k")
                 if k == "var":
                     if d.get("name"):
@@ -171,7 +173,7 @@ class Code:
         out = self._fields.get(fn.id)
         if out is None:
             out = self._fields[fn.id] = {}
-            for d in _walk(fn.body):
+            for d in body_nodes(fn):
                 if d.get("k") in ("assign", "assignx"):
                     target = d.get("target") or {}
                     if target.get("k") == "member" and (target.get("obj") or {}).get("k") == "name":
@@ -202,6 +204,13 @@ class Code:
 
     def called(self, fn, call: dict) -> list:
         """The first-party functions that are what is called."""
+        key = (fn.id, id(call))
+        if key not in self._called:
+            # the call is kept too, so that its id is never that of another one
+            self._called[key] = call, self._find_called(fn, call)
+        return self._called[key][1]
+
+    def _find_called(self, fn, call: dict) -> list:
         rel = self.rel(fn)
         callee = call.get("callee") or {}
         found = resolve_function(self.model, rel, callee, fn)
@@ -229,6 +238,12 @@ class Code:
 
     def reach(self, roots: list) -> list:
         """The roots and the first-party functions they call."""
+        key = tuple(fn.id for fn in roots)
+        if key not in self._reached:
+            self._reached[key] = self._find_reached(roots)
+        return list(self._reached[key])
+
+    def _find_reached(self, roots: list) -> list:
         out = {fn.id: fn for fn in roots}
         front = list(roots)
         for _ in range(_REACH):
@@ -402,7 +417,7 @@ class Where:
     def _answers_user(self, fn, depth) -> bool:
         """Does the function give back who is signed in, whatever it is called?"""
         def answer():
-            given = [d["e"] for d in _walk(fn.body) if d.get("k") == "return" and d.get("e")
+            given = [d["e"] for d in body_nodes(fn) if d.get("k") == "return" and d.get("e")
                      and d["e"].get("k") not in ("str", "num", "null", "bool")]
             return bool(given) and all(self.is_user(fn, g, depth + 1) for g in given)
         return self.once("answers", fn, "", False, answer)
@@ -721,14 +736,14 @@ def _key_of(e) -> Optional[str]:
 
 def _removes(code: Code, fn) -> Change:
     removed, kept, unread = set(), None, False
-    for d in _walk(fn.body):
+    for d in body_nodes(fn):
         target = d.get("e") if d.get("k") == "unary" and d.get("op") == "delete" else \
             d.get("target") if d.get("k") == "assign" else None
         if target and target.get("k") == "member":
             key = _key_of(target)
             unread = unread or key is None
             removed.add(key)
-    for d in _walk(fn.body):
+    for d in body_nodes(fn):
         if d.get("k") == "var" and d.get("pattern") and d["pattern"].get("k") == "obj":
             names = list(pattern_names(d["pattern"]))
             if any(p.get("spread") for p in d["pattern"].get("props") or []):
@@ -786,7 +801,7 @@ class Schemas:
         models = []
         for rel, f in code.model.ir.items():
             for fn in f.functions:
-                for d in _walk(fn.body):
+                for d in body_nodes(fn):
                     if d.get("k") == "var" and d.get("name"):
                         self._variable(rel, fn, d, schema_vars)
                     if d.get("k") == "call":
@@ -889,7 +904,7 @@ class Schemas:
         if not variable:
             return out
         for fn in self.code.model.ir[rel].functions:
-            for d in _walk(fn.body):
+            for d in body_nodes(fn):
                 if d.get("k") == "assign":
                     target = render(d.get("target") or {})
                     if target in (f"{variable}.methods.toJSON", f"{variable}.options.toJSON"):
