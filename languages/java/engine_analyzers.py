@@ -26,8 +26,9 @@ from core.models import EntryPoint, Finding, Route, ScanResult
 from core.registry import register
 
 _KINDS = ("spring", "webflux", "jaxrs", "servlet", "java")
-_NOT_SPRING = ("The IDOR, mass assignment, sort field and CORS checks of the older analyzer run for Spring projects "
-               "only, so no finding there is not proof of safety.")
+_NOT_SPRING = ("The presence checks of the older analyzer run for Spring projects only. Object ownership, mass "
+               "assignment, sort fields and CORS are checked here by the JAVA- rules, which report less, so no "
+               "finding there is not proof of safety.")
 
 
 # Rule modules without a flow of their own: (name, check(model, routes) -> findings, what is missing if it crashes).

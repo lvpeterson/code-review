@@ -1,0 +1,5 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://db.internal/shop
+    username: shop
+    password: "Rv7-nq2Lm8Tz4Kp"

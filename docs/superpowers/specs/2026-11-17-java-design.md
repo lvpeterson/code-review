@@ -938,10 +938,11 @@ REVIEW.
    label, no routes, same tabs as today).
 4. **No reuse of the old `checks/` modules.** The engine imports nothing from
    `checks/` outside `checks/javaengine/` (no `auth`, `idor`, `injection`,
-   `secrets`, `crypto`, ...). What it needs from them is small and is
-   reimplemented on the IR; hardcoded-secret patterns are copied from
-   `checks/secrets.py`, not imported. This keeps `SECRET-*` and `JC-*` out of
-   the `java` row. Shared `core/` helpers (`core/paths.py`, models, fsutil,
+   `crypto`, ...). What it needs from them is small and is reimplemented on the
+   IR. The one exception: the hardcoded-secret token patterns of
+   `checks/secrets.py` are imported, not copied, and an excluded edge in
+   `tests/owasp_inventory.py` keeps `SECRET-*` out of the `java` row (`JC-*`
+   stays out too). Shared `core/` helpers (`core/paths.py`, models, fsutil,
    rulescan helpers) are fine.
 5. **Ported tests.** Ported tests assert the new ids and the same
    behaviour (route paths and verbs, auth verdicts, which code is flagged);

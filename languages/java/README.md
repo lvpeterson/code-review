@@ -25,14 +25,16 @@ older checks run without a web layer too. Each route is listed by one analyzer.
   `JAVA-XSS-001` (injection, see below), `JAVA-XXE-001`, `JAVA-DESER-001`,
   `JAVA-XSS-002`, `JAVA-VALID-001`, `JAVA-INT-001` (see "Parsers, templates,
   validation and page tags"), `JAVA-FW-001` (routes not extracted) and `JAVA-PARSE-001` (parse
-  problems).
+  problems). Also the session, secret, dependency, object, configuration,
+  resource, logging and error handling rules, each in its own section below.
 - **New with the engine**: JAX-RS and servlet applications, WebFlux, and
   Quarkus and Camel projects (through JAX-RS or the fallback) get analysis where
   they got none before. Camel routes themselves are reported, not listed.
 - **Spring only**: IDOR-001, VALID-001/002, MASS-001, SORT-001, XML-001,
   PROXY-001, DESER-001, CMD-001, PATH-001, SSRF-001, SQLI-001, REDIRECT-001,
   CONFIG (CORS and framework version) and AUTH-003..006 (CSRF, actuator, cookie
-  flags). Non-Spring code gets none of these; the scan says so in a note, or in
+  flags). Non-Spring code gets none of these older checks, though the `JAVA-*`
+  rules cover many of the same flaws there; the scan says so in a note, or in
   a `JAVA-FW-001` finding when there is nothing else to show.
 - **Replaced**: AUTH-001 by `JAVA-AUTHZ-001` and AUTH-002 by `JAVA-AUTHZ-003`.
   CMD-001, PATH-001, SSRF-001 and SQLI-001 only where the engine reports the
@@ -86,7 +88,18 @@ its own, only to run its route checks:
 
 The engine resolves each route's login state from method annotations and the
 security configuration; "What's not covered at all" below lists where it
-answers `unknown`. The older rules that remain:
+answers `unknown`. Its access control findings:
+
+| Id | Reports |
+|---|---|
+| `JAVA-AUTHZ-001` | A route with no login requirement; REVIEW where the state cannot be told |
+| `JAVA-AUTHZ-002` | A filter, interceptor, voter, permission evaluator or authorization manager that never denies |
+| `JAVA-AUTHZ-003` | Method security annotations in a project that does not enable them |
+| `JAVA-AUTHZ-005` | A same-class call to a method whose security or transaction annotation needs the Spring proxy |
+| `JAVA-AUTHZ-007` | A `web.xml` or annotation security constraint that leaves HTTP methods uncovered |
+| `JAVA-AUTHZ-008` | A route excluded from Spring Security altogether (`web.ignoring()`) |
+
+The older rules that remain:
 
 - **AUTH-003** -- `.csrf(...).disable()`/`.csrf().disable()` found.
   Downgraded from `medium` to `info` when the *same enclosing method* also
@@ -180,6 +193,7 @@ side for exactly this reason.
   method, which bypasses Spring's AOP proxy entirely and silently never
   evaluates the annotation. The same "annotation present, enforcement
   mechanism never triggered" shape as `JAVA-AUTHZ-003`, just at the call-site level.
+  The engine reports it too, as `JAVA-AUTHZ-005`.
   Severity `high` if an auth annotation is involved, `medium` for
   `@Transactional`-only.
 - **CONFIG-002 (CORS)** -- a bare `@CrossOrigin` or explicit `origins="*"`.
@@ -343,7 +357,7 @@ high may be right.
 | `JAVA-INJ-002` | `JpaSort.unsafe`, PageHelper and MyBatis-Plus order calls, a `Sort`/`Pageable` handed to a native query | the sort object comes from a caller other than the handler | column names passed to other query builders |
 | `JAVA-INJ-004` | SpEL, OGNL, MVEL, JEXL, EL, `ScriptEngine`, Groovy | `SimpleEvaluationContext` is the only context in the method (else in the imports) | expression libraries not listed |
 | `JAVA-INJ-005` | templates built from input (FreeMarker, Velocity, Handlebars, Pebble) and view names from input | `TemplateEngine.process` (name or template); no Thymeleaf in the module; a helper builds the name | a view name returned by a method outside the controller |
-| `JAVA-INJ-006/007` | LDAP base and filter, XPath text, JNDI names | see "Certain only when unchecked" below | a JNDI name after a constant `java:` or host prefix is taken as safe |
+| `JAVA-INJ-006`, `JAVA-INJ-007` | LDAP base and filter, XPath text, JNDI names | see "Certain only when unchecked" below | a JNDI name after a constant `java:` or host prefix is taken as safe |
 | `JAVA-INJ-008` | request input in a CORS, cookie or content type header, or in a header name that is not constant (low) | always: containers reject CR and LF | other headers, `Content-Disposition` among them |
 | `JAVA-XSS-001` | input written to a response writer or returned as text | the content type is not set to HTML or cannot be read | a writer passed into a helper; the app's own encoder gives REVIEW |
 
@@ -726,7 +740,8 @@ What can be missed or suppressed:
 - RES-004 does not report a value whose type is a number, id or enum. A restricted or unknown type is REVIEW.
   split, replaceAll and matches on a receiver of unknown type (other than a lambda parameter) are not checked.
 - CONSUME-001 follows a StringBuilder that took the value, not other containers.
-- Any comparison of a count or size silences RES-006, without proof that it stops the read.
+- Any comparison of a count or size silences RES-006, without proof that it stops the read. Counted entries
+  under a name that does not say so still give REVIEW.
 - Exponential patterns built from overlapping alternatives, such as (a|aa)+, are not detected.
 - Body limits set in Java code are not checked, and neither are unresolved placeholders.
 - A response returned to the client as JSON, or passed to another method first, is not followed.
@@ -779,8 +794,8 @@ sits on the same line.
 
 ## What's not covered at all
 
-Real gaps, not built this session, worth knowing about explicitly rather
-than assuming silence means "clean":
+Real gaps, worth knowing about explicitly rather than assuming silence means
+"clean":
 
 - **Timeouts** -- network calls without a timeout are not checked.
 - **Custom authorization checks (the tree-sitter engine)** -- a route that
@@ -900,21 +915,11 @@ than assuming silence means "clean":
   with arguments inside a packaging block (also when the helper is declared
   in another module's build file), and any mention of a packaging task in a
   form the scanner does not read (the scan note gives the file and line).
-- **SpEL/LDAP/XPath injection** -- same shape of problem as SQL injection
-  (structure vs. data) but none of these have a dedicated check.
-- **Custom/hand-rolled JWT validation** (`Jwts.parser()`, a bespoke
-  `JwtDecoder`) -- algorithm-confusion and signature-bypass bugs live here;
-  verifying correctness needs real semantic understanding, not a pattern
-  scan.
-- **Hardcoded secrets / weak crypto** (`MD5`, `DES`, ECB mode, a literal
-  API key) -- a different, well-trodden category most dedicated secrets
-  scanners already cover; not duplicated here.
-- **ReDoS** -- determining whether a regex is catastrophically backtracking
-  needs real complexity analysis, not pattern matching.
-- **XSS in server-rendered views** (Thymeleaf's `th:utext` vs `th:text`,
-  JSP) -- only relevant if the codebase uses `@Controller` + templates
-  rather than `@RestController` + JSON; would need template-engine-specific
-  parsing, a different domain from everything else here.
+- **Token and key checks** -- the session and secret rules see the shapes
+  listed in their sections. Whether a hand-written token check is sound (claims,
+  expiry, key choice) is not judged. Weak algorithms and key handling belong to
+  the crypto review (`JC-*`), not to this one.
+- **Kotlin and Groovy sources** are not analyzed.
 
 ## Manual work, by check family
 
@@ -926,7 +931,7 @@ than assuming silence means "clean":
 | `AUTH-006` | Method-body-scoped Secure/HttpOnly text check | A flag set via a shared cookie-builder helper elsewhere in the codebase |
 | `VALID-001/002` | `@Validated`/`@Valid` wiring | Whether the referenced DTO type actually has field constraints to cascade into; whether validation happens some other way |
 | `IDOR-001` | Id-like param detection | The actual ownership check -- always in the service layer, which this tool never opens |
-| `XML-001` | XML media-type presence | The actual parser config -- is external entity resolution disabled |
+| `XML-001` | XML media-type presence | Which parser reads it; `JAVA-XXE-001` judges only the parsers written in the project |
 | `DESER-001` | Dangerous Jackson config presence | Whether a gadget chain actually exists on the classpath |
 | `JAVA-INJ-001`/`JAVA-INJ-003`/`JAVA-PATH-001`/`JAVA-SSRF-001` | Request input followed to the sink, with the path | REVIEW findings: the part of the flow the finding names as not followed |
 | `CMD-001`/`PATH-001`/`SSRF-001`/`REDIRECT-001`/`SQLI-001` | Sink presence + literal-vs-dynamic (or concatenation) argument check | **Full taint trace** from the sink back to request input. For the first three and `SQLI-001`, the engine found no request input reaching that line |
