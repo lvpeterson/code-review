@@ -262,6 +262,25 @@ def test_nest_logger(tmp_path, js_mode):
     assert [f.check_id for f in found] == ["JS-LOG-001"]
 
 
+@pytest.mark.parametrize("main,expected", [
+    ("const app = await NestFactory.create(M);", "certain"),
+    ("const app = await NestFactory.create(M, { logger: ['error', 'debug'] });", "certain"),
+    ("const app = await NestFactory.create(M, { logger: false, cors: false });", "certain"),
+    # the app's own logger may write JSON
+    ("const app = await NestFactory.create(M);\napp.useLogger(app.get(Logger));", "review"),
+    ("const app = await NestFactory.create(M, { logger: new Mine() });", "review"),
+    ("const app = await NestFactory.create(M, options);", "review"),
+])
+def test_nest_logger_of_the_app(tmp_path, js_mode, main, expected):
+    code = ("import { Controller, Get, Query, Logger } from '@nestjs/common';\n"
+            "@Controller('a')\nexport class A {\n  private readonly logger = new Logger(A.name);\n"
+            "  @Get()\n  get(@Query('q') q: string) {\n    this.logger.log('got ' + q);\n    return 1;\n  }\n}\n")
+    start = ("import { NestFactory } from '@nestjs/core';\nimport { Logger } from 'nestjs-pino';\n"
+             "import { M, Mine, options } from './m';\nasync function bootstrap() {\n" + main + "\n}\nbootstrap();\n")
+    found = _scan(tmp_path, {"a.controller.ts": code, "main.ts": start}, routes_nestjs.discover)
+    _expect(found, "JS-LOG-001", expected, js_mode)
+
+
 def test_across_files(tmp_path, js_mode):
     helpers = ("exports.ok = (res, text) => res.send(text);\n"
                "exports.note = (value) => console.log('value ' + value);\n")

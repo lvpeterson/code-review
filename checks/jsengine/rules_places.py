@@ -1131,6 +1131,14 @@ def _target_of(model, scope, flow, e, depth: int = 0) -> Optional[tuple]:
     return _target_shape(model, scope, flow, e, tested)
 
 
+def _own_address(scope, flow, e) -> bool:
+    """The request's own address as a whole, after a parameter was written into it."""
+    source = flow.source[2] if flow.source else ""
+    own = re.search(r"\b(req|request|ctx)\.(url|originalUrl)\.(searchParams|href)$", source)
+    return bool(own and (own[3] == "href" or any(re.match(r"stored in `[^`]*\.searchParams`", s[2]) for s in flow.steps))
+                and "searchParams" not in render(e) + render(scope.follow(e)))
+
+
 def _target_shape(model, scope, flow, e, tested: tuple) -> Optional[tuple]:
     where, _ = shape(scope, e, flow)
     if where == FIXED:
@@ -1143,7 +1151,7 @@ def _target_shape(model, scope, flow, e, tested: tuple) -> Optional[tuple]:
         return ("the Referer header names the page the visitor came from",)
     if re.search(r"(headers\.host|\.hostname|\.host|get\('host'\)|header\('host'\))$", source, re.I):
         return ("the Host header is the one the visitor's browser sends",)
-    if re.search(r"\b(req|request|ctx)\.(url|originalUrl|path)$", source):
+    if re.search(r"\b(req|request|ctx)\.(url|originalUrl|path)$", source) or _own_address(scope, flow, e):
         return ("this is the path of the request itself; it leaves the site only when the path starts with `//`",)
     if where == UNCLEAR:
         return ("which part of the address holds the request data is not clear",)

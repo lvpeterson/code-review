@@ -527,7 +527,7 @@ code.
 - **JS-REDIR-001** open redirect: the `redirect` calls of the frameworks, `NextResponse.redirect`,
   `next/navigation`, and `Location` headers. A target that starts with a fixed path (`/users/`) or a fixed
   host is safe; a bare `/` before the value is not (`//host`). The `Referer`, the request's own path and
-  the `Host` header are `REVIEW`.
+  the `Host` header are `REVIEW`, also when a query parameter was written into the request's own address.
 - **JS-INJ-006** headers: a header name or object taken from the request, and `Set-Cookie` values. Other
   values are `low` `REVIEW`: current Node refuses line breaks in them.
 
@@ -578,7 +578,7 @@ Server code only.
   match `<`, `String` and `JSON.stringify`, and where the value, not a number made of it, is also joined in
   unchanged with `+`.
 - **JS-LOG-001** (`low`) log injection: `console`, `log4js`, Nest's `Logger`, and `winston` when the project
-  sets up a text format. There is one finding for each file, which lists the other lines. Quiet: pino,
+  sets up a text format. Nest's `Logger` is `REVIEW` when the app sets a logger of its own, which may write JSON. There is one finding for each file, which lists the other lines. Quiet: pino,
   bunyan and the Fastify and request loggers (JSON), objects and whole request parts, `JSON.stringify`,
   headers and the address (no line break can be in them), and values that were not traced. A `replace`
   removes line breaks only when it is global, covers both `\r` and `\n` in one pattern and puts in text

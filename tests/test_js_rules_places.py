@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from checks.jsengine import project, routes_express, routes_nestjs, routes_nextjs, rules_places, taint
+from checks.jsengine import project, routes_express, routes_koa, routes_nestjs, routes_nextjs, rules_places, taint
 
 _EXPRESS = ("const express = require('express');\nconst fs = require('fs');\nconst path = require('path');\n"
             "const axios = require('axios');\nconst http = require('http');\nconst app = express();\n"
@@ -156,6 +156,26 @@ def test_a_get_of_an_unknown_object_is_no_client(tmp_path, js_mode):
 ])
 def test_redirects(tmp_path, js_mode, body, expected):
     _expect(_handler(tmp_path, body), "JS-REDIR-001", expected, js_mode)
+
+
+@pytest.mark.parametrize("write,target,expected", [
+    # the address of the request itself, with a parameter written into it
+    ("url.searchParams.set('flow', sign({ host: ctx.hostname, a: ctx.query.a }));", "url.toString()", "review"),
+    ("url.searchParams.set('flow', ctx.query.a);", "url.href", "review"),
+    ("url.searchParams.delete('flow');\nurl.searchParams.set('flow', token());", "url.toString()", "review"),
+    ("", "url.toString()", "review"),
+    ("", "url.href", "review"),
+    # a parameter of it is the visitor's choice
+    ("url.searchParams.set('flow', '1');", "url.searchParams.get('next')", "certain"),
+    ("url.searchParams.set('flow', ctx.query.a);\nconst next = url.searchParams.get('next');", "next", "certain"),
+    ("", "url.searchParams.get('next')", "certain"),
+])
+def test_redirects_to_the_own_address(tmp_path, js_mode, write, target, expected):
+    code = ("const Koa = require('koa');\nconst app = new Koa();\nconst env = require('./env');\n"
+            "const jwt = require('jsonwebtoken');\nfunction sign(x) { return jwt.sign(x, env.KEY); }\n"
+            "app.use(async ctx => {\nconst url = new URL(ctx.originalUrl, new URL(env.URL));\n"
+            + write + "\nctx.redirect(" + target + ");\n});\n")
+    _expect(_scan(tmp_path, {"server.js": code}, routes_koa.discover), "JS-REDIR-001", expected, js_mode)
 
 
 @pytest.mark.parametrize("body,expected", [

@@ -1757,6 +1757,31 @@ def _text_format(model) -> bool:
     return cache["js_text_format"]
 
 
+def _own_nest_logger(model) -> bool:
+    """Does the app give Nest a logger of its own? It may write JSON."""
+    cache = model.cache
+    if "js_own_nest_logger" not in cache:
+        cache["js_own_nest_logger"] = any(
+            _sets_a_logger(d) for f in model.ir.values() for fn in f.functions for d in iter_calls(fn))
+    return cache["js_own_nest_logger"]
+
+
+def _sets_a_logger(call) -> bool:
+    callee = call.get("callee") or {}
+    if callee.get("prop") in ("useLogger", "overrideLogger"):
+        return True
+    if not re.search(r"(^|\.)NestFactory\.create\w*$", render(callee)):
+        return False
+    for options in [a for a in (call.get("args") or [])[1:] if a.get("k") != "new"]:
+        if options.get("k") != "obj":
+            return True
+        props = options.get("props") or []
+        if any(p.get("key") == "logger" and (p.get("value") or {}).get("k") not in ("arr", "bool") or not p.get("key")
+               for p in props):
+            return True
+    return False
+
+
 # what each way of writing a line break in a pattern is sure to match on its own
 _BREAKS = {r"\r": "r", r"\n": "n", r"\r?\n": "n", r"\r\n?": "r", r"\r\n": "", r"\n\r": "", r"\s": "rn"}
 _MAY_BREAK = re.compile(r"\\[nrsSWDcxu]|\[\^|[\r\n]")
@@ -1841,6 +1866,8 @@ def _judge_log(model, flow) -> Optional[list]:
         held = [i for i, a in enumerate(args) if _holds(scope, a, flow)] or range(len(args))
         safe = _formatted(flow.sink.symbol, scope, args)
         if not all(i in safe or _quoted(scope, args[i]) for i in held):
+            if flow.sink.symbol.startswith("npm:@nestjs/common#") and _own_nest_logger(model):
+                return ["the app sets a logger of its own, which may write JSON"]
             return []
     return None
 
